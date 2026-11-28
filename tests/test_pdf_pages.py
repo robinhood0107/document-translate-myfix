@@ -673,7 +673,7 @@ class PdfPagesTests(unittest.TestCase):
 
         self.assertEqual(identity.call_count, 1)
 
-    def test_each_staged_image_is_decoded_once_before_publish(self) -> None:
+    def test_staged_validation_decodes_once_with_bounded_reads(self) -> None:
         native_pdf, _images = self._image_pdf(image_format="JPEG", count=2)
         native_plans = scan_pdf(native_pdf)[1]
         real_standalone_image = pdf_pages_module._standalone_image
@@ -696,15 +696,45 @@ class PdfPagesTests(unittest.TestCase):
             for import_format in ("png", "jpeg")
         }
         real_image_open = Image.open
+        real_open = open
         staged_decodes: dict[str, int] = {}
+        read_sizes: list[int] = []
+
+        class BoundedReadFile:
+            def __init__(self, handle) -> None:
+                self.handle = handle
+
+            def __getattr__(self, name):
+                return getattr(self.handle, name)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self.handle.__exit__(*args)
+
+            def read(self, size=-1):
+                if size is None or size < 0:
+                    raise AssertionError("staged image reads must stay bounded")
+                read_sizes.append(size)
+                return self.handle.read(size)
 
         def count_staged_decode(source, *args, **kwargs):
-            if isinstance(source, (str, bytes, os.PathLike)) and ".pdf_staging_" in os.fspath(source):
-                path = os.path.abspath(os.fspath(source))
+            source_path = getattr(source, "name", None)
+            if source_path and ".pdf_staging_" in os.fsdecode(source_path):
+                path = os.path.abspath(os.fsdecode(source_path))
                 staged_decodes[path] = staged_decodes.get(path, 0) + 1
             return real_image_open(source, *args, **kwargs)
 
-        with mock.patch("modules.utils.pdf_pages.Image.open", side_effect=count_staged_decode):
+        def guard_staged_open(path, mode="r", *args, **kwargs):
+            handle = real_open(path, mode, *args, **kwargs)
+            if ".pdf_staging_" in os.fsdecode(path) and mode == "rb":
+                return BoundedReadFile(handle)
+            return handle
+
+        with mock.patch("builtins.open", side_effect=guard_staged_open), mock.patch(
+            "modules.utils.pdf_pages.Image.open", side_effect=count_staged_decode
+        ):
             materialize_transaction(
                 flate_pdf,
                 [
@@ -713,6 +743,8 @@ class PdfPagesTests(unittest.TestCase):
                 ],
             )
         self.assertEqual(sorted(staged_decodes.values()), [1, 1])
+        self.assertTrue(read_sizes)
+        self.assertTrue(all(size > 0 for size in read_sizes))
 
         render_pdf = self._path("blank.pdf")
         with pikepdf.new() as pdf:
@@ -720,12 +752,17 @@ class PdfPagesTests(unittest.TestCase):
             pdf.save(render_pdf)
         render_plan = scan_pdf(render_pdf)[1][0]
         staged_decodes.clear()
-        with mock.patch("modules.utils.pdf_pages.Image.open", side_effect=count_staged_decode):
+        read_sizes.clear()
+        with mock.patch("builtins.open", side_effect=guard_staged_open), mock.patch(
+            "modules.utils.pdf_pages.Image.open", side_effect=count_staged_decode
+        ):
             materialize_transaction(
                 render_pdf,
                 [(render_plan, self._path("render.png"))],
             )
         self.assertEqual(sorted(staged_decodes.values()), [1])
+        self.assertTrue(read_sizes)
+        self.assertTrue(all(size > 0 for size in read_sizes))
 
     def test_prepared_jpeg_receipt_rejects_valid_but_replaced_image(self) -> None:
         pdf_path, _images = self._image_pdf(image_format="PNG")
@@ -859,6 +896,98 @@ class PdfPagesTests(unittest.TestCase):
 
         self.assertEqual(raised.exception.detail_code, "output_validation_failed")
         self.assertEqual(Path(output).read_bytes(), forged)
+
+    def test_single_materialization_preserves_destination_if_staging_changes(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG")
+        plan = scan_pdf(pdf_path, "jpeg")[1][0]
+        output = self._path("single_mutated_stage.jpg")
+        receipt = materialize_page(pdf_path, plan, output)
+        original = Path(output).read_bytes()
+        real_receipt = pdf_pages_module._materialization_receipt
+        real_replace = os.replace
+        replace_calls = 0
+
+        def receipt_then_mutate(receipt_plan, staged_path, content_seal=None):
+            result = real_receipt(receipt_plan, staged_path, content_seal)
+            with open(staged_path, "r+b") as staged:
+                staged.seek(-1, os.SEEK_END)
+                last_byte = staged.read(1)
+                staged.seek(-1, os.SEEK_END)
+                staged.write(bytes([last_byte[0] ^ 1]))
+            return result
+
+        def record_replace(source, destination):
+            nonlocal replace_calls
+            replace_calls += 1
+            return real_replace(source, destination)
+
+        with mock.patch(
+            "modules.utils.pdf_pages._materialization_receipt",
+            side_effect=receipt_then_mutate,
+        ), mock.patch(
+            "modules.utils.pdf_pages.os.replace",
+            side_effect=record_replace,
+        ):
+            with self.assertRaises(PdfImportError) as raised:
+                materialize_page(pdf_path, plan, output)
+
+        self.assertEqual(raised.exception.detail_code, "output_validation_failed")
+        self.assertEqual(replace_calls, 0)
+        self.assertEqual(Path(output).read_bytes(), original)
+        self.assertTrue(validate_materialized_page(plan, output, receipt))
+
+    def test_transaction_rolls_back_new_outputs_if_staging_changes_after_receipt(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG", count=3)
+        plans = scan_pdf(pdf_path, "jpeg")[1]
+        existing = self._path("existing_before_stage_change.jpg")
+        existing_receipt = materialize_transaction(pdf_path, [(plans[0], existing)])[
+            os.path.abspath(existing)
+        ]
+        existing_bytes = Path(existing).read_bytes()
+        first_new = self._path("first_new_before_stage_change.jpg")
+        changed_stage = self._path("changed_stage_before_publish.jpg")
+        real_receipt = pdf_pages_module._materialization_receipt
+        real_replace = os.replace
+        published: list[str] = []
+
+        def receipt_then_mutate(plan, stage_path, content_seal=None):
+            receipt = real_receipt(plan, stage_path, content_seal)
+            if plan.page_index == 2:
+                with open(stage_path, "r+b") as staged:
+                    staged.seek(-1, os.SEEK_END)
+                    last_byte = staged.read(1)
+                    staged.seek(-1, os.SEEK_END)
+                    staged.write(bytes([last_byte[0] ^ 1]))
+            return receipt
+
+        def record_replace(source, destination):
+            if ".pdf_staging_" in os.fspath(source):
+                published.append(os.path.abspath(destination))
+            return real_replace(source, destination)
+
+        with mock.patch(
+            "modules.utils.pdf_pages._materialization_receipt",
+            side_effect=receipt_then_mutate,
+        ), mock.patch(
+            "modules.utils.pdf_pages.os.replace",
+            side_effect=record_replace,
+        ):
+            with self.assertRaises(PdfImportError) as raised:
+                materialize_transaction(
+                    pdf_path,
+                    [
+                        (plans[0], existing, existing_receipt),
+                        (plans[1], first_new),
+                        (plans[2], changed_stage),
+                    ],
+                )
+
+        self.assertEqual(raised.exception.detail_code, "output_validation_failed")
+        self.assertEqual(published, [os.path.abspath(first_new)])
+        self.assertEqual(Path(existing).read_bytes(), existing_bytes)
+        self.assertTrue(validate_materialized_page(plans[0], existing, existing_receipt))
+        self.assertFalse(os.path.exists(first_new))
+        self.assertFalse(os.path.exists(changed_stage))
 
     def test_mixed_transaction_checks_existing_receipts_before_staging(self) -> None:
         pdf_path, _images = self._image_pdf(image_format="PNG")
@@ -1484,6 +1613,33 @@ class PdfPagesTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "PDF_DISK_SPACE_INSUFFICIENT")
         self.assertEqual(raised.exception.detail_code, "disk_space_insufficient")
         self.assertTrue(raised.exception.retryable)
+        self.assertTrue(os.path.isfile(pdf_path))
+        self.assertFalse(os.path.exists(output))
+        self.assertFalse(any(Path(self.temp_dir).glob(".pdf_staging_*")))
+
+    def test_transaction_disk_full_during_seal_check_is_typed(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="JPEG")
+        plan = scan_pdf(pdf_path)[1][0]
+        output = self._path("seal_disk_full.jpg")
+        real_open = open
+        stage_reads = 0
+
+        def fail_seal_read(path, mode="r", *args, **kwargs):
+            nonlocal stage_reads
+            if ".pdf_staging_" in os.fspath(path) and mode == "rb":
+                stage_reads += 1
+                if stage_reads == 2:
+                    raise OSError(errno.ENOSPC, "injected disk full during seal check")
+            return real_open(path, mode, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=fail_seal_read):
+            with self.assertRaises(PdfImportError) as raised:
+                materialize_transaction(pdf_path, [(plan, output)])
+
+        self.assertEqual(raised.exception.code, "PDF_DISK_SPACE_INSUFFICIENT")
+        self.assertEqual(raised.exception.detail_code, "disk_space_insufficient")
+        self.assertTrue(raised.exception.retryable)
+        self.assertEqual(stage_reads, 2)
         self.assertTrue(os.path.isfile(pdf_path))
         self.assertFalse(os.path.exists(output))
         self.assertFalse(any(Path(self.temp_dir).glob(".pdf_staging_*")))

@@ -20,6 +20,7 @@ from .exceptions import OperationCancelledError
 
 PDF_PAGE_PLAN_SCHEMA = 2
 PdfMaterializationReceipt = tuple[str, int, int, str, str]
+_PdfMaterializationSeal = tuple[str, int]
 PDF_CACHE_LIMIT = 4
 PDF_FILE_SIZE_LIMIT = 8 * 1024**3
 PDF_PAGE_COUNT_LIMIT = 20_000
@@ -257,16 +258,39 @@ def _sha256_file(file_path: str) -> str:
 def _materialization_receipt(
     plan: PdfPagePlan,
     output_path: str,
+    content_seal: _PdfMaterializationSeal | None = None,
 ) -> PdfMaterializationReceipt | None:
     if plan.import_format != "jpeg" or plan.strategy == "native":
         return None
-    return (
+    digest, size = content_seal or (
         _sha256_file(output_path),
         os.path.getsize(output_path),
+    )
+    return (
+        digest,
+        size,
         plan.page_index,
         plan.import_format,
         plan.source_identity.sha256,
     )
+
+
+def _materialization_seal_matches(
+    output_path: str,
+    seal: _PdfMaterializationSeal,
+) -> bool:
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with open(output_path, "rb") as staged:
+            for chunk in iter(lambda: staged.read(1024 * 1024), b""):
+                size += len(chunk)
+                digest.update(chunk)
+    except OSError as exc:
+        if _is_disk_space_error(exc):
+            raise
+        return False
+    return size == seal[1] and digest.hexdigest() == seal[0]
 
 
 def _is_jpeg_100_444(image: Image.Image) -> bool:
@@ -1499,6 +1523,21 @@ def _write_render(
         ) from exc
 
 
+def _validate_materialized_image(plan: PdfPagePlan, image: Image.Image) -> bool:
+    image.load()
+    if image.size != (plan.width, plan.height):
+        return False
+    if plan.import_format == "jpeg":
+        return plan.extension == ".jpg" and _is_jpeg_100_444(image)
+    if plan.strategy == "lossless":
+        return (
+            image.mode == plan.source_mode
+            and _sample_sha(image) == plan.sample_sha256
+            and _pixel_sha(image) == plan.canonical_pixel_sha256
+        )
+    return image.mode == "RGB" and image.size == plan.render_size
+
+
 def validate_materialized_page(
     plan: PdfPagePlan,
     output_path: str,
@@ -1507,17 +1546,16 @@ def validate_materialized_page(
     try:
         if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
             return False
-        if receipt is not None:
-            if (
-                receipt[2:] != (
-                    plan.page_index,
-                    plan.import_format,
-                    plan.source_identity.sha256,
-                )
-                or os.path.getsize(output_path) != receipt[1]
-                or _sha256_file(output_path) != receipt[0]
-            ):
-                return False
+        if receipt is not None and (
+            receipt[2:] != (
+                plan.page_index,
+                plan.import_format,
+                plan.source_identity.sha256,
+            )
+            or os.path.getsize(output_path) != receipt[1]
+            or _sha256_file(output_path) != receipt[0]
+        ):
+            return False
         if plan.strategy == "native":
             with open(output_path, "rb") as source:
                 raw = source.read()
@@ -1529,27 +1567,76 @@ def validate_materialized_page(
                 and _pixel_sha(image) == plan.canonical_pixel_sha256
             )
         with Image.open(output_path) as image:
-            image.load()
-            if image.size != (plan.width, plan.height):
+            if not _validate_materialized_image(plan, image):
                 return False
-            if plan.import_format == "jpeg":
-                return (
-                    plan.extension == ".jpg"
-                    and _is_jpeg_100_444(image)
-                    and (
-                        plan.encoded_sha256 is None
-                        or _sha256_file(output_path) == plan.encoded_sha256
-                    )
-                )
-            if plan.strategy == "lossless":
-                return (
-                    image.mode == plan.source_mode
-                    and _sample_sha(image) == plan.sample_sha256
-                    and _pixel_sha(image) == plan.canonical_pixel_sha256
-                )
-            return image.mode == "RGB" and image.size == plan.render_size
+        return (
+            plan.import_format != "jpeg"
+            or plan.encoded_sha256 is None
+            or _sha256_file(output_path) == plan.encoded_sha256
+        )
     except Exception:
         return False
+
+
+def _validate_staged_materialization(
+    plan: PdfPagePlan,
+    output_path: str,
+) -> _PdfMaterializationSeal | None:
+    try:
+        with open(output_path, "rb") as staged:
+            before = os.fstat(staged.fileno())
+            if before.st_size <= 0:
+                return None
+            if plan.strategy == "native":
+                if (
+                    plan.encoded_size is None
+                    or before.st_size != plan.encoded_size
+                    or before.st_size > PDF_DECODE_BUFFER_LIMIT
+                ):
+                    return None
+                raw = staged.read(plan.encoded_size + 1)
+                raw_sha256 = _sha256_bytes(raw)
+                if len(raw) != plan.encoded_size or raw_sha256 != plan.encoded_sha256:
+                    return None
+                image = _standalone_image(raw, (plan.width, plan.height))
+                try:
+                    if (
+                        image.size != (plan.width, plan.height)
+                        or _pixel_sha(image) != plan.canonical_pixel_sha256
+                    ):
+                        return None
+                finally:
+                    image.close()
+                after = os.fstat(staged.fileno())
+                if _stat_signature(before) != _stat_signature(after):
+                    return None
+                return raw_sha256, len(raw)
+
+            with Image.open(staged) as image:
+                if not _validate_materialized_image(plan, image):
+                    return None
+            staged.seek(0)
+            digest = hashlib.sha256()
+            size = 0
+            for chunk in iter(lambda: staged.read(1024 * 1024), b""):
+                size += len(chunk)
+                digest.update(chunk)
+            after = os.fstat(staged.fileno())
+            if (
+                size != before.st_size
+                or _stat_signature(before) != _stat_signature(after)
+            ):
+                return None
+            actual_sha256 = digest.hexdigest()
+            if plan.encoded_sha256 is not None and actual_sha256 != plan.encoded_sha256:
+                return None
+            return actual_sha256, size
+    except OSError as exc:
+        if _is_disk_space_error(exc):
+            raise
+        return None
+    except Exception:
+        return None
 
 
 def _materialize_exact(
@@ -1557,7 +1644,7 @@ def _materialize_exact(
     plan: PdfPagePlan,
     output_path: str,
     should_cancel: Callable[[], bool] | None = None,
-) -> None:
+) -> _PdfMaterializationSeal:
     _check_cancel(should_cancel)
     if plan.strategy == "native":
         _write_native(entry, plan, output_path, should_cancel)
@@ -1571,11 +1658,19 @@ def _materialize_exact(
             detail_code="output_validation_failed"
         )
     _check_cancel(should_cancel)
-    if not validate_materialized_page(plan, output_path):
+    try:
+        seal = _validate_staged_materialization(plan, output_path)
+    except OSError as exc:
+        raise PdfImportError(
+            "PDF_PAGE_MATERIALIZATION_FAILED", page_index=plan.page_index,
+            detail_code="output_validation_failed"
+        ) from exc
+    if seal is None:
         raise PdfImportError(
             "PDF_PAGE_MATERIALIZATION_FAILED", page_index=plan.page_index,
             detail_code="output_validation_failed"
         )
+    return seal
 
 
 def materialize_page(
@@ -1590,8 +1685,13 @@ def materialize_page(
     os.close(fd)
     try:
         with _entry_for_plan(os.path.abspath(file_path), plan) as entry:
-            _materialize_exact(entry, plan, temp_path)
-        receipt = _materialization_receipt(plan, temp_path)
+            seal = _materialize_exact(entry, plan, temp_path)
+        receipt = _materialization_receipt(plan, temp_path, seal)
+        if not _materialization_seal_matches(temp_path, seal):
+            raise PdfImportError(
+                "PDF_PAGE_MATERIALIZATION_FAILED", page_index=plan.page_index,
+                detail_code="output_validation_failed"
+            )
         os.replace(temp_path, output_path)
     except PdfImportError:
         raise
@@ -1626,7 +1726,9 @@ def materialize_transaction(
     abs_path = os.path.abspath(file_path)
     _check_cancel(should_cancel)
     staging_dir: str | None = None
-    staged: list[tuple[PdfPagePlan, str, str, PdfMaterializationReceipt | None]] = []
+    staged: list[
+        tuple[PdfPagePlan, str, str, PdfMaterializationReceipt | None, _PdfMaterializationSeal]
+    ] = []
     published: list[str] = []
     receipts: dict[str, PdfMaterializationReceipt] = {}
     try:
@@ -1682,10 +1784,10 @@ def materialize_transaction(
             for sequence, (plan, destination) in enumerate(pending):
                 _check_cancel(should_cancel)
                 stage_path = os.path.join(staging_dir, f"{sequence + 1:06d}{plan.extension}")
-                _materialize_exact(entry, plan, stage_path, should_cancel)
-                generated_receipt = _materialization_receipt(plan, stage_path)
-                staged.append((plan, stage_path, destination, generated_receipt))
-            for plan, stage_path, destination, generated_receipt in staged:
+                seal = _materialize_exact(entry, plan, stage_path, should_cancel)
+                generated_receipt = _materialization_receipt(plan, stage_path, seal)
+                staged.append((plan, stage_path, destination, generated_receipt, seal))
+            for plan, stage_path, destination, generated_receipt, seal in staged:
                 _check_cancel(should_cancel)
                 if os.path.exists(destination):
                     existing_receipt = receipts.get(destination)
@@ -1702,6 +1804,11 @@ def materialize_transaction(
                         detail_code="output_validation_failed"
                     )
                 os.makedirs(os.path.dirname(destination), exist_ok=True)
+                if not _materialization_seal_matches(stage_path, seal):
+                    raise PdfImportError(
+                        "PDF_PAGE_MATERIALIZATION_FAILED", page_index=plan.page_index,
+                        detail_code="output_validation_failed"
+                    )
                 os.replace(stage_path, destination)
                 published.append(destination)
                 if generated_receipt is not None:
