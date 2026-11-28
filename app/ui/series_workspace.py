@@ -50,7 +50,7 @@ class _SeriesItemPreviewPopup(QtWidgets.QFrame):
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setObjectName("seriesItemPreviewPopup")
         self.setWindowFlag(QtCore.Qt.WindowType.NoDropShadowWindowHint, False)
-        self._pixmap_cache: dict[str, QtGui.QPixmap | None] = {}
+        self._pixmap_cache: dict[tuple[str, str], QtGui.QPixmap | None] = {}
         self._preview_temp_dir = tempfile.mkdtemp(prefix="ct_series_preview_")
 
         shadow = QtWidgets.QGraphicsDropShadowEffect(self)
@@ -264,32 +264,67 @@ class _SeriesItemPreviewPopup(QtWidgets.QFrame):
         painter.end()
         return pixmap
 
-    def _archive_preview_path(self, source_path: str) -> str:
-        ext = ".png"
-        digest = hashlib.sha1(source_path.encode("utf-8")).hexdigest()
+    def _archive_preview_path(
+        self,
+        source_path: str,
+        cache_token: str,
+        extension: str,
+    ) -> str:
+        ext = extension if extension.startswith(".") else f".{extension}"
+        digest = hashlib.sha1(f"{source_path}\0{cache_token}".encode("utf-8")).hexdigest()
         return os.path.join(self._preview_temp_dir, f"{digest}{ext}")
 
     def _load_preview_pixmap(self, source_path: str) -> QtGui.QPixmap | None:
         clean_path = os.path.normpath(os.path.abspath(source_path or ""))
         if not clean_path:
             return None
-        if clean_path in self._pixmap_cache:
-            return self._pixmap_cache[clean_path]
-
         pixmap: QtGui.QPixmap | None = None
         ext = os.path.splitext(clean_path)[1].lower()
+        entries = None
+        cache_token = ""
+        if ext == ".pdf" and os.path.exists(clean_path):
+            try:
+                source_stat = os.stat(clean_path)
+                cache_token = ":".join(
+                    str(value)
+                    for value in (
+                        source_stat.st_dev,
+                        source_stat.st_ino,
+                        source_stat.st_size,
+                        source_stat.st_mtime_ns,
+                        source_stat.st_ctime_ns,
+                    )
+                )
+            except OSError:
+                pass
+        cache_key = (clean_path, cache_token)
+        if cache_key in self._pixmap_cache:
+            return self._pixmap_cache[cache_key]
+
+        if ext == ".pdf" and os.path.exists(clean_path):
+            try:
+                entries = list_archive_image_entries(clean_path, "png")
+            except Exception:
+                entries = []
         if ext in _DIRECT_PREVIEW_EXTS and os.path.exists(clean_path):
             loaded = QtGui.QPixmap(clean_path)
             pixmap = loaded if not loaded.isNull() else None
         elif ext in _ARCHIVE_PREVIEW_EXTS and os.path.exists(clean_path):
-            preview_path = self._archive_preview_path(clean_path)
+            if entries is None:
+                try:
+                    entries = list_archive_image_entries(clean_path)
+                except Exception:
+                    entries = []
+            entry = entries[0] if entries else None
+            preview_path = self._archive_preview_path(
+                clean_path,
+                cache_token,
+                str(entry.get("ext", ".png"))
+                if ext == ".pdf" and isinstance(entry, dict)
+                else ".png",
+            )
             if not os.path.exists(preview_path):
                 try:
-                    if ext == ".pdf":
-                        entry = {"kind": "pdf_page", "page_index": 0, "ext": ".png"}
-                    else:
-                        entries = list_archive_image_entries(clean_path)
-                        entry = entries[0] if entries else None
                     if entry is not None:
                         materialize_archive_entry(clean_path, entry, preview_path)
                 except Exception:
@@ -297,7 +332,7 @@ class _SeriesItemPreviewPopup(QtWidgets.QFrame):
             if preview_path and os.path.exists(preview_path):
                 loaded = QtGui.QPixmap(preview_path)
                 pixmap = loaded if not loaded.isNull() else None
-        self._pixmap_cache[clean_path] = pixmap
+        self._pixmap_cache[cache_key] = pixmap
         return pixmap
 
 
@@ -363,7 +398,6 @@ class _SeriesQueueTable(QtWidgets.QTableWidget):
 
     def apply_theme_styles(self) -> None:
         text = dayu_theme.primary_text_color or "#d9d9d9"
-        sub_text = dayu_theme.secondary_text_color or "#a6a6a6"
         panel = dayu_theme.background_color or "#323232"
         panel_alt = dayu_theme.background_in_color or "#3a3a3a"
         header = dayu_theme.background_out_color or "#494949"
@@ -2169,7 +2203,6 @@ class SeriesWorkspace(QtWidgets.QWidget):
         sub_text = dayu_theme.secondary_text_color or "#a6a6a6"
         window = dayu_theme.background_color or "#323232"
         panel = dayu_theme.background_in_color or "#3a3a3a"
-        header = dayu_theme.background_out_color or "#494949"
         border = dayu_theme.divider_color or "#262626"
         accent_soft = _hex_to_rgba(accent, 0.16)
         button_fill = _hex_to_rgba(text, 0.04)

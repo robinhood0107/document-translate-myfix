@@ -579,6 +579,7 @@ def _create_child_project_blob_from_source(
     *,
     source_lang: str,
     target_lang: str,
+    pdf_import_format: str,
 ) -> tuple[bytes, dict[str, object]]:
     source_path = os.path.normpath(os.path.abspath(source_path))
     temp_root = tempfile.mkdtemp(prefix="series_child_")
@@ -587,7 +588,11 @@ def _create_child_project_blob_from_source(
         f"{os.path.splitext(os.path.basename(source_path))[0]}{PROJECT_FILE_EXT}",
     )
     file_handler = FileHandler()
-    prepared = file_handler.prepare_files([source_path], extend=False)
+    prepared = file_handler.prepare_files(
+        [source_path],
+        extend=False,
+        import_format=pdf_import_format,
+    )
     try:
         stub = _StubSeriesChildContext(
             image_files=prepared,
@@ -631,6 +636,7 @@ def build_series_item_from_path(
     queue_index: int,
     source_lang: str,
     target_lang: str,
+    pdf_import_format: str = "png",
 ) -> tuple[dict[str, object], dict[str, object]]:
     source_path = os.path.normpath(os.path.abspath(source_path))
     display_name = os.path.basename(source_path)
@@ -644,6 +650,7 @@ def build_series_item_from_path(
             source_path,
             source_lang=source_lang,
             target_lang=target_lang,
+            pdf_import_format=pdf_import_format,
         )
 
     blob_hash = _sha256_bytes(payload)
@@ -904,6 +911,7 @@ def add_series_paths(
     paths: list[str],
     source_lang: str,
     target_lang: str,
+    pdf_import_format: str = "png",
 ) -> list[dict[str, object]]:
     state = load_series_project(file_name)
     items = list(state["items"])
@@ -917,6 +925,7 @@ def add_series_paths(
             queue_index=start_index + offset,
             source_lang=source_lang,
             target_lang=target_lang,
+            pdf_import_format=pdf_import_format,
         )
         items.append(item)
         project_map[str(project_entry["project_hash"])] = project_entry

@@ -167,6 +167,55 @@ class SeriesControllerBusyTests(unittest.TestCase):
             self.assertTrue(controller.main.batch_pause_requested)
             self.assertEqual(controller.main.pipeline_status_panel.pause_visible_calls[-1], (True, True))
 
+    def test_series_creation_worker_forwards_captured_pdf_format(self) -> None:
+        controller = SeriesController.__new__(SeriesController)
+        with mock.patch(
+            "app.controllers.series.build_series_item_from_path",
+            return_value=({"series_item_id": "item"}, {"project_hash": "hash"}),
+        ) as build_item, mock.patch(
+            "app.controllers.series.create_series_project"
+        ), mock.patch(
+            "app.controllers.series.load_series_project",
+            return_value={"manifest": {}, "items": []},
+        ):
+            controller._build_series_project_worker(
+                "series.seriesctpr",
+                "root",
+                ["source.pdf"],
+                {"source_language": "Japanese", "target_language": "Korean"},
+                {},
+                "jpeg",
+            )
+
+        build_item.assert_called_once_with(
+            "source.pdf",
+            root_dir="root",
+            queue_index=1,
+            source_lang="Japanese",
+            target_lang="Korean",
+            pdf_import_format="jpeg",
+        )
+
+    def test_series_add_captures_pdf_format_before_worker_start(self) -> None:
+        main = _MainStub()
+        main.settings_page = SimpleNamespace(
+            get_pdf_import_format=mock.Mock(return_value="jpeg")
+        )
+        main.run_threaded = mock.Mock()
+        controller = SeriesController.__new__(SeriesController)
+        controller.main = main
+        controller.series_file = "series.seriesctpr"
+        controller.series_manifest = {"root_dir": "root"}
+        controller._filter_appendable_paths = mock.Mock(return_value=["source.pdf"])
+
+        with mock.patch("app.controllers.series.Messages.show_busy", return_value=object()):
+            controller._append_paths_to_series(["source.pdf"])
+
+        main.settings_page.get_pdf_import_format.return_value = "png"
+        kwargs = main.run_threaded.call_args.kwargs
+        self.assertEqual(kwargs["pdf_import_format"], "jpeg")
+        main.settings_page.get_pdf_import_format.assert_called_once_with()
+
     def test_paused_batch_returns_active_item_to_pending_queue(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             controller = self._controller(self._series_file(temp_dir, status="running"))

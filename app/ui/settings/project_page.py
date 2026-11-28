@@ -18,6 +18,16 @@ class ProjectPage(QtWidgets.QWidget):
         self._glossary_editor_enabled = True
         self._glossary_validation_error = False
 
+        pdf_import_layout = QtWidgets.QHBoxLayout()
+        pdf_import_label = MLabel(self.tr("PDF Import Format:"))
+        self.pdf_import_format_combo = QtWidgets.QComboBox(self)
+        self.pdf_import_format_combo.setAccessibleName(pdf_import_label.text())
+        self.pdf_import_format_combo.addItem("PNG", "png")
+        self.pdf_import_format_combo.addItem("JPEG", "jpeg")
+        pdf_import_layout.addWidget(pdf_import_label)
+        pdf_import_layout.addWidget(self.pdf_import_format_combo)
+        pdf_import_layout.addStretch(1)
+
         auto_recover_label = MLabel(self.tr("Auto-Recover")).h4()
         auto_recover_note = MLabel(
             self.tr(
@@ -152,6 +162,7 @@ class ProjectPage(QtWidgets.QWidget):
         layout.addWidget(autosave_label)
         layout.addWidget(autosave_note)
         layout.addLayout(autosave_folder_layout)
+        layout.addLayout(pdf_import_layout)
         layout.addSpacing(12)
         layout.addWidget(auto_recover_label)
         layout.addWidget(auto_recover_note)

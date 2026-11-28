@@ -7,10 +7,11 @@ import tarfile
 import tempfile
 import threading
 import zipfile
+from contextlib import ExitStack
 
 from .pdf_pages import (
     PdfPagePlan,
-    close_pdf_cache,
+    close_pdf_cache as close_pdf_cache,
     materialize_page,
     materialize_transaction,
     scan_pdf,
@@ -33,6 +34,10 @@ _IMAGE_EXTENSIONS = (
     '.tiff',
 )
 _COMIC_CACHE_LOCK = threading.RLock()
+
+
+def archive_entry_materialization_lock(entry: dict):
+    return entry.setdefault("_materialization_lock", threading.RLock())
 _COMIC_CACHE: dict[str, dict] = {}
 
 
@@ -199,7 +204,10 @@ def _materialize_cbz_native_entry(file_path: str, entry: dict, output_path: str)
     return True
 
 
-def list_archive_image_entries(file_path: str) -> list[dict]:
+def list_archive_image_entries(
+    file_path: str,
+    import_format: str = "png",
+) -> list[dict]:
     file_lower = file_path.lower()
     entries: list[dict] = []
 
@@ -252,7 +260,7 @@ def list_archive_image_entries(file_path: str) -> list[dict]:
                     })
 
     elif file_lower.endswith('.pdf'):
-        _source_identity, plans = scan_pdf(file_path)
+        _source_identity, plans = scan_pdf(file_path, import_format)
         for plan in plans:
             entries.append({
                 "kind": "pdf_page",
@@ -276,7 +284,16 @@ def list_archive_image_entries(file_path: str) -> list[dict]:
 def materialize_archive_entry(file_path: str, entry: dict, output_path: str) -> bool:
     kind = str(entry.get("kind", ""))
     if kind == "pdf_page":
-        materialize_page(file_path, _pdf_plan_from_entry(file_path, entry), output_path)
+        with archive_entry_materialization_lock(entry):
+            receipt = materialize_page(
+                file_path,
+                _pdf_plan_from_entry(file_path, entry),
+                output_path,
+            )
+            if receipt is None:
+                entry.pop("materialized_receipt", None)
+            else:
+                entry["materialized_receipt"] = receipt
         return True
     if kind != "archive_entry":
         return False
@@ -417,12 +434,25 @@ def materialize_archive_entries(file_path: str, items: list[tuple[dict, str]]) -
     completed = 0
 
     if file_lower.endswith('.pdf'):
-        pdf_items = [
-            (_pdf_plan_from_entry(file_path, entry), output_path)
-            for entry, output_path in items
-        ]
-        materialize_transaction(file_path, pdf_items)
-        return len(pdf_items)
+        with ExitStack() as locks:
+            for entry, _output_path in sorted(items, key=lambda item: os.path.abspath(item[1])):
+                locks.enter_context(archive_entry_materialization_lock(entry))
+            pdf_items = [
+                (
+                    _pdf_plan_from_entry(file_path, entry),
+                    output_path,
+                    entry.get("materialized_receipt"),
+                )
+                for entry, output_path in items
+            ]
+            receipts = materialize_transaction(file_path, pdf_items)
+            for entry, output_path in items:
+                receipt = receipts.get(os.path.abspath(output_path))
+                if receipt is None:
+                    entry.pop("materialized_receipt", None)
+                else:
+                    entry["materialized_receipt"] = receipt
+            return len(pdf_items)
 
     if file_lower.endswith(('.zip', '.epub', '.cbz')):
         with zipfile.ZipFile(file_path, 'r') as archive:
@@ -526,7 +556,7 @@ def _pdf_plan_from_entry(file_path: str, entry: dict) -> PdfPagePlan:
     if isinstance(value, dict):
         return PdfPagePlan.from_dict(value)
     page_index = int(entry.get("page_index", -1))
-    _identity, plans = scan_pdf(file_path)
+    _identity, plans = scan_pdf(file_path, entry.get("import_format", "png"))
     if page_index < 0 or page_index >= len(plans):
         from .pdf_pages import PdfImportError
 

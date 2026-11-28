@@ -3,14 +3,24 @@ from __future__ import annotations
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6 import QtWidgets
 from shiboken6 import isValid
+import img2pdf
+from PIL import Image
 
-from app.ui.series_workspace import SeriesSettingsDialog, SeriesWorkspace
+from app.ui.series_workspace import (
+    SeriesSettingsDialog,
+    SeriesWorkspace,
+    _SeriesItemPreviewPopup,
+)
 from modules.utils.automatic_output import OUTPUT_TARGET_ARCHIVE, OUTPUT_TARGET_IMAGES
+from modules.utils import pdf_pages as pdf_pages_module
+from modules.utils.pdf_pages import close_pdf_cache
 
 
 class SeriesWorkspaceRuntimeTests(unittest.TestCase):
@@ -488,6 +498,42 @@ class SeriesWorkspaceRuntimeTests(unittest.TestCase):
         QtWidgets.QApplication.processEvents()
 
         self.assertFalse(isValid(popup) and popup.isVisible())
+
+    def test_pdf_preview_uses_plan_extension_and_refreshes_replaced_source(self) -> None:
+        popup = _SeriesItemPreviewPopup()
+        self.addCleanup(popup.shutdown)
+        pdf_path = os.path.join(self.temp_dir.name, "preview.pdf")
+        self.addCleanup(close_pdf_cache, pdf_path)
+
+        def write_pdf(color: tuple[int, int, int], name: str) -> None:
+            image_path = os.path.join(self.temp_dir.name, name)
+            Image.new("RGB", (24, 24), color).save(image_path, "JPEG", quality=100)
+            Path(pdf_path).write_bytes(img2pdf.convert(image_path))
+
+        write_pdf((220, 20, 20), "first.jpg")
+        with mock.patch(
+            "modules.utils.pdf_pages._source_identity",
+            wraps=pdf_pages_module._source_identity,
+        ) as source_identity:
+            first = popup._load_preview_pixmap(pdf_path)
+            first_hash_count = source_identity.call_count
+            cache_hit = popup._load_preview_pixmap(pdf_path)
+            self.assertEqual(source_identity.call_count, first_hash_count)
+        self.assertIsNotNone(cache_hit)
+        self.assertIsNotNone(first)
+        first_color = first.toImage().pixelColor(12, 12)
+
+        write_pdf((20, 20, 220), "second.jpg")
+        second = popup._load_preview_pixmap(pdf_path)
+        self.assertIsNotNone(second)
+        second_color = second.toImage().pixelColor(12, 12)
+
+        self.assertNotEqual(first_color, second_color)
+        self.assertEqual(len(popup._pixmap_cache), 2)
+        self.assertEqual(
+            sorted(name.rsplit(".", 1)[-1] for name in os.listdir(popup._preview_temp_dir)),
+            ["jpg", "jpg"],
+        )
 
 
 if __name__ == "__main__":

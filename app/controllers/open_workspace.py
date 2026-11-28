@@ -460,6 +460,7 @@ class OpenWorkspaceCoordinator:
         report_progress: Callable[[dict], None],
         main: Any,
         paths: list[str],
+        pdf_import_format: str = "png",
     ) -> PreparedWorkspace:
         staged_handler = FileHandler()
         try:
@@ -469,6 +470,7 @@ class OpenWorkspaceCoordinator:
             file_paths = staged_handler.prepare_files(
                 paths,
                 progress_callback=report_progress,
+                import_format=pdf_import_format,
             )
             first_image = None
             if file_paths:

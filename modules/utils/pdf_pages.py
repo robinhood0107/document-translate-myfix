@@ -13,12 +13,13 @@ from dataclasses import asdict, dataclass
 from io import BytesIO
 from typing import Callable, Iterable
 
-from PIL import Image
+from PIL import Image, JpegImagePlugin
 
 from .exceptions import OperationCancelledError
 
 
-PDF_PAGE_PLAN_SCHEMA = 1
+PDF_PAGE_PLAN_SCHEMA = 2
+PdfMaterializationReceipt = tuple[str, int, int, str, str]
 PDF_CACHE_LIMIT = 4
 PDF_FILE_SIZE_LIMIT = 8 * 1024**3
 PDF_PAGE_COUNT_LIMIT = 20_000
@@ -46,6 +47,10 @@ _ERROR_CODES = {
     "PDF_DISK_SPACE_INSUFFICIENT",
     "PDF_RESOURCE_LIMIT",
 }
+
+
+def normalize_pdf_import_format(value: object) -> str:
+    return value if isinstance(value, str) and value in {"png", "jpeg"} else "png"
 _DETAIL_CODES = {
     "password_required",
     "source_stat_changed",
@@ -159,6 +164,7 @@ class PdfPagePlan:
     reason: str
     xobject_name: str | None
     source_identity: PdfSourceIdentity
+    import_format: str = "png"
     schema_version: int = PDF_PAGE_PLAN_SCHEMA
 
     def to_dict(self) -> dict[str, object]:
@@ -194,6 +200,7 @@ class PdfPagePlan:
             reason=str(value.get("reason", "render_required")),
             xobject_name=_optional_text(value.get("xobject_name")),
             source_identity=PdfSourceIdentity.from_dict(source_identity),
+            import_format=normalize_pdf_import_format(value.get("import_format", "png")),
             schema_version=int(value.get("schema_version", -1)),
         )
 
@@ -216,7 +223,7 @@ class _PdfCacheEntry:
     identity: PdfSourceIdentity
     pike_pdf: object
     pdfium_pdf: object
-    plans: tuple[PdfPagePlan, ...]
+    plans: dict[str, tuple[PdfPagePlan, ...]]
     lock: threading.RLock
 
 
@@ -237,6 +244,39 @@ def _size_tuple(value: object) -> tuple[int, int]:
 
 def _sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def _sha256_file(file_path: str) -> str:
+    digest = hashlib.sha256()
+    with open(file_path, "rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _materialization_receipt(
+    plan: PdfPagePlan,
+    output_path: str,
+) -> PdfMaterializationReceipt | None:
+    if plan.import_format != "jpeg" or plan.strategy == "native":
+        return None
+    return (
+        _sha256_file(output_path),
+        os.path.getsize(output_path),
+        plan.page_index,
+        plan.import_format,
+        plan.source_identity.sha256,
+    )
+
+
+def _is_jpeg_100_444(image: Image.Image) -> bool:
+    return (
+        image.format == "JPEG"
+        and image.mode == "RGB"
+        and JpegImagePlugin.get_sampling(image) == 0
+        and bool(image.quantization)
+        and all(value == 1 for table in image.quantization.values() for value in table)
+    )
 
 
 def _pixel_sha(image: Image.Image) -> str:
@@ -393,7 +433,7 @@ def _open_documents(file_path: str, identity: PdfSourceIdentity) -> _PdfCacheEnt
             identity=identity,
             pike_pdf=pike_pdf,
             pdfium_pdf=pdfium_pdf,
-            plans=(),
+            plans={},
             lock=threading.RLock(),
         )
     except Exception as exc:
@@ -958,7 +998,20 @@ def _native_candidate(
                 pass
 
 
-def _lossless_candidate(stream: object) -> tuple[str, int, int, str, str, str] | None:
+def _jpeg_bytes(image: Image.Image) -> bytes:
+    output = BytesIO()
+    image.convert("RGB").save(
+        output,
+        format="JPEG",
+        quality=100,
+        subsampling=0,
+    )
+    return output.getvalue()
+
+
+def _lossless_candidate(
+    stream: object,
+) -> tuple[str, int, int, str, str, str] | None:
     import pikepdf
 
     colorspace = _standard_colorspace(stream)
@@ -976,11 +1029,10 @@ def _lossless_candidate(stream: object) -> tuple[str, int, int, str, str, str] |
         allowed_modes = {"1", "L"} if colorspace == "/DeviceGray" else {
             "/DeviceRGB": {"RGB"}, "/DeviceCMYK": {"CMYK"}
         }[colorspace]
-        if image.mode not in allowed_modes:
+        if image.mode not in allowed_modes or image.mode == "CMYK":
             return None
-        extension = ".tiff" if image.mode == "CMYK" else ".png"
         return (
-            extension,
+            ".png",
             image.width,
             image.height,
             _pixel_sha(image),
@@ -1035,7 +1087,11 @@ def _direct_geometry_is_safe(
         return False
 
 
-def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
+def _scan_page(
+    entry: _PdfCacheEntry,
+    page_index: int,
+    import_format: str,
+) -> PdfPagePlan:
     page = entry.pike_pdf.pages[page_index]
     pdfium_page = entry.pdfium_pdf[page_index]
     try:
@@ -1053,7 +1109,7 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
         rotation = int(_number(_inherited(page.obj, "/Rotate", 0), 0)) % 360
         objects, pdfium_images = _page_objects(pdfium_page)
         strategy = "render"
-        extension = ".png"
+        extension = ".jpg" if import_format == "jpeg" else ".png"
         encoded_sha = None
         pixel_sha = None
         sample_sha = None
@@ -1146,8 +1202,10 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
                 lossless = _lossless_candidate(stream)
                 if lossless is not None:
                     (
-                        extension, width, height, pixel_sha, sample_sha, source_mode
+                        extension, width, height, pixel_sha, sample_sha, source_mode,
                     ) = lossless
+                    if import_format == "jpeg":
+                        extension = ".jpg"
                     strategy = "lossless"
                     reason = "safe_lossless_image"
                     xobject_name = selected_name
@@ -1173,6 +1231,7 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
             reason=reason,
             xobject_name=xobject_name,
             source_identity=entry.identity,
+            import_format=import_format,
         )
     except PdfImportError:
         raise
@@ -1187,61 +1246,86 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
             pass
 
 
-def scan_pdf(file_path: str) -> tuple[PdfSourceIdentity, list[PdfPagePlan]]:
+def _plans_for_format(entry: _PdfCacheEntry, import_format: str) -> list[PdfPagePlan]:
+    plans = entry.plans.get(import_format)
+    if plans is None:
+        plans = tuple(
+            _scan_page(entry, page_index, import_format)
+            for page_index in range(len(entry.pike_pdf.pages))
+        )
+        entry.plans[import_format] = plans
+    return list(plans)
+
+
+@contextmanager
+def _borrow_pdf_entry(file_path: str, identity: PdfSourceIdentity):
     global _ACTIVE_SCANS
     abs_path = os.path.abspath(file_path)
     cache_key = (PDF_PAGE_PLAN_SCHEMA, abs_path)
+    stale_entry = None
+    entry = None
+    new_entry = False
+    completed = False
     with _CACHE_CONDITION:
         while _CACHE_CLOSING:
             _CACHE_CONDITION.wait()
-        scan_generation = _CACHE_GENERATION
+        generation = _CACHE_GENERATION
         _ACTIVE_SCANS += 1
-
-    stale_entry = None
-    entry = None
+        cached = _PDF_CACHE.get(cache_key)
+        if cached is not None and _same_identity(cached.identity, identity):
+            _PDF_CACHE.move_to_end(cache_key)
+            cached.lock.acquire()
+            entry = cached
+        elif cached is not None:
+            stale_entry = _PDF_CACHE.pop(cache_key)
     try:
-        identity = _source_identity(abs_path)
-        with _CACHE_CONDITION:
-            cached = _PDF_CACHE.get(cache_key)
-            if cached is not None and _same_identity(cached.identity, identity):
-                _PDF_CACHE.move_to_end(cache_key)
-                return cached.identity, list(cached.plans)
-            if cached is not None:
-                stale_entry = _PDF_CACHE.pop(cache_key)
         if stale_entry is not None:
             _close_entry(stale_entry)
-        entry = _open_documents(abs_path, identity)
-        with entry.lock:
-            entry.plans = tuple(
-                _scan_page(entry, page_index)
-                for page_index in range(len(entry.pike_pdf.pages))
-            )
-        plans = list(entry.plans)
-
-        evicted: list[_PdfCacheEntry] = []
-        with _CACHE_CONDITION:
-            cache_entry = scan_generation == _CACHE_GENERATION
-            if cache_entry:
-                replaced = _PDF_CACHE.pop(cache_key, None)
-                if replaced is not None:
-                    evicted.append(replaced)
-                _PDF_CACHE[cache_key] = entry
-                while len(_PDF_CACHE) > PDF_CACHE_LIMIT:
-                    _path, old_entry = _PDF_CACHE.popitem(last=False)
-                    evicted.append(old_entry)
-        for old_entry in evicted:
-            _close_entry(old_entry)
-        if not cache_entry:
-            _close_entry(entry)
-        return identity, plans
-    except Exception:
-        if entry is not None:
-            _close_entry(entry)
-        raise
+        if entry is None:
+            entry = _open_documents(abs_path, identity)
+            new_entry = True
+            entry.lock.acquire()
+        yield entry
+        completed = True
     finally:
+        if entry is not None:
+            entry.lock.release()
+        evicted: list[_PdfCacheEntry] = []
+        close_new_entry = False
+        if new_entry and completed:
+            with _CACHE_CONDITION:
+                cache_entry = generation == _CACHE_GENERATION and not _CACHE_CLOSING
+                if cache_entry:
+                    replaced = _PDF_CACHE.pop(cache_key, None)
+                    if replaced is not None and replaced is not entry:
+                        evicted.append(replaced)
+                    _PDF_CACHE[cache_key] = entry
+                    while len(_PDF_CACHE) > PDF_CACHE_LIMIT:
+                        _path, old_entry = _PDF_CACHE.popitem(last=False)
+                        evicted.append(old_entry)
+                else:
+                    close_new_entry = True
+            for old_entry in evicted:
+                _close_entry(old_entry)
+            if close_new_entry:
+                _close_entry(entry)
+        elif new_entry and entry is not None:
+            _close_entry(entry)
         with _CACHE_CONDITION:
             _ACTIVE_SCANS -= 1
             _CACHE_CONDITION.notify_all()
+
+
+def scan_pdf(
+    file_path: str,
+    import_format: str = "png",
+) -> tuple[PdfSourceIdentity, list[PdfPagePlan]]:
+    abs_path = os.path.abspath(file_path)
+    import_format = normalize_pdf_import_format(import_format)
+    identity = _source_identity(abs_path)
+    with _borrow_pdf_entry(abs_path, identity) as entry:
+        plans = _plans_for_format(entry, import_format)
+    return identity, plans
 
 
 @contextmanager
@@ -1251,35 +1335,25 @@ def _entry_for_plan(file_path: str, plan: PdfPagePlan):
             "PDF_SOURCE_CHANGED", page_index=plan.page_index,
             retryable=True, detail_code="plan_schema_mismatch"
         )
-    identity, _plans = scan_pdf(file_path)
+    abs_path = os.path.abspath(file_path)
+    identity = _source_identity(abs_path)
     if not _same_identity(identity, plan.source_identity):
         raise PdfImportError(
             "PDF_SOURCE_CHANGED", page_index=plan.page_index,
             retryable=True, detail_code="plan_source_mismatch"
         )
-    cache_key = (PDF_PAGE_PLAN_SCHEMA, os.path.abspath(file_path))
-    with _CACHE_LOCK:
-        entry = _PDF_CACHE.get(cache_key)
-        if entry is None:
-            raise PdfImportError(
-                "PDF_SOURCE_CHANGED", page_index=plan.page_index,
-                retryable=True, detail_code="plan_source_mismatch"
-            )
+    with _borrow_pdf_entry(abs_path, identity) as entry:
+        plans = _plans_for_format(entry, plan.import_format)
         if (
             plan.page_index < 0
-            or plan.page_index >= len(entry.plans)
-            or entry.plans[plan.page_index] != plan
+            or plan.page_index >= len(plans)
+            or plans[plan.page_index] != plan
         ):
             raise PdfImportError(
                 "PDF_SOURCE_CHANGED", page_index=plan.page_index,
                 retryable=True, detail_code="plan_source_mismatch"
             )
-        _PDF_CACHE.move_to_end(cache_key)
-        entry.lock.acquire()
-    try:
         yield entry
-    finally:
-        entry.lock.release()
 
 
 def _plan_stream(entry: _PdfCacheEntry, plan: PdfPagePlan) -> object:
@@ -1348,15 +1422,23 @@ def _write_lossless(
         ):
             raise ValueError("source mismatch")
         _check_cancel(should_cancel)
-        if plan.extension == ".tiff":
-            source.save(output_path, format="TIFF", compression="tiff_adobe_deflate")
+        if plan.import_format == "jpeg":
+            encoded = _jpeg_bytes(source)
+            with open(output_path, "wb") as output:
+                output.write(encoded)
         else:
             source.save(output_path, format="PNG", compress_level=6)
         _check_cancel(should_cancel)
         with Image.open(output_path) as saved:
             saved.load()
             _check_cancel(should_cancel)
-            if (
+            if plan.import_format == "jpeg":
+                if (
+                    not _is_jpeg_100_444(saved)
+                    or saved.size != source.size
+                ):
+                    raise ValueError("JPEG roundtrip mismatch")
+            elif (
                 saved.mode != plan.source_mode
                 or saved.size != source.size
                 or _sample_sha(saved) != plan.sample_sha256
@@ -1409,7 +1491,15 @@ def _write_render(
                 if image.size != plan.render_size:
                     raise ValueError("render size mismatch")
                 _check_cancel(should_cancel)
-                image.save(output_path, format="PNG", compress_level=6)
+                if plan.import_format == "jpeg":
+                    image.save(
+                        output_path,
+                        format="JPEG",
+                        quality=100,
+                        subsampling=0,
+                    )
+                else:
+                    image.save(output_path, format="PNG", compress_level=6)
                 _check_cancel(should_cancel)
             finally:
                 try:
@@ -1425,10 +1515,25 @@ def _write_render(
         ) from exc
 
 
-def validate_materialized_page(plan: PdfPagePlan, output_path: str) -> bool:
+def validate_materialized_page(
+    plan: PdfPagePlan,
+    output_path: str,
+    receipt: PdfMaterializationReceipt | None = None,
+) -> bool:
     try:
         if not os.path.isfile(output_path) or os.path.getsize(output_path) <= 0:
             return False
+        if receipt is not None:
+            if (
+                receipt[2:] != (
+                    plan.page_index,
+                    plan.import_format,
+                    plan.source_identity.sha256,
+                )
+                or os.path.getsize(output_path) != receipt[1]
+                or _sha256_file(output_path) != receipt[0]
+            ):
+                return False
         if plan.strategy == "native":
             with open(output_path, "rb") as source:
                 raw = source.read()
@@ -1443,6 +1548,15 @@ def validate_materialized_page(plan: PdfPagePlan, output_path: str) -> bool:
             image.load()
             if image.size != (plan.width, plan.height):
                 return False
+            if plan.import_format == "jpeg":
+                return (
+                    plan.extension == ".jpg"
+                    and _is_jpeg_100_444(image)
+                    and (
+                        plan.encoded_sha256 is None
+                        or _sha256_file(output_path) == plan.encoded_sha256
+                    )
+                )
             if plan.strategy == "lossless":
                 return (
                     image.mode == plan.source_mode
@@ -1480,7 +1594,11 @@ def _materialize_exact(
         )
 
 
-def materialize_page(file_path: str, plan: PdfPagePlan, output_path: str) -> None:
+def materialize_page(
+    file_path: str,
+    plan: PdfPagePlan,
+    output_path: str,
+) -> PdfMaterializationReceipt | None:
     output_path = os.path.abspath(output_path)
     output_dir = os.path.dirname(output_path)
     os.makedirs(output_dir, exist_ok=True)
@@ -1489,6 +1607,7 @@ def materialize_page(file_path: str, plan: PdfPagePlan, output_path: str) -> Non
     try:
         with _entry_for_plan(os.path.abspath(file_path), plan) as entry:
             _materialize_exact(entry, plan, temp_path)
+        receipt = _materialization_receipt(plan, temp_path)
         os.replace(temp_path, output_path)
     except PdfImportError:
         raise
@@ -1503,57 +1622,103 @@ def materialize_page(file_path: str, plan: PdfPagePlan, output_path: str) -> Non
                 os.remove(temp_path)
         except OSError:
             pass
+    return receipt
 
 
 def materialize_transaction(
     file_path: str,
-    items: list[tuple[PdfPagePlan, str]],
+    items: list[
+        tuple[PdfPagePlan, str]
+        | tuple[PdfPagePlan, str, PdfMaterializationReceipt | None]
+    ],
     should_cancel: Callable[[], bool] | None = None,
-) -> None:
+) -> dict[str, PdfMaterializationReceipt]:
     if not items:
-        return
+        return {}
+    normalized_items = [
+        (item[0], item[1], item[2] if len(item) == 3 else None)
+        for item in items
+    ]
     abs_path = os.path.abspath(file_path)
     _check_cancel(should_cancel)
-    parent = os.path.dirname(os.path.abspath(items[0][1]))
-    try:
-        os.makedirs(parent, exist_ok=True)
-        staging_dir = tempfile.mkdtemp(prefix=".pdf_staging_", dir=parent)
-    except OSError as exc:
-        if _is_disk_space_error(exc):
-            raise _disk_space_import_error() from exc
-        raise PdfImportError(
-            "PDF_PAGE_MATERIALIZATION_FAILED", detail_code="publish_failed"
-        ) from exc
-    staged: list[tuple[PdfPagePlan, str, str]] = []
+    staging_dir: str | None = None
+    staged: list[tuple[PdfPagePlan, str, str, PdfMaterializationReceipt | None]] = []
     published: list[str] = []
+    receipts: dict[str, PdfMaterializationReceipt] = {}
     try:
-        with _entry_for_plan(abs_path, items[0][0]) as entry:
-            for plan, _output_path in items:
+        with _entry_for_plan(abs_path, normalized_items[0][0]) as entry:
+            for import_format in {plan.import_format for plan, _output_path, _receipt in normalized_items}:
+                _plans_for_format(entry, import_format)
+            for plan, _output_path, _receipt in normalized_items:
+                plans = entry.plans.get(plan.import_format, ())
                 if (
                     not _same_identity(plan.source_identity, entry.identity)
                     or plan.page_index < 0
-                    or plan.page_index >= len(entry.plans)
-                    or entry.plans[plan.page_index] != plan
+                    or plan.page_index >= len(plans)
+                    or plans[plan.page_index] != plan
                 ):
                     raise PdfImportError(
                         "PDF_SOURCE_CHANGED", page_index=plan.page_index,
                         retryable=True, detail_code="plan_source_mismatch"
                     )
-            for sequence, (plan, destination) in enumerate(items):
+
+            pending: list[tuple[PdfPagePlan, str]] = []
+            for plan, output_path, existing_receipt in normalized_items:
                 _check_cancel(should_cancel)
-                stage_path = os.path.join(
-                    staging_dir, f"{sequence + 1:06d}{plan.extension}"
-                )
+                destination = os.path.abspath(output_path)
+                if not os.path.exists(destination):
+                    pending.append((plan, destination))
+                    continue
+                receipt_required = plan.import_format == "jpeg" and plan.strategy != "native"
+                if (
+                    receipt_required
+                    and existing_receipt is None
+                ) or not validate_materialized_page(plan, destination, existing_receipt):
+                    raise PdfImportError(
+                        "PDF_PAGE_MATERIALIZATION_FAILED", page_index=plan.page_index,
+                        detail_code="output_validation_failed"
+                    )
+                if existing_receipt is not None:
+                    receipts[destination] = existing_receipt
+
+            if not pending:
+                return receipts
+
+            parent = os.path.dirname(pending[0][1])
+            try:
+                os.makedirs(parent, exist_ok=True)
+                staging_dir = tempfile.mkdtemp(prefix=".pdf_staging_", dir=parent)
+            except OSError as exc:
+                if _is_disk_space_error(exc):
+                    raise _disk_space_import_error() from exc
+                raise PdfImportError(
+                    "PDF_PAGE_MATERIALIZATION_FAILED", detail_code="publish_failed"
+                ) from exc
+
+            for sequence, (plan, destination) in enumerate(pending):
+                _check_cancel(should_cancel)
+                stage_path = os.path.join(staging_dir, f"{sequence + 1:06d}{plan.extension}")
                 _materialize_exact(entry, plan, stage_path, should_cancel)
-                staged.append((plan, stage_path, os.path.abspath(destination)))
-            if not all(validate_materialized_page(plan, stage) for plan, stage, _ in staged):
+                generated_receipt = _materialization_receipt(plan, stage_path)
+                staged.append((plan, stage_path, destination, generated_receipt))
+            if not all(
+                validate_materialized_page(plan, stage, generated_receipt)
+                for plan, stage, _destination, generated_receipt in staged
+            ):
                 raise PdfImportError(
                     "PDF_PAGE_MATERIALIZATION_FAILED", detail_code="output_validation_failed"
                 )
-            for plan, stage_path, destination in staged:
+            for plan, stage_path, destination, generated_receipt in staged:
                 _check_cancel(should_cancel)
                 if os.path.exists(destination):
-                    if validate_materialized_page(plan, destination):
+                    existing_receipt = receipts.get(destination)
+                    receipt_required = plan.import_format == "jpeg" and plan.strategy != "native"
+                    if (
+                        (not receipt_required or existing_receipt is not None)
+                        and validate_materialized_page(plan, destination, existing_receipt)
+                    ):
+                        if existing_receipt is not None:
+                            receipts[destination] = existing_receipt
                         continue
                     raise PdfImportError(
                         "PDF_PAGE_MATERIALIZATION_FAILED", page_index=plan.page_index,
@@ -1562,6 +1727,8 @@ def materialize_transaction(
                 os.makedirs(os.path.dirname(destination), exist_ok=True)
                 os.replace(stage_path, destination)
                 published.append(destination)
+                if generated_receipt is not None:
+                    receipts[destination] = generated_receipt
     except (PdfImportError, OperationCancelledError) as exc:
         for destination in published:
             try:
@@ -1583,4 +1750,6 @@ def materialize_transaction(
             "PDF_PAGE_MATERIALIZATION_FAILED", detail_code="publish_failed"
         ) from exc
     finally:
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        if staging_dir is not None:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+    return receipts

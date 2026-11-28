@@ -2580,6 +2580,10 @@ This folder is separate from Auto-Recover snapshots.</source>
         <source>Choose Auto-Save Folder</source>
         <translation>自動保存フォルダーの選択</translation>
     </message>
+    <message>
+        <source>PDF Import Format:</source>
+        <translation>PDFの読み込み形式：</translation>
+    </message>
 </context>
 <context>
     <name>SearchReplaceController</name>
