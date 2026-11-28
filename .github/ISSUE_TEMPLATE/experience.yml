@@ -1,0 +1,92 @@
+name: Reusable experience
+description: Preserve verified steps, conditions, and limits that can help with future work.
+title: "experience: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this for a verified method or lesson that can be reused. Use Task for work that still needs doing and Experiment for a question that still needs testing.
+  - type: input
+    id: summary
+    attributes:
+      label: One-line summary
+      description: In plain language, say what someone can reuse and when it helps.
+    validations:
+      required: true
+  - type: input
+    id: fingerprint
+    attributes:
+      label: Reuse fingerprint
+      description: Situation, method, and expected outcome that distinguish this experience.
+    validations:
+      required: true
+  - type: textarea
+    id: denominator
+    attributes:
+      label: When this applies
+      description: State the eligible situations and scope, or explain why a denominator does not apply.
+    validations:
+      required: true
+  - type: textarea
+    id: method
+    attributes:
+      label: Reusable steps
+      description: Give the steps, needed conditions, commands, and expected result in the order someone should follow them.
+    validations:
+      required: true
+  - type: textarea
+    id: states
+    attributes:
+      label: Failed, unjudged, and unmeasured
+      description: Give counts where applicable, or N/A with a reason.
+      placeholder: |
+        failed: <count>
+        unjudged: <count>
+        unmeasured: <count>
+    validations:
+      required: true
+  - type: dropdown
+    id: evidence_status
+    attributes:
+      label: Evidence status
+      options:
+        - Complete
+        - Partial
+        - Unavailable
+    validations:
+      required: true
+  - type: textarea
+    id: evidence_details
+    attributes:
+      label: Evidence and limits
+      description: State what supports these steps, what may differ in another environment, and whether checks were automatic or human-reviewed.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation commands and results
+      description: List the commands and outcomes that support reuse. Record checks that were not run.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Lesson and decision
+      description: Explain what this experience helps decide or do, including known limits.
+    validations:
+      required: true
+  - type: textarea
+    id: not_run
+    attributes:
+      label: Not run
+      description: Name unrun checks or cases and why, or state that none were skipped.
+    validations:
+      required: true
+  - type: textarea
+    id: follow_up
+    attributes:
+      label: Follow-up links
+      description: Link related issues or pull requests and state when this guidance should be revisited.
+    validations:
+      required: true

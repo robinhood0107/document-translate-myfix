@@ -5,7 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Keep an experiment separate from product changes. Do not attach source material, raw responses, local paths, model files, or generated media to a public issue.
+        Use this for one bounded experiment that informs a decision. Keep it separate from product changes and do not attach source material, raw responses, local paths, model files, or generated media.
+  - type: input
+    id: summary
+    attributes:
+      label: One-line summary
+      description: In plain language, say what question this experiment answers and why.
+    validations:
+      required: true
   - type: input
     id: fingerprint
     attributes:
@@ -24,7 +31,7 @@ body:
     id: denominator
     attributes:
       label: Measurement denominator
-      description: Define the eligible source units and denominator before running the experiment.
+      description: Define eligible units and the actual denominator before running the experiment.
     validations:
       required: true
   - type: textarea
@@ -51,8 +58,8 @@ body:
   - type: textarea
     id: evidence_details
     attributes:
-      label: Evidence status details
-      description: Summarize the evidence collected and its limitations.
+      label: Evidence and limits
+      description: State what supports the result, what is uncertain, and whether checks were automatic or human-reviewed.
     validations:
       required: true
   - type: textarea
@@ -81,5 +88,12 @@ body:
     attributes:
       label: Not run
       description: Name checks or measurements not run and give a reason, or state that none were skipped.
+    validations:
+      required: true
+  - type: textarea
+    id: follow_up
+    attributes:
+      label: Decision and follow-up links
+      description: State what decision follows from the result and link related issues or pull requests.
     validations:
       required: true

@@ -1,0 +1,106 @@
+name: Troubleshooting
+description: Record a repeatable environment or tooling problem and its verified recovery.
+title: "troubleshooting: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this for a repeatable environment or tool problem. Use Bug when product behavior violates an expected rule, and Task for planned maintenance or implementation.
+  - type: input
+    id: summary
+    attributes:
+      label: One-line summary
+      description: In plain language, say what failed and what work it blocks.
+    validations:
+      required: true
+  - type: input
+    id: fingerprint
+    attributes:
+      label: Troubleshooting fingerprint
+      description: Tool or environment, entry point, observed symptom, and known trigger.
+    validations:
+      required: true
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Symptom and conditions
+      description: Describe expected and observed behavior, the environment, and steps that reproduce it. Keep private paths and raw data out.
+    validations:
+      required: true
+  - type: textarea
+    id: cause
+    attributes:
+      label: Cause
+      description: State the confirmed cause, or say what remains unknown and how it was checked.
+    validations:
+      required: true
+  - type: textarea
+    id: denominator
+    attributes:
+      label: Affected units and denominator
+      description: Give the confirmed affected and eligible units, or explain why a count does not apply.
+    validations:
+      required: true
+  - type: textarea
+    id: states
+    attributes:
+      label: Failed, unjudged, and unmeasured
+      description: Give a count for each state, or N/A with a reason.
+      placeholder: |
+        failed: <count>
+        unjudged: <count>
+        unmeasured: <count>
+    validations:
+      required: true
+  - type: dropdown
+    id: evidence_status
+    attributes:
+      label: Evidence status
+      options:
+        - Complete
+        - Partial
+        - Unavailable
+    validations:
+      required: true
+  - type: textarea
+    id: evidence_details
+    attributes:
+      label: Evidence and limits
+      description: State what supports the diagnosis, what is uncertain, and whether checks were automatic or human-reviewed.
+    validations:
+      required: true
+  - type: textarea
+    id: recovery
+    attributes:
+      label: Recovery steps
+      description: List the verified recovery or cleanup steps, or explain why no recovery applies.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation commands and results
+      description: List commands and outcomes. Record checks that were not run.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact and decision
+      description: State who or what is affected, what recovery is safe, and what decision follows.
+    validations:
+      required: true
+  - type: textarea
+    id: not_run
+    attributes:
+      label: Not run
+      description: Name unrun checks and why, or state that none were skipped.
+    validations:
+      required: true
+  - type: textarea
+    id: follow_up
+    attributes:
+      label: Follow-up links
+      description: Link related issues or pull requests and state the next action.
+    validations:
+      required: true
