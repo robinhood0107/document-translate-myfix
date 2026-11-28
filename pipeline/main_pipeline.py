@@ -9,6 +9,7 @@ from pipeline.stage_batched_processor import StageBatchedProcessor
 from pipeline.webtoon_batch import WebtoonBatchProcessor
 from modules.ocr.selection import STAGE_BATCHED_WORKFLOW_MODE
 from modules.utils.windows_installation import assert_selected_windows_models_installed
+from PySide6.QtCore import QCoreApplication
 
 class ComicTranslatePipeline:
     """Main pipeline orchestrator for comic translation."""
@@ -157,18 +158,50 @@ class ComicTranslatePipeline:
         self.translation_handler.translate_webtoon_visible_area(single_block)
     
     # Batch processing methods
-    def batch_process(self, selected_paths=None):
+    def batch_process(
+        self,
+        selected_paths=None,
+        *,
+        execution_settings=None,
+        run_lock_token=None,
+    ):
         """Regular batch processing."""
-        workflow_mode = self.main_page.settings_page.get_workflow_mode()
+        stage_processor = getattr(self, "stage_batched_processor", None)
+        if isinstance(stage_processor, StageBatchedProcessor):
+            run_lock = getattr(stage_processor, "_stage_run_lock", None)
+            active_token = getattr(stage_processor, "_stage_run_lock_token", None)
+            if (
+                run_lock is not None
+                and run_lock.locked()
+                and active_token is not run_lock_token
+            ):
+                raise RuntimeError(
+                    QCoreApplication.translate(
+                        "StageBatchedProcessor",
+                        "A Stage-Batched run is already active.",
+                    )
+                )
         paths = list(selected_paths or self.main_page.image_files or [])
+        settings_page = (
+            execution_settings.settings_page
+            if execution_settings is not None
+            else self.main_page.settings_page
+        )
+        workflow_mode = settings_page.get_workflow_mode()
+        if workflow_mode == STAGE_BATCHED_WORKFLOW_MODE:
+            if execution_settings is None and run_lock_token is None:
+                return self.stage_batched_processor.batch_process(paths)
+            return self.stage_batched_processor.batch_process(
+                paths,
+                execution_settings=execution_settings,
+                run_lock_token=run_lock_token,
+            )
         source_lang = self.main_page.s_combo.currentText()
         source_lang_english = self.main_page.lang_mapping.get(source_lang, source_lang)
         assert_selected_windows_models_installed(
             self.main_page.settings_page,
             source_lang_english,
         )
-        if workflow_mode == STAGE_BATCHED_WORKFLOW_MODE:
-            return self.stage_batched_processor.batch_process(paths)
         return self.batch_processor.batch_process(paths)
     
     def webtoon_batch_process(self, selected_paths=None):

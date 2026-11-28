@@ -3709,6 +3709,18 @@ Restart now?</source>
 <context>
     <name>StageBatchedProcessor</name>
     <message>
+        <source>A runtime identity changed during the Stage-Batched run.</source>
+        <translation>この Stage-Batched の実行中にランタイム ID が変更されました。</translation>
+    </message>
+    <message>
+        <source>A Stage-Batched run is already active.</source>
+        <translation>Stage-Batched はすでに実行中です。</translation>
+    </message>
+    <message>
+        <source>The Stage-Batched run could not start with the captured settings.</source>
+        <translation>取得した設定で Stage-Batched を開始できませんでした。</translation>
+    </message>
+    <message>
         <source>Managed runtime GPU release was not confirmed.</source>
         <translation>管理ランタイムの GPU メモリ解放を確認できませんでした。</translation>
     </message>

@@ -68,8 +68,8 @@ class InpaintingHandler:
         self.inpainter_runtime_contract: dict[str, Any] = {}
         self.last_profile_change_release: dict[str, Any] = {}
 
-    def _ensure_inpainter(self):
-        settings_page = self.main_page.settings_page
+    def _ensure_inpainter(self, settings_page=None):
+        settings_page = settings_page or self.main_page.settings_page
         runtime = get_inpainter_runtime(settings_page)
         inpainter_key = runtime['key']
         runtime_signature = (
@@ -280,7 +280,7 @@ class InpaintingHandler:
         if image is None or mask is None:
             return None
 
-        self._ensure_inpainter()
+        self._ensure_inpainter(settings_page=settings_page)
         config = get_config(settings_page)
         inpaint_input_img = self.inpainter_cache(image, mask, config)
         inpaint_input_img = imk.convert_scale_abs(inpaint_input_img) 
@@ -298,6 +298,7 @@ class InpaintingHandler:
         positive_claim_raw_mask: np.ndarray | None = None,
         protected_corner_mask: np.ndarray | None = None,
         protect_mask: np.ndarray | None = None,
+        settings_page=None,
     ):
         self.last_inpaint_edit_mask = None
         self.last_inpaint_evidence = ()
@@ -335,9 +336,9 @@ class InpaintingHandler:
             if positive_claim_raw_mask is not None
             else None
         )
-        self._ensure_inpainter()
+        self._ensure_inpainter(settings_page=settings_page)
         if config is None:
-            config = get_config(self.main_page.settings_page)
+            config = get_config(settings_page or self.main_page.settings_page)
         blocks = list(blk_list or [])
         device = str(
             getattr(

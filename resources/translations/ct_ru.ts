@@ -3709,6 +3709,18 @@ Restart now?</source>
 <context>
     <name>StageBatchedProcessor</name>
     <message>
+        <source>A runtime identity changed during the Stage-Batched run.</source>
+        <translation>Во время запуска Stage-Batched изменилась идентичность среды выполнения.</translation>
+    </message>
+    <message>
+        <source>A Stage-Batched run is already active.</source>
+        <translation>Запуск Stage-Batched уже выполняется.</translation>
+    </message>
+    <message>
+        <source>The Stage-Batched run could not start with the captured settings.</source>
+        <translation>Не удалось запустить Stage-Batched с зафиксированными настройками.</translation>
+    </message>
+    <message>
         <source>Managed runtime GPU release was not confirmed.</source>
         <translation>Не удалось подтвердить освобождение памяти GPU управляемой средой выполнения.</translation>
     </message>

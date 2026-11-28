@@ -23,6 +23,7 @@ from typing import Any, Mapping
 logger = logging.getLogger(__name__)
 
 RUN_REPORT_SCHEMA_VERSION = 2
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # 사람이 읽는 표에서 쓰는 단계 이름.
 STAGE_LABELS: dict[str, str] = {
@@ -171,6 +172,7 @@ def build_run_report(
     run_id: str = "",
     terminal_status: str = "unknown",
     processing_status: str = "unknown",
+    execution_settings_identity: Mapping[str, Any] | None = None,
     report_status: str = "unknown",
     cleanup_status: str = "unknown",
     pipeline_cleanup_status: str = "unknown",
@@ -528,8 +530,16 @@ def build_run_report(
             if quality_status == "completed"
             else "incomplete"
         )
+    safe_execution_identity = _safe_execution_settings_identity(
+        execution_settings_identity
+    )
     return {
         "schema_version": RUN_REPORT_SCHEMA_VERSION,
+        **(
+            {"execution_settings_identity": safe_execution_identity}
+            if safe_execution_identity is not None
+            else {}
+        ),
         "run_id": run_id,
         "terminal_status": overall_terminal_status,
         "processing_status": processing_status,
@@ -660,6 +670,51 @@ def build_run_report(
     }
 
 
+def _safe_execution_settings_identity(
+    value: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    stage_hashes = value.get("stage_configuration_sha256")
+    if not isinstance(stage_hashes, Mapping):
+        return None
+    safe_stages = {
+        str(stage): digest
+        for stage, digest in stage_hashes.items()
+        if stage in {"detect", "ocr", "translate", "inpaint", "render", "output"}
+        and isinstance(digest, str)
+        and _SHA256_RE.fullmatch(digest)
+    }
+    runtime_hashes = value.get("runtime_identity_sha256")
+    safe_runtime = {
+        str(stage): digest
+        for stage, digest in runtime_hashes.items()
+        if stage in {"ocr", "translate", "inpaint", "render"}
+        and isinstance(digest, str)
+        and _SHA256_RE.fullmatch(digest)
+    } if isinstance(runtime_hashes, Mapping) else {}
+    identity = value.get("identity_sha256")
+    languages = value.get("page_languages_sha256")
+    if (
+        value.get("schema_version") != 1
+        or value.get("workflow_mode") != "stage_batched_pipeline"
+        or not isinstance(identity, str)
+        or not _SHA256_RE.fullmatch(identity)
+        or not isinstance(languages, str)
+        or not _SHA256_RE.fullmatch(languages)
+        or len(safe_stages) != len(stage_hashes)
+    ):
+        return None
+    return {
+        "schema_version": 1,
+        "workflow_mode": "stage_batched_pipeline",
+        "identity_sha256": identity,
+        "page_languages_sha256": languages,
+        "stage_configuration_sha256": safe_stages,
+        "runtime_identity_sha256": safe_runtime,
+    }
+
+
 def _report_base_name(report: Mapping[str, Any], run_id: str | None = None) -> str:
     stamp = re.sub(
         r"[^A-Za-z0-9_-]+",
@@ -772,6 +827,11 @@ def render_run_report_text(report: Mapping[str, Any]) -> str:
         else "미측정"
     )
     lines.append(f"페이지: {page_count_text}")
+    execution_identity = report.get("execution_settings_identity")
+    if isinstance(execution_identity, Mapping) and execution_identity.get("identity_sha256"):
+        lines.append(
+            f"Execution settings identity SHA-256: {execution_identity['identity_sha256']}"
+        )
     quality = report.get("quality") or {}
     if quality.get("status") != "completed" or quality.get("review_page_count") or quality.get("failed_page_count"):
         failed_count = quality.get("failed_page_count")

@@ -82,6 +82,8 @@ class PipelineStatusPanel(QtWidgets.QFrame):
         self._output_root = ""
         self._details_visible = True
         self._current_state = "idle"
+        self._cancel_action_available = True
+        self._cancel_signal_generation = 0
         self._series_queue_pause_visible = False
         self._series_queue_pause_requested = False
         self._window_geometry = QtCore.QRect()
@@ -433,6 +435,8 @@ class PipelineStatusPanel(QtWidgets.QFrame):
         # 새 실행은 사용자가 이전에 닫아둔 의도를 초기화한다. 닫힘은 그 실행에만
         # 적용되고, 다음 실행의 진행 상황은 다시 보여야 한다.
         self._closed_by_user = False
+        self._cancel_signal_generation += 1
+        self._cancel_action_available = True
         self.cancel_auto_close()
         self._user_positioned = False
         self.set_logs_visible(True)
@@ -651,11 +655,19 @@ class PipelineStatusPanel(QtWidgets.QFrame):
         self._relayout_action_buttons()
 
     def _on_cancel_clicked(self) -> None:
-        if not self.cancel_button.isEnabled():
+        if not self.cancel_button.isEnabled() or not self._cancel_action_available:
             return
+        generation = self._cancel_signal_generation
         self._show_cancel_feedback()
         self._process_feedback_events()
-        QtCore.QTimer.singleShot(0, self, self.cancel_requested.emit)
+        QtCore.QTimer.singleShot(
+            0,
+            self,
+            lambda: self.cancel_requested.emit()
+            if generation == self._cancel_signal_generation
+            and self._cancel_action_available
+            else None,
+        )
 
     def _update_left_column_width(self) -> None:
         total_width = max(self.width(), self.minimumWidth())
@@ -952,6 +964,15 @@ class PipelineStatusPanel(QtWidgets.QFrame):
         phase = str(event.get("phase") or "")
         status = str(event.get("status") or "")
         panel_state = str(event.get("panel_state") or "").strip().lower()
+        cancel_available = (
+            str(event.get("step_key") or "") != "finalizing_archive"
+            and phase not in {"done", "error"}
+            and status not in {"failed", "cancelled", "paused"}
+            and panel_state not in {"done", "failed", "cancelled", "paused"}
+        )
+        if self._cancel_action_available and not cancel_available:
+            self._cancel_signal_generation += 1
+        self._cancel_action_available = cancel_available
         page_total = int(event.get("page_total") or 0)
         page_index = event.get("page_index")
         service_key = str(event.get("service") or "-")
@@ -1132,8 +1153,12 @@ class PipelineStatusPanel(QtWidgets.QFrame):
         self.pause_button.setVisible(state == "running" and self._series_queue_pause_visible)
         self.series_board_button.setVisible(state == "running" and self._series_queue_pause_visible)
         self.current_item_button.setVisible(state == "running" and self._series_queue_pause_visible)
-        self.cancel_button.setVisible(state in {"running", "cancelling"})
-        self.cancel_button.setEnabled(state == "running")
+        self.cancel_button.setVisible(
+            state in {"running", "cancelling"} and self._cancel_action_available
+        )
+        self.cancel_button.setEnabled(
+            state == "running" and self._cancel_action_available
+        )
         self.report_button.setVisible(state in {"running", "cancelling", "done", "failed", "cancelled", "paused"})
         self.retry_button.setVisible(state == "failed")
         self.settings_button.setVisible(state == "failed")

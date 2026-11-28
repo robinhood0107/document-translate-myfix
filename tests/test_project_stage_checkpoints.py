@@ -1499,9 +1499,16 @@ class ProjectStageCheckpointTests(unittest.TestCase):
             self.assertFalse(Path(f"{project_file}.cache").exists())
 
             main.project_checkpoint_reference_persisted = True
+            captured_settings = SimpleNamespace(
+                get_project_checkpoint_settings=lambda: {"enabled": True}
+            )
+            main.settings_page = SimpleNamespace(
+                get_project_checkpoint_settings=lambda: {"enabled": False}
+            )
             store = open_project_stage_checkpoint_store(
                 main,
                 initialize=True,
+                settings_page=captured_settings,
             )
             self.assertIsNotNone(store)
             self.assertTrue(Path(f"{project_file}.cache").is_dir())

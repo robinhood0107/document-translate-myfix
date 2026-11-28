@@ -35,6 +35,19 @@ class _FakeMain(QtCore.QObject):
         self._batch_cancel_requested = False
 
 
+class _FailingThreadPool(QtCore.QThreadPool):
+    def __init__(self, fail_on_attempt: int) -> None:
+        super().__init__()
+        self.fail_on_attempt = fail_on_attempt
+        self.start_attempts = 0
+
+    def start(self, runnable, priority: int = 0) -> None:
+        self.start_attempts += 1
+        if self.start_attempts == self.fail_on_attempt:
+            raise RuntimeError("synthetic threadpool submission failure")
+        super().start(runnable, priority)
+
+
 class _FakeOverlay(QtCore.QObject):
     close_requested = QtCore.Signal()
 
@@ -96,6 +109,77 @@ class TaskRunnerQueueRecoveryTests(unittest.TestCase):
                 return True
         return False
 
+    def test_first_submission_failure_runs_error_finished_and_successor_once(self) -> None:
+        pool = _FailingThreadPool(fail_on_attempt=1)
+        self.main.threadpool = pool
+        executed: list[str] = []
+        errors = []
+        finished: list[str] = []
+
+        self.runner.run_threaded(
+            lambda: executed.append("failed"),
+            error_callback=errors.append,
+            finished_callback=lambda: finished.append("failed"),
+        )
+        self.runner.run_threaded(lambda: executed.append("successor"))
+
+        self.assertTrue(
+            self._drain(lambda: "successor" in executed and not self.runner.is_processing_queue),
+            "queue did not recover after the first submission failed",
+        )
+        self.assertEqual(executed, ["successor"])
+        self.assertEqual(len(errors), 1)
+        self.assertIs(errors[0][0], RuntimeError)
+        self.assertEqual(finished, ["failed"])
+        self.assertEqual(pool.start_attempts, 2)
+        self.assertIsNone(self.main.current_worker)
+        self.assertIsNone(self.runner._current_operation)
+
+    def test_busy_queue_recovers_after_later_submission_failure(self) -> None:
+        pool = _FailingThreadPool(fail_on_attempt=2)
+        self.main.threadpool = pool
+        first_started = Event()
+        release_first = Event()
+        executed: list[str] = []
+        errors = []
+        finished: list[str] = []
+
+        self.runner.run_threaded(
+            lambda: (first_started.set(), release_first.wait()),
+        )
+        try:
+            self.assertTrue(self._drain(first_started.is_set), "leading operation never started")
+            self.runner.run_threaded(
+                lambda: executed.append("failed"),
+                error_callback=errors.append,
+                finished_callback=lambda: finished.append("failed"),
+            )
+            self.runner.run_threaded(lambda: executed.append("successor"))
+        finally:
+            release_first.set()
+
+        self.assertTrue(
+            self._drain(lambda: "successor" in executed and not self.runner.is_processing_queue),
+            "busy queue did not recover after a later submission failed",
+        )
+        self.assertEqual(executed, ["successor"])
+        self.assertEqual(len(errors), 1)
+        self.assertIs(errors[0][0], RuntimeError)
+        self.assertEqual(finished, ["failed"])
+        self.assertEqual(pool.start_attempts, 3)
+        self.assertIsNone(self.main.current_worker)
+        self.assertIsNone(self.runner._current_operation)
+
+    def test_immediate_submission_failure_reaches_archive_owner(self) -> None:
+        self.main.threadpool = _FailingThreadPool(fail_on_attempt=1)
+
+        with self.assertRaisesRegex(RuntimeError, "threadpool submission failure"):
+            self.runner.run_threaded_immediate(lambda: None)
+
+        self.assertIsNone(self.main.current_worker)
+        self.assertFalse(self.runner.is_processing_queue)
+        self.assertIsNone(self.runner._current_operation)
+
     def test_queued_operation_runs_after_a_raising_finished_callback(self) -> None:
         """A failing finished callback must not wedge the queue for every later task."""
 
@@ -153,6 +237,93 @@ class TaskRunnerQueueRecoveryTests(unittest.TestCase):
             error_callback,
             finished_callback,
             _discarded_callback=discarded_callback,
+        )
+
+    def test_controller_forwards_regular_discard_callback(self) -> None:
+        task_runner = Mock()
+        main = SimpleNamespace(task_runner_ctrl=task_runner)
+        callback = Mock()
+        result_callback = Mock()
+        error_callback = Mock()
+        finished_callback = Mock()
+        discarded_callback = Mock()
+
+        ComicTranslate.run_threaded(
+            main,
+            callback,
+            result_callback,
+            error_callback,
+            finished_callback,
+            _discarded_callback=discarded_callback,
+        )
+
+        task_runner.run_threaded.assert_called_once_with(
+            callback,
+            result_callback,
+            error_callback,
+            finished_callback,
+            _discarded_callback=discarded_callback,
+        )
+
+    def test_regular_queued_operation_invokes_discard_callback_when_cleared(self) -> None:
+        first_started = Event()
+        release_first = Event()
+        executed = []
+        discarded = []
+
+        self.runner.run_threaded(
+            lambda: (first_started.set(), release_first.wait())
+        )
+        try:
+            self.assertTrue(self._drain(first_started.is_set), "leading operation never started")
+            self.runner.run_threaded(
+                lambda: executed.append("queued"),
+                _discarded_callback=lambda: discarded.append("discarded"),
+            )
+            self.assertEqual(len(self.runner.operation_queue), 1)
+
+            self.runner.clear_operation_queue()
+
+            self.assertEqual(discarded, ["discarded"])
+            self.assertEqual(executed, [])
+        finally:
+            release_first.set()
+
+        self.assertTrue(
+            self._drain(lambda: not self.runner.is_processing_queue),
+            "runner stayed busy after discarding a regular queued operation",
+        )
+
+    def test_targeted_cancel_discards_only_the_matching_operation(self) -> None:
+        first_started = Event()
+        release_first = Event()
+        other_started = Event()
+        discarded = []
+
+        self.runner.run_threaded(
+            lambda: (first_started.set(), release_first.wait())
+        )
+        try:
+            self.assertTrue(self._drain(first_started.is_set), "leading operation never started")
+            current_worker = self.main.current_worker
+            target = lambda: self.fail("cancelled queued operation started")
+            self.runner.run_threaded(
+                target,
+                _discarded_callback=lambda: discarded.append("target"),
+            )
+            self.runner.run_threaded(lambda: other_started.set())
+
+            self.assertTrue(self.runner.cancel_operation(target))
+            self.assertEqual(discarded, ["target"])
+            self.assertIs(self.main.current_worker, current_worker)
+            self.assertFalse(current_worker.is_cancelled)
+            self.assertEqual(len(self.runner.operation_queue), 1)
+        finally:
+            release_first.set()
+
+        self.assertTrue(
+            self._drain(lambda: other_started.is_set() and not self.runner.is_processing_queue),
+            "unmatched queued operation was not preserved",
         )
 
     def test_operation_queued_after_a_cleared_queue_still_runs(self) -> None:

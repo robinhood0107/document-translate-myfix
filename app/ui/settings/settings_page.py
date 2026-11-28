@@ -933,9 +933,10 @@ class SettingsPage(QtWidgets.QWidget):
         if callable(mark_dirty):
             mark_dirty()
 
-    def get_paddleocr_vl_settings(self):
-        persisted_settings = QSettings("ComicLabs", "ComicTranslate")
-        migrate_paddle_crop_direct_transport(persisted_settings)
+    def get_paddleocr_vl_settings(self, *, migrate: bool = True):
+        if migrate:
+            persisted_settings = QSettings("ComicLabs", "ComicTranslate")
+            migrate_paddle_crop_direct_transport(persisted_settings)
         server_url = self.ui.paddleocr_vl_server_url_input.text().strip()
         if not server_url:
             server_url = self.ui.paddleocr_vl_page.DEFAULT_SERVER_URL
@@ -979,9 +980,10 @@ class SettingsPage(QtWidgets.QWidget):
             ),
         }
 
-    def get_gemma_local_server_settings(self):
+    def get_gemma_local_server_settings(self, *, migrate: bool = True):
         persisted_settings = QSettings("ComicLabs", "ComicTranslate")
-        migrate_retired_gemma_request_mode(persisted_settings)
+        if migrate:
+            migrate_retired_gemma_request_mode(persisted_settings)
         return {
             "chunk_size": int(self.ui.gemma_chunk_size_spinbox.value()),
             "max_completion_tokens": int(self.ui.gemma_max_completion_tokens_spinbox.value()),

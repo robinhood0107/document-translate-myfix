@@ -28,7 +28,7 @@ from pipeline.stage_batched_processor import StageBatchedProcessor  # noqa: E402
 
 class ContainerStartupOverlapsDetectionTests(unittest.TestCase):
     def test_the_container_prewarm_runs_before_the_detect_sweep(self) -> None:
-        source = inspect.getsource(StageBatchedProcessor.batch_process)
+        source = inspect.getsource(StageBatchedProcessor._batch_process_owned)
         self.assertLess(
             source.index("_start_ocr_container_prewarm(policy)"),
             source.index("self._detect_all(pages, policy)"),
@@ -37,7 +37,7 @@ class ContainerStartupOverlapsDetectionTests(unittest.TestCase):
     def test_the_model_load_still_waits_for_detection(self) -> None:
         """PR #242 의 결정은 그대로다. 모델 적재는 검출 뒤에 남는다."""
 
-        source = inspect.getsource(StageBatchedProcessor.batch_process)
+        source = inspect.getsource(StageBatchedProcessor._batch_process_owned)
         self.assertLess(
             source.index("self._detect_all(pages, policy)"),
             source.index("_start_ocr_prewarm(policy)"),
@@ -46,7 +46,7 @@ class ContainerStartupOverlapsDetectionTests(unittest.TestCase):
     def test_the_model_load_waits_for_the_container(self) -> None:
         """같은 코디네이터를 두 스레드가 동시에 만지면 안 된다."""
 
-        source = inspect.getsource(StageBatchedProcessor.batch_process)
+        source = inspect.getsource(StageBatchedProcessor._batch_process_owned)
         self.assertLess(
             source.index("_await_ocr_container_prewarm()"),
             source.index("_start_ocr_prewarm(policy)"),

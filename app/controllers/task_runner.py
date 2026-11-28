@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import traceback
 from collections import deque
 from typing import TYPE_CHECKING, Callable
 
@@ -21,6 +22,7 @@ class TaskRunnerController:
         self.operation_queue = deque()
         self.is_processing_queue = False
         self._queue_generation = 0
+        self._current_operation = None
 
     def run_threaded(
         self,
@@ -29,6 +31,7 @@ class TaskRunnerController:
         error_callback: Callable = None,
         finished_callback: Callable = None,
         *args,
+        _discarded_callback: Callable = None,
         **kwargs,
     ):
         return self._queue_operation(
@@ -37,6 +40,7 @@ class TaskRunnerController:
             error_callback,
             finished_callback,
             *args,
+            _discarded_callback=_discarded_callback,
             **kwargs,
         )
 
@@ -73,6 +77,7 @@ class TaskRunnerController:
         error_callback: Callable = None,
         finished_callback: Callable = None,
         *args,
+        _discarded_callback: Callable = None,
         **kwargs,
     ):
         operation = {
@@ -82,6 +87,7 @@ class TaskRunnerController:
             "result_callback": result_callback,
             "error_callback": error_callback,
             "finished_callback": finished_callback,
+            "_discarded_callback": _discarded_callback,
             "args": args,
             "kwargs": kwargs,
         }
@@ -100,6 +106,7 @@ class TaskRunnerController:
 
         self.is_processing_queue = True
         operation = self.operation_queue.popleft()
+        self._current_operation = operation
 
         def enhanced_finished_callback():
             # 호출자가 준 콜백이 예외를 던져도 큐는 계속 진행해야 한다. 그렇지
@@ -112,6 +119,8 @@ class TaskRunnerController:
             except Exception:
                 logger.exception("Finished callback failed for a queued operation.")
             finally:
+                if self._current_operation is operation:
+                    self._current_operation = None
                 QtCore.QTimer.singleShot(
                     0,
                     self.main,
@@ -129,17 +138,27 @@ class TaskRunnerController:
             if operation["result_callback"]:
                 operation["result_callback"](result)
 
-        self._execute_single_operation(
-            operation["callback"],
-            enhanced_result_callback,
-            enhanced_error_callback,
-            enhanced_finished_callback,
-            *operation["args"],
-            _progress_callback=operation.get("progress_callback"),
-            _inject_progress=bool(operation.get("inject_progress")),
-            _queue_generation=queue_generation,
-            **operation["kwargs"],
-        )
+        try:
+            self._execute_single_operation(
+                operation["callback"],
+                enhanced_result_callback,
+                enhanced_error_callback,
+                enhanced_finished_callback,
+                *operation["args"],
+                _progress_callback=operation.get("progress_callback"),
+                _inject_progress=bool(operation.get("inject_progress")),
+                _queue_generation=queue_generation,
+                **operation["kwargs"],
+            )
+        except Exception as exc:
+            logger.exception("Failed to submit a queued operation.")
+            error_tuple = (type(exc), exc, traceback.format_exc())
+
+            def settle_submit_failure() -> None:
+                enhanced_error_callback(error_tuple)
+                enhanced_finished_callback()
+
+            QtCore.QTimer.singleShot(0, self.main, settle_submit_failure)
 
     def _execute_single_operation(
         self,
@@ -210,8 +229,14 @@ class TaskRunnerController:
                 lambda: QtCore.QTimer.singleShot(0, self.main, _clear_current_worker)
             )
 
+        previous_worker = getattr(self.main, "current_worker", None)
         self.main.current_worker = worker
-        self.main.threadpool.start(worker)
+        try:
+            self.main.threadpool.start(worker)
+        except Exception:
+            if getattr(self.main, "current_worker", None) is worker:
+                self.main.current_worker = previous_worker
+            raise
 
     def run_threaded_immediate(
         self,
@@ -245,6 +270,33 @@ class TaskRunnerController:
                     callback()
                 except Exception:
                     logger.exception("Discarded callback failed for a queued operation.")
+
+    def cancel_operation(self, callback: Callable) -> bool:
+        current = self._current_operation
+        if current is not None and current.get("callback") is callback:
+            worker = getattr(self.main, "current_worker", None)
+            if worker is not None:
+                worker.cancel()
+            return True
+
+        discarded = []
+        remaining = deque()
+        for operation in self.operation_queue:
+            if operation.get("callback") is callback:
+                discarded.append(operation)
+            else:
+                remaining.append(operation)
+        if not discarded:
+            return False
+        self.operation_queue = remaining
+        for operation in discarded:
+            callback = operation.get("_discarded_callback")
+            if callback:
+                try:
+                    callback()
+                except Exception:
+                    logger.exception("Discarded callback failed for a cancelled operation.")
+        return True
 
     def cancel_current_task(self):
         if self.main.current_worker:

@@ -50,6 +50,7 @@ class CacheManager:
         device=None,
         *,
         resolved_ocr_model=None,
+        cache_identity: str | None = None,
     ):
         """Generate cache key for OCR results"""
         image_hash = self._generate_image_hash(image)
@@ -59,9 +60,12 @@ class CacheManager:
             ocr_model,
             resolved_ocr_model=resolved_ocr_model,
         )
+        key = (image_hash, ocr_model, source_lang, device)
         if cache_version:
-            return (image_hash, ocr_model, source_lang, device, cache_version)
-        return (image_hash, ocr_model, source_lang, device)
+            key += (cache_version,)
+        if cache_identity:
+            key += (cache_identity,)
+        return key
 
     @classmethod
     def _default_ocr_cache_version(
