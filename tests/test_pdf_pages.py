@@ -22,7 +22,11 @@ import pikepdf
 from PIL import Image, ImageCms, features
 
 from modules.utils import pdf_pages as pdf_pages_module
-from modules.utils.file_handler import FileHandler
+from modules.utils.file_handler import (
+    FileHandler,
+    ensure_prepared_path_materialized,
+    get_prepared_path_source,
+)
 from modules.utils.exceptions import OperationCancelledError
 from modules.ocr.base import OCREngine
 from modules.utils.archives import list_archive_image_entries
@@ -33,6 +37,7 @@ from modules.utils.pdf_pages import (
     _page_objects,
     _requested_dpi,
     PdfImportError,
+    PdfPagePlan,
     _render_dimensions,
     close_pdf_cache,
     materialize_page,
@@ -54,6 +59,29 @@ def _append_duplicate_image(pdf: pikepdf.Pdf) -> None:
     page.obj["/Contents"] = pikepdf.Array(
         [page.obj["/Contents"], page.obj["/Contents"]]
     )
+
+
+def _jpeg_sampling_factors(path: str) -> list[int]:
+    data = Path(path).read_bytes()
+    offset = 2
+    while offset < len(data):
+        if data[offset] != 0xFF:
+            offset += 1
+            continue
+        while data[offset] == 0xFF:
+            offset += 1
+        marker = data[offset]
+        offset += 1
+        if marker in {0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF}:
+            components = data[offset + 7]
+            return [
+                data[offset + 9 + 3 * index]
+                for index in range(components)
+            ]
+        if marker in {0xD8, 0xD9} or 0xD0 <= marker <= 0xD7:
+            continue
+        offset += int.from_bytes(data[offset : offset + 2], "big")
+    return []
 
 
 class PdfPagesTests(unittest.TestCase):
@@ -505,19 +533,438 @@ class PdfPagesTests(unittest.TestCase):
         self.assertTrue(validate_materialized_page(plans[0], output))
         self._assert_working_image_contract(output)
 
-    def test_flate_cmyk_is_lossless_tiff(self) -> None:
+    def test_flate_rgb_can_be_imported_as_jpeg_without_changing_native_pages(self) -> None:
+        flate_pdf, _images = self._image_pdf(image_format="PNG")
+        flate_copy = self._path("flate.pdf")
+        os.replace(flate_pdf, flate_copy)
+        flate_pdf = flate_copy
+        source_identity, png_plans = scan_pdf(flate_pdf, "png")
+        with mock.patch(
+            "modules.utils.pdf_pages._jpeg_bytes",
+            wraps=pdf_pages_module._jpeg_bytes,
+        ) as jpeg_encoder:
+            _jpeg_identity, jpeg_plans = scan_pdf(flate_pdf, "jpeg")
+            self.assertEqual(jpeg_encoder.call_count, 0)
+
+        self.assertEqual(jpeg_plans[0].strategy, "lossless")
+        self.assertEqual(jpeg_plans[0].extension, ".jpg")
+        self.assertEqual(jpeg_plans[0].import_format, "jpeg")
+        self.assertIsNone(jpeg_plans[0].encoded_sha256)
+        self.assertIsNone(jpeg_plans[0].encoded_size)
+        self.assertEqual(jpeg_plans[0].source_identity, source_identity)
+        self.assertEqual(png_plans[0].schema_version, jpeg_plans[0].schema_version)
+        jpeg_output = self._path("converted.jpg")
+        with mock.patch(
+            "modules.utils.pdf_pages._jpeg_bytes",
+            wraps=pdf_pages_module._jpeg_bytes,
+        ) as jpeg_encoder:
+            receipt = materialize_page(flate_pdf, jpeg_plans[0], jpeg_output)
+            self.assertEqual(jpeg_encoder.call_count, 1)
+        self.assertIsNotNone(receipt)
+        with Image.open(jpeg_output) as image:
+            self.assertEqual(image.format, "JPEG")
+            self.assertEqual(image.mode, "RGB")
+            self.assertTrue(all(value == 1 for table in image.quantization.values() for value in table))
+        self.assertEqual(_jpeg_sampling_factors(jpeg_output), [0x11, 0x11, 0x11])
+        self.assertTrue(validate_materialized_page(jpeg_plans[0], jpeg_output, receipt))
+        forged_output = self._path("forged.jpg")
+        Image.new("RGB", (120, 80), (220, 20, 20)).save(
+            forged_output,
+            "JPEG",
+            quality=100,
+            subsampling=0,
+        )
+        self.assertFalse(validate_materialized_page(jpeg_plans[0], forged_output, receipt))
+
+        native_pdf, native_images = self._image_pdf(image_format="JPEG")
+        _identity, native_plans = scan_pdf(native_pdf, "png")
+        _identity, native_jpeg_plans = scan_pdf(native_pdf, "jpeg")
+        self.assertEqual(native_plans[0].strategy, "native")
+        self.assertEqual(native_plans[0].extension, ".jpg")
+        self.assertEqual(native_jpeg_plans[0].strategy, "native")
+        self.assertEqual(native_jpeg_plans[0].extension, ".jpg")
+        native_output = self._path("native.jpg")
+        materialize_page(native_pdf, native_plans[0], native_output)
+        self.assertEqual(Path(native_output).read_bytes(), Path(native_images[0]).read_bytes())
+        native_jpeg_output = self._path("native_requested_jpeg.jpg")
+        materialize_page(native_pdf, native_jpeg_plans[0], native_jpeg_output)
+        self.assertEqual(
+            Path(native_jpeg_output).read_bytes(),
+            Path(native_images[0]).read_bytes(),
+        )
+
+        close_pdf_cache(flate_pdf)
+        after_eviction = self._path("after_eviction.jpg")
+        materialize_page(flate_pdf, jpeg_plans[0], after_eviction)
+        self.assertTrue(validate_materialized_page(jpeg_plans[0], after_eviction))
+
+    def test_rendered_page_uses_selected_jpeg_format(self) -> None:
+        pdf_path = self._path("blank.pdf")
+        with pikepdf.new() as pdf:
+            pdf.add_blank_page(page_size=(72, 72))
+            pdf.save(pdf_path)
+        plan = scan_pdf(pdf_path, "jpeg")[1][0]
+        self.assertEqual(plan.strategy, "render")
+        self.assertEqual(plan.extension, ".jpg")
+        output = self._path("blank.jpg")
+        materialize_page(pdf_path, plan, output)
+        with Image.open(output) as image:
+            self.assertEqual(image.format, "JPEG")
+            self.assertEqual(image.mode, "RGB")
+            self.assertTrue(all(value == 1 for table in image.quantization.values() for value in table))
+        self.assertEqual(_jpeg_sampling_factors(output), [0x11, 0x11, 0x11])
+        self.assertTrue(validate_materialized_page(plan, output))
+        invalid_output = self._path("blank_invalid.jpg")
+        Image.new("RGB", plan.render_size, (255, 255, 255)).save(
+            invalid_output,
+            "JPEG",
+            quality=95,
+            subsampling=2,
+        )
+        self.assertFalse(validate_materialized_page(plan, invalid_output))
+
+    def test_flate_cmyk_uses_pdfium_rgb_instead_of_tiff(self) -> None:
         pdf_path, _images = self._image_pdf(image_format="TIFF", mode="CMYK")
         _identity, plans = scan_pdf(pdf_path)
 
-        self.assertEqual(plans[0].strategy, "lossless")
-        self.assertEqual(plans[0].extension, ".tiff")
-        output = self._path("page.tiff")
+        self.assertEqual(plans[0].strategy, "render")
+        self.assertEqual(plans[0].extension, ".png")
+        output = self._path("page.png")
         materialize_page(pdf_path, plans[0], output)
         with Image.open(output) as image:
-            self.assertEqual(image.mode, "CMYK")
-            self.assertEqual(image.size, (120, 80))
+            self.assertEqual(image.mode, "RGB")
+            self.assertEqual(image.size, plans[0].render_size)
         self.assertTrue(validate_materialized_page(plans[0], output))
         self._assert_working_image_contract(output)
+
+    def test_file_handler_preflight_accepts_two_formats_for_one_pdf(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG", count=2)
+        handler = FileHandler()
+        png_paths = handler.prepare_files([pdf_path], import_format="png")
+        jpeg_paths = handler.prepare_files([pdf_path], extend=True, import_format="jpeg")
+
+        self.assertFalse(os.path.exists(png_paths[1]))
+        self.assertFalse(os.path.exists(jpeg_paths[1]))
+        self.assertEqual(handler.preflight_for_processing(png_paths + jpeg_paths), 4)
+        self.assertTrue(handler.pre_materialize(png_paths + jpeg_paths))
+        self.assertTrue(os.path.isfile(png_paths[1]))
+        self.assertTrue(os.path.isfile(jpeg_paths[1]))
+        self.assertTrue(png_paths[1].endswith(".png"))
+        self.assertTrue(jpeg_paths[1].endswith(".jpg"))
+        jpeg_source = get_prepared_path_source(jpeg_paths[1])
+        self.assertIsNotNone(jpeg_source["entry"].get("materialized_receipt"))
+
+    def test_mixed_format_transaction_hashes_source_once(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG")
+        png_plan = scan_pdf(pdf_path, "png")[1][0]
+        jpeg_plan = scan_pdf(pdf_path, "jpeg")[1][0]
+
+        with mock.patch(
+            "modules.utils.pdf_pages._source_identity",
+            wraps=pdf_pages_module._source_identity,
+        ) as identity:
+            materialize_transaction(
+                pdf_path,
+                [
+                    (png_plan, self._path("mixed_transaction.png")),
+                    (jpeg_plan, self._path("mixed_transaction.jpg")),
+                ],
+            )
+
+        self.assertEqual(identity.call_count, 1)
+
+    def test_prepared_jpeg_receipt_rejects_valid_but_replaced_image(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG")
+        handler = FileHandler()
+        self.addCleanup(handler.cleanup)
+        prepared = handler.prepare_files([pdf_path], import_format="jpeg")
+        original = Path(prepared[0]).read_bytes()
+        source = get_prepared_path_source(prepared[0])
+        entry = source["entry"]
+        self.assertIsNotNone(entry.get("materialized_receipt"))
+
+        Image.new("RGB", (120, 80), (220, 20, 20)).save(
+            prepared[0],
+            "JPEG",
+            quality=100,
+            subsampling=0,
+        )
+        self.assertTrue(ensure_prepared_path_materialized(prepared[0]))
+        self.assertEqual(Path(prepared[0]).read_bytes(), original)
+
+    def test_two_lazy_callers_serialize_jpeg_publish_and_receipt(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG", count=2)
+        handler = FileHandler()
+        self.addCleanup(handler.cleanup)
+        prepared = handler.prepare_files([pdf_path], import_format="jpeg")
+        page_path = prepared[1]
+        entry = get_prepared_path_source(page_path)["entry"]
+        published = threading.Event()
+        release_first = threading.Event()
+        second_started = threading.Event()
+        second_saw_unreceipted_file = threading.Event()
+        second_deleted_file = threading.Event()
+        call_lock = threading.Lock()
+        page_materializations = 0
+        real_materialize_page = pdf_pages_module.materialize_page
+        real_isfile = os.path.isfile
+        real_remove = os.remove
+
+        def pause_after_publish(*args, **kwargs):
+            nonlocal page_materializations
+            receipt = real_materialize_page(*args, **kwargs)
+            with call_lock:
+                page_materializations += 1
+                first_call = page_materializations == 1
+            if first_call:
+                published.set()
+                self.assertTrue(release_first.wait(timeout=5))
+            return receipt
+
+        def observe_isfile(path):
+            exists = real_isfile(path)
+            if (
+                threading.current_thread().name.endswith("_1")
+                and os.path.abspath(os.fspath(path)) == os.path.abspath(page_path)
+                and exists
+                and entry.get("materialized_receipt") is None
+            ):
+                second_saw_unreceipted_file.set()
+            return exists
+
+        def observe_remove(path, *args, **kwargs):
+            if (
+                threading.current_thread().name.endswith("_1")
+                and os.path.abspath(os.fspath(path)) == os.path.abspath(page_path)
+            ):
+                second_deleted_file.set()
+            return real_remove(path, *args, **kwargs)
+
+        with mock.patch(
+            "modules.utils.archives.materialize_page",
+            side_effect=pause_after_publish,
+        ), mock.patch(
+            "modules.utils.pdf_pages._jpeg_bytes",
+            wraps=pdf_pages_module._jpeg_bytes,
+        ) as jpeg_encoder, mock.patch(
+            "modules.utils.file_handler.os.path.isfile",
+            side_effect=observe_isfile,
+        ), mock.patch(
+            "modules.utils.file_handler.os.remove",
+            side_effect=observe_remove,
+        ):
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="receipt-race") as executor:
+                first = executor.submit(ensure_prepared_path_materialized, page_path)
+                self.assertTrue(published.wait(timeout=5))
+                self.assertIsNone(entry.get("materialized_receipt"))
+
+                def ensure_second() -> bool:
+                    second_started.set()
+                    return ensure_prepared_path_materialized(page_path)
+
+                second = executor.submit(ensure_second)
+                try:
+                    self.assertTrue(second_started.wait(timeout=5))
+                    self.assertFalse(second_saw_unreceipted_file.wait(timeout=0.5))
+                finally:
+                    release_first.set()
+                self.assertTrue(first.result(timeout=5))
+                self.assertTrue(second.result(timeout=5))
+
+        self.assertFalse(second_deleted_file.is_set())
+        self.assertEqual(page_materializations, 1)
+        self.assertEqual(jpeg_encoder.call_count, 1)
+        receipt = entry.get("materialized_receipt")
+        self.assertIsNotNone(receipt)
+        self.assertTrue(validate_materialized_page(
+            PdfPagePlan.from_dict(entry["pdf_plan"]), page_path, receipt
+        ))
+
+    def test_transaction_reuses_receipt_and_preserves_replaced_output(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG")
+        plan = scan_pdf(pdf_path, "jpeg")[1][0]
+        output = self._path("receipt_transaction.jpg")
+        receipt = materialize_transaction(pdf_path, [(plan, output)])[
+            os.path.abspath(output)
+        ]
+        original = Path(output).read_bytes()
+
+        repeated = materialize_transaction(pdf_path, [(plan, output, receipt)])
+        self.assertEqual(repeated[os.path.abspath(output)], receipt)
+        self.assertEqual(Path(output).read_bytes(), original)
+
+        Image.new("RGB", (120, 80), (220, 20, 20)).save(
+            output,
+            "JPEG",
+            quality=100,
+            subsampling=0,
+        )
+        forged = Path(output).read_bytes()
+        with self.assertRaises(PdfImportError) as raised:
+            materialize_transaction(pdf_path, [(plan, output, receipt)])
+
+        self.assertEqual(raised.exception.detail_code, "output_validation_failed")
+        self.assertEqual(Path(output).read_bytes(), forged)
+
+    def test_mixed_transaction_checks_existing_receipts_before_staging(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG")
+        jpeg_plan = scan_pdf(pdf_path, "jpeg")[1][0]
+        png_plan = scan_pdf(pdf_path, "png")[1][0]
+        existing_jpeg = self._path("existing_receipt.jpg")
+        new_png = self._path("new_after_existing.png")
+        receipt = materialize_transaction(pdf_path, [(jpeg_plan, existing_jpeg)])[os.path.abspath(
+            existing_jpeg
+        )]
+        original_jpeg = Path(existing_jpeg).read_bytes()
+        materialized_formats = []
+        real_materialize = pdf_pages_module._materialize_exact
+        real_replace = os.replace
+
+        def record_format(entry, plan, output_path, should_cancel=None):
+            materialized_formats.append(plan.import_format)
+            return real_materialize(entry, plan, output_path, should_cancel)
+
+        def fail_new_png(source, destination):
+            if ".pdf_staging_" in os.fspath(source) and os.path.abspath(destination) == new_png:
+                raise OSError("injected PNG publication failure")
+            return real_replace(source, destination)
+
+        with mock.patch(
+            "modules.utils.pdf_pages._materialize_exact",
+            side_effect=record_format,
+        ), mock.patch(
+            "modules.utils.pdf_pages.os.replace",
+            side_effect=fail_new_png,
+        ), mock.patch(
+            "modules.utils.pdf_pages._jpeg_bytes",
+            wraps=pdf_pages_module._jpeg_bytes,
+        ) as jpeg_encoder:
+            with self.assertRaises(PdfImportError):
+                materialize_transaction(
+                    pdf_path,
+                    [
+                        (jpeg_plan, existing_jpeg, receipt),
+                        (png_plan, new_png),
+                    ],
+                )
+            self.assertEqual(materialized_formats, ["png"])
+            self.assertEqual(jpeg_encoder.call_count, 0)
+            self.assertEqual(Path(existing_jpeg).read_bytes(), original_jpeg)
+            self.assertFalse(os.path.exists(new_png))
+
+            forged_jpeg = self._path("forged_existing_receipt.jpg")
+            Image.new("RGB", (120, 80), (220, 20, 20)).save(
+                forged_jpeg,
+                "JPEG",
+                quality=100,
+                subsampling=0,
+            )
+            forged = Path(forged_jpeg).read_bytes()
+            materialized_formats.clear()
+            with self.assertRaises(PdfImportError):
+                materialize_transaction(
+                    pdf_path,
+                    [
+                        (jpeg_plan, forged_jpeg, receipt),
+                        (png_plan, new_png),
+                    ],
+                )
+            self.assertEqual(materialized_formats, [])
+            self.assertEqual(Path(forged_jpeg).read_bytes(), forged)
+            self.assertFalse(os.path.exists(new_png))
+
+    def test_concurrent_formats_share_pdf_handles_and_materialize_separately(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG")
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            format_futures = {
+                import_format: executor.submit(scan_pdf, pdf_path, import_format)
+                for import_format in ("png", "jpeg")
+            }
+            plans = {
+                import_format: future.result()[1][0]
+                for import_format, future in format_futures.items()
+            }
+            outputs = {
+                "png": self._path("concurrent_format.png"),
+                "jpeg": self._path("concurrent_format.jpg"),
+            }
+            materialize_futures = [
+                executor.submit(
+                    materialize_transaction,
+                    pdf_path,
+                    [(plans[import_format], outputs[import_format])],
+                )
+                for import_format in ("png", "jpeg")
+            ]
+            for future in materialize_futures:
+                future.result()
+
+        self.assertEqual(len(_PDF_CACHE), 1)
+        self.assertTrue(validate_materialized_page(plans["png"], outputs["png"]))
+        self.assertTrue(validate_materialized_page(plans["jpeg"], outputs["jpeg"]))
+
+    def test_cache_clear_waits_for_mixed_format_transaction(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG")
+        plans = {
+            import_format: scan_pdf(pdf_path, import_format)[1][0]
+            for import_format in ("png", "jpeg")
+        }
+        entered = threading.Event()
+        release = threading.Event()
+        close_started = threading.Event()
+        real_materialize = pdf_pages_module._materialize_exact
+        real_close = pdf_pages_module.close_pdf_cache
+
+        def paused_materialize(entry, plan, output_path, should_cancel=None):
+            if not entered.is_set():
+                entered.set()
+                self.assertTrue(release.wait(timeout=5))
+            return real_materialize(entry, plan, output_path, should_cancel)
+
+        def close_cache(path=None):
+            close_started.set()
+            return real_close(path)
+
+        outputs = {
+            "png": self._path("clear_transaction.png"),
+            "jpeg": self._path("clear_transaction.jpg"),
+        }
+        with mock.patch(
+            "modules.utils.pdf_pages._materialize_exact",
+            side_effect=paused_materialize,
+        ), mock.patch(
+            "modules.utils.pdf_pages.close_pdf_cache",
+            side_effect=close_cache,
+        ):
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                transaction = executor.submit(
+                    materialize_transaction,
+                    pdf_path,
+                    [
+                        (plans["png"], outputs["png"]),
+                        (plans["jpeg"], outputs["jpeg"]),
+                    ],
+                )
+                self.assertTrue(entered.wait(timeout=5))
+                close = executor.submit(pdf_pages_module.close_pdf_cache, pdf_path)
+                try:
+                    self.assertTrue(close_started.wait(timeout=5))
+                    self.assertFalse(close.done())
+                finally:
+                    release.set()
+                receipts = transaction.result(timeout=5)
+                close.result(timeout=5)
+
+        self.assertTrue(os.path.isfile(outputs["png"]))
+        self.assertTrue(os.path.isfile(outputs["jpeg"]))
+        self.assertIn(os.path.abspath(outputs["jpeg"]), receipts)
+        self.assertTrue(
+            validate_materialized_page(
+                plans["jpeg"],
+                outputs["jpeg"],
+                receipts[os.path.abspath(outputs["jpeg"])],
+            )
+        )
 
     def test_alpha_and_16_bit_images_force_render(self) -> None:
         alpha_path = self._path("alpha.png")
@@ -1211,16 +1658,78 @@ class PdfPagesTests(unittest.TestCase):
         os.replace(last_path, renamed)
         self.assertTrue(os.path.isfile(renamed))
 
+    def test_lru_eviction_waits_for_cached_plan_borrower(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="PNG")
+        source_path = self._path("borrowed.pdf")
+        os.replace(pdf_path, source_path)
+        scan_pdf(source_path, "png")
+        entry = _PDF_CACHE[(pdf_pages_module.PDF_PAGE_PLAN_SCHEMA, os.path.abspath(source_path))]
+        scan_waiting = threading.Event()
+        release_scan = threading.Event()
+        third_fill_done = threading.Event()
+
+        class GateLock:
+            def __init__(self) -> None:
+                self._lock = threading.RLock()
+                self._gated = False
+
+            def acquire(self, *args, **kwargs):
+                if (
+                    not self._gated
+                    and threading.current_thread().name.startswith("pdf-plan-scan")
+                ):
+                    self._gated = True
+                    scan_waiting.set()
+                    if not release_scan.wait(timeout=5):
+                        raise TimeoutError("scan lock barrier timed out")
+                return self._lock.acquire(*args, **kwargs)
+
+            def release(self) -> None:
+                self._lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *_args) -> None:
+                self.release()
+
+        entry.lock = GateLock()
+        eviction_paths = []
+        for index in range(4):
+            source, _ = self._image_pdf(image_format="JPEG")
+            target = self._path(f"eviction_{index}.pdf")
+            os.replace(source, target)
+            eviction_paths.append(target)
+
+        def fill_cache() -> None:
+            for index, path in enumerate(eviction_paths):
+                scan_pdf(path)
+                if index == 2:
+                    third_fill_done.set()
+
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="pdf-plan-scan") as scan_executor:
+            scan_future = scan_executor.submit(scan_pdf, source_path, "jpeg")
+            self.assertTrue(scan_waiting.wait(timeout=5))
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="pdf-eviction") as eviction_executor:
+                eviction_future = eviction_executor.submit(fill_cache)
+                try:
+                    self.assertFalse(third_fill_done.wait(timeout=1))
+                finally:
+                    release_scan.set()
+                self.assertEqual(scan_future.result(timeout=5)[1][0].import_format, "jpeg")
+                eviction_future.result(timeout=5)
+
     def test_cache_close_waits_for_active_scan_and_prevents_reinsertion(self) -> None:
         pdf_path, _images = self._image_pdf(image_format="JPEG")
         entered = threading.Event()
         release = threading.Event()
         real_scan_page = pdf_pages_module._scan_page
 
-        def slow_scan_page(entry, page_index):
+        def slow_scan_page(entry, page_index, import_format):
             entered.set()
             self.assertTrue(release.wait(timeout=5))
-            return real_scan_page(entry, page_index)
+            return real_scan_page(entry, page_index, import_format)
 
         with mock.patch(
             "modules.utils.pdf_pages._scan_page", side_effect=slow_scan_page

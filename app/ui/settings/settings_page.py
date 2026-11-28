@@ -52,6 +52,7 @@ from app.update_checker import UpdateChecker
 from app.shortcuts import get_default_shortcuts
 from modules.utils.device import is_gpu_available
 from modules.utils.paths import get_default_project_autosave_dir, get_user_data_dir
+from modules.utils.pdf_pages import normalize_pdf_import_format
 from app.projects.series_state_v1 import normalize_series_settings
 from modules.utils.notification_sound import (
     SYSTEM_SOUND_MODE,
@@ -714,6 +715,7 @@ class SettingsPage(QtWidgets.QWidget):
             self.ui.inpainter_device_combo,
             self.ui.inpainter_precision_combo,
             self.ui.auto_max_font_profile_combo,
+            self.ui.project_page.pdf_import_format_combo,
         ]
         for widget in combo_widgets:
             widget.currentTextChanged.connect(self._save_settings_if_not_loading)
@@ -1148,6 +1150,11 @@ class SettingsPage(QtWidgets.QWidget):
             "auto_export_translation_md": auto_export_translation_md,
         }
 
+    def get_pdf_import_format(self) -> str:
+        return normalize_pdf_import_format(
+            self.ui.project_page.pdf_import_format_combo.currentData()
+        )
+
     def get_series_settings(self) -> dict[str, object]:
         return normalize_series_settings(self.ui.series_page.get_settings())
 
@@ -1334,6 +1341,7 @@ class SettingsPage(QtWidgets.QWidget):
                 if checkpoint_checkbox is not None
                 else {"enabled": False}
             ),
+            "pdf_import": {"format": self.get_pdf_import_format()},
             "llm": self.get_llm_settings(),
             "text_rendering": self.get_text_rendering_settings(),
             "export": self.get_export_settings(),
@@ -1468,6 +1476,15 @@ class SettingsPage(QtWidgets.QWidget):
     def load_settings(self):
         self._loading_settings = True
         settings = QSettings("ComicLabs", "ComicTranslate")
+        pdf_import_format = normalize_pdf_import_format(
+            settings.value("pdf_import/format", "png")
+        )
+        pdf_import_index = self.ui.project_page.pdf_import_format_combo.findData(
+            pdf_import_format
+        )
+        self.ui.project_page.pdf_import_format_combo.setCurrentIndex(
+            max(pdf_import_index, 0)
+        )
         migrate_retired_gemma_request_mode(settings)
         migrate_retired_gemma_model(settings)
         migrate_managed_runtime_to_llamacpp(settings)

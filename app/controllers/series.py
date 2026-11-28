@@ -692,6 +692,7 @@ class SeriesController(QtCore.QObject):
         selected_paths: list[str],
         global_settings: dict[str, object],
         series_settings: dict[str, object],
+        pdf_import_format: str,
     ) -> dict[str, object]:
         items = []
         embedded_projects = []
@@ -704,6 +705,7 @@ class SeriesController(QtCore.QObject):
                 queue_index=index,
                 source_lang=source_lang,
                 target_lang=target_lang,
+                pdf_import_format=pdf_import_format,
             )
             items.append(item)
             embedded_projects.append(project)
@@ -812,6 +814,7 @@ class SeriesController(QtCore.QObject):
                 return
             target_path = ensure_project_extension(file_name, SERIES_PROJECT_FILE_EXT)
             global_settings = self._series_global_settings_from_main()
+            pdf_import_format = self.main.settings_page.get_pdf_import_format()
             series_settings = self.main.settings_page.get_series_settings()
             self.main.loading.setVisible(True)
             create_dialog = Messages.show_busy(
@@ -838,6 +841,7 @@ class SeriesController(QtCore.QObject):
                 selected_paths,
                 global_settings,
                 series_settings,
+                pdf_import_format,
             )
 
         def on_error(error_tuple) -> None:
@@ -1476,6 +1480,7 @@ class SeriesController(QtCore.QObject):
             return
         root_dir = str(self.series_manifest.get("root_dir") or os.path.dirname(paths[0]))
         global_settings = normalize_series_global_settings(self.series_manifest.get("global_settings"))
+        pdf_import_format = self.main.settings_page.get_pdf_import_format()
         self.main.loading.setVisible(True)
         busy_dialog = Messages.show_busy(
             self.main,
@@ -1509,6 +1514,7 @@ class SeriesController(QtCore.QObject):
             paths=list(paths),
             source_lang=str(global_settings.get("source_language") or "Japanese"),
             target_lang=str(global_settings.get("target_language") or "English"),
+            pdf_import_format=pdf_import_format,
         )
 
     def request_global_settings_change(self, values: dict[str, object]) -> None:

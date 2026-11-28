@@ -6,6 +6,7 @@ import threading
 from PySide6.QtCore import QCoreApplication
 
 from .archives import (
+    archive_entry_materialization_lock,
     close_comic_cache,
     close_pdf_cache,
     inspect_archive_entry_dimensions,
@@ -64,14 +65,30 @@ def ensure_prepared_path_materialized(path: str) -> bool:
         archive_path = str(source.get("archive_path", ""))
         entry = source.get("entry")
         if archive_path.lower().endswith(".pdf") and isinstance(entry, dict):
+            with archive_entry_materialization_lock(entry):
+                return _ensure_prepared_path_materialized(abs_path, source)
+    return _ensure_prepared_path_materialized(abs_path, source)
+
+
+def _ensure_prepared_path_materialized(abs_path: str, source: dict | None) -> bool:
+    if source is not None:
+        archive_path = str(source.get("archive_path", ""))
+        entry = source.get("entry")
+        if archive_path.lower().endswith(".pdf") and isinstance(entry, dict):
             plan_value = entry.get("pdf_plan")
             if isinstance(plan_value, dict):
                 plan = PdfPagePlan.from_dict(plan_value)
-                if validate_materialized_page(plan, abs_path):
+                receipt = entry.get("materialized_receipt")
+                receipt_required = plan.import_format == "jpeg" and plan.strategy != "native"
+                if (
+                    (not receipt_required or receipt is not None)
+                    and validate_materialized_page(plan, abs_path, receipt)
+                ):
                     return True
                 try:
                     if os.path.isfile(abs_path):
                         os.remove(abs_path)
+                    entry.pop("materialized_receipt", None)
                 except OSError:
                     return False
     try:
@@ -119,6 +136,7 @@ class FileHandler:
         file_paths: list[str],
         extend: bool = False,
         progress_callback=None,
+        import_format: str = "png",
     ):
         def report(stage: str, message: str, *, current: int = 0, total: int = 0, detail: str = ""):
             if callable(progress_callback):
@@ -162,7 +180,7 @@ class FileHandler:
                 temp_dir = tempfile.mkdtemp(prefix=temp_prefix, dir=archive_dir)
                 warning_start = len(self._pdf_import_warnings)
                 try:
-                    entries = list_archive_image_entries(path)
+                    entries = list_archive_image_entries(path, import_format)
                     total = len(entries)
                     digits = len(str(total)) if total > 0 else 1
                     image_paths: list[str] = []
@@ -259,7 +277,7 @@ class FileHandler:
         paths: list[str],
         should_cancel=None,
     ) -> int:
-        canonical_plans: dict[str, list[PdfPagePlan]] = {}
+        canonical_plans: dict[tuple[str, str], list[PdfPagePlan]] = {}
         selected_pdf_paths = 0
         resources: list[tuple[str, int, int]] = []
 
@@ -290,10 +308,11 @@ class FileHandler:
                     )
                 plan = PdfPagePlan.from_dict(plan_value)
                 selected_pdf_paths += 1
-                plans = canonical_plans.get(archive_path)
+                plan_key = (archive_path, plan.import_format)
+                plans = canonical_plans.get(plan_key)
                 if plans is None:
-                    _identity, plans = scan_pdf(archive_path)
-                    canonical_plans[archive_path] = plans
+                    _identity, plans = scan_pdf(archive_path, plan.import_format)
+                    canonical_plans[plan_key] = plans
                 if (
                     plan.page_index < 0
                     or plan.page_index >= len(plans)

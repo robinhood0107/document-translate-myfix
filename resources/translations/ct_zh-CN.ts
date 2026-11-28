@@ -2579,6 +2579,10 @@ This folder is separate from Auto-Recover snapshots.</source>
         <source>Choose Auto-Save Folder</source>
         <translation>选择自动保存文件夹</translation>
     </message>
+    <message>
+        <source>PDF Import Format:</source>
+        <translation>PDF 导入格式：</translation>
+    </message>
 </context>
 <context>
     <name>SearchReplaceController</name>

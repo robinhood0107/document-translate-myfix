@@ -469,7 +469,11 @@ class ImageStateController:
         return None
 
     def load_initial_image(self, file_paths: List[str]):
-        file_paths = self.main.file_handler.prepare_files(file_paths)
+        pdf_import_format = self.main.settings_page.get_pdf_import_format()
+        file_paths = self.main.file_handler.prepare_files(
+            file_paths,
+            import_format=pdf_import_format,
+        )
         self.main.image_files = file_paths
 
         if file_paths:
@@ -697,12 +701,14 @@ class ImageStateController:
             return
 
         coordinator = self.main.open_workspace_ctrl
+        pdf_import_format = self.main.settings_page.get_pdf_import_format()
 
         def prepare(report_progress):
             return OpenWorkspaceCoordinator.prepare_regular_files(
                 report_progress,
                 self.main,
                 normalized_paths,
+                pdf_import_format,
             )
 
         def commit(prepared: PreparedWorkspace) -> bool:
@@ -913,8 +919,13 @@ class ImageStateController:
                 Messages.close_busy(busy_dialog, force=True)
                 self.main.default_error_handler(error_tuple)
 
+            pdf_import_format = self.main.settings_page.get_pdf_import_format()
             self.main.run_threaded(
-                lambda: self.main.file_handler.prepare_files(paths, True),
+                lambda: self.main.file_handler.prepare_files(
+                    paths,
+                    True,
+                    import_format=pdf_import_format,
+                ),
                 on_files_prepared,
                 on_insert_error,
                 lambda: Messages.close_busy(busy_dialog),

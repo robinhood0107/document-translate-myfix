@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import os
 import hashlib
+import pikepdf
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 from app.projects.project_types import (
     PROJECT_KIND_SERIES,
@@ -16,6 +18,8 @@ from app.projects.project_types import (
     project_file_filter_for_kind,
 )
 from app.projects.series_state_v1 import (
+    add_series_paths,
+    build_series_item_from_path,
     create_series_project,
     filter_series_candidate_paths,
     load_series_project,
@@ -35,6 +39,7 @@ from app.projects.project_state_v2 import (
     load_state_from_proj_file_v2,
     save_state_to_proj_file_v2,
 )
+from modules.utils.file_handler import FileHandler
 
 
 class SeriesStateTests(unittest.TestCase):
@@ -338,6 +343,58 @@ class SeriesStateTests(unittest.TestCase):
             child_path = materialize_series_child_project(series_path, loaded["items"][0], temp_dir=temp_dir)
             with open(child_path, "rb") as fh:
                 self.assertEqual(fh.read(), payload)
+
+    def test_series_create_and_add_pass_captured_pdf_format(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            pdf_path = os.path.join(temp_dir, "source.pdf")
+            series_path = os.path.join(temp_dir, "queue.seriesctpr")
+            with pikepdf.new() as pdf:
+                pdf.add_blank_page(page_size=(72, 72))
+                pdf.save(pdf_path)
+            create_series_project(
+                series_path,
+                root_dir=temp_dir,
+                items=[],
+                embedded_projects=[],
+            )
+            original_prepare = FileHandler.prepare_files
+            captured_formats = []
+
+            def prepare_spy(
+                handler,
+                file_paths,
+                extend=False,
+                progress_callback=None,
+                import_format="png",
+            ):
+                captured_formats.append(import_format)
+                return original_prepare(
+                    handler,
+                    file_paths,
+                    extend,
+                    progress_callback,
+                    import_format,
+                )
+
+            with mock.patch.object(FileHandler, "prepare_files", new=prepare_spy):
+                build_series_item_from_path(
+                    pdf_path,
+                    root_dir=temp_dir,
+                    queue_index=1,
+                    source_lang="Japanese",
+                    target_lang="Korean",
+                    pdf_import_format="jpeg",
+                )
+                add_series_paths(
+                    series_path,
+                    root_dir=temp_dir,
+                    paths=[pdf_path],
+                    source_lang="Japanese",
+                    target_lang="Korean",
+                    pdf_import_format="jpeg",
+                )
+
+            self.assertEqual(captured_formats, ["jpeg", "jpeg"])
 
     def test_series_child_round_trip_preserves_project_glossary(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

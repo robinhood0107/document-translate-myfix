@@ -2580,6 +2580,10 @@ This folder is separate from Auto-Recover snapshots.</source>
         <source>Choose Auto-Save Folder</source>
         <translation>Scegli la cartella di salvataggio automatico</translation>
     </message>
+    <message>
+        <source>PDF Import Format:</source>
+        <translation>Formato di importazione PDF:</translation>
+    </message>
 </context>
 <context>
     <name>SearchReplaceController</name>

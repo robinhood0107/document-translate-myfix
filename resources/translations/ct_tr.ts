@@ -2580,6 +2580,10 @@ This folder is separate from Auto-Recover snapshots.</source>
         <source>Choose Auto-Save Folder</source>
         <translation>Otomatik Kaydetme Klasörünü Seçin</translation>
     </message>
+    <message>
+        <source>PDF Import Format:</source>
+        <translation>PDF İçe Aktarma Biçimi:</translation>
+    </message>
 </context>
 <context>
     <name>SearchReplaceController</name>

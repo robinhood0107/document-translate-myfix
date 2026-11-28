@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from app.controllers.image import ImageStateController
@@ -90,6 +91,9 @@ class ImageStateControllerTests(unittest.TestCase):
         main.project_ctrl = mock.Mock()
         main.file_handler = mock.Mock()
         main.open_workspace_ctrl = mock.Mock()
+        main.settings_page = SimpleNamespace(
+            get_pdf_import_format=mock.Mock(return_value="jpeg")
+        )
         main.image_data = {}
         main.image_history = {}
         main.in_memory_history = {}
@@ -105,6 +109,16 @@ class ImageStateControllerTests(unittest.TestCase):
 
         main.project_ctrl.clear_recovery_checkpoint.assert_not_called()
         controller.clear_state.assert_not_called()
+        main.settings_page.get_pdf_import_format.return_value = "png"
+        prepare = main.open_workspace_ctrl.run.call_args.kwargs["prepare"]
+        with mock.patch(
+            "app.controllers.image.OpenWorkspaceCoordinator.prepare_regular_files"
+        ) as prepare_regular_files:
+            prepare(mock.Mock())
+        self.assertEqual(
+            prepare_regular_files.call_args.args[1:],
+            (main, [os.path.abspath("folder/page.png")], "jpeg"),
+        )
         commit = main.open_workspace_ctrl.run.call_args.kwargs["commit"]
         staged_handler = mock.Mock()
         prepared = mock.Mock(
@@ -123,6 +137,27 @@ class ImageStateControllerTests(unittest.TestCase):
         controller.clear_state.assert_called_once()
         self.assertIs(main.file_handler, staged_handler)
         single_shot.assert_called_once()
+
+    def test_thread_insert_passes_captured_pdf_format_to_worker(self) -> None:
+        main = mock.Mock()
+        main.image_files = ["existing.png"]
+        main.settings_page.get_pdf_import_format.return_value = "jpeg"
+        main.file_handler.prepare_files.return_value = ["new.pdf-page.jpg"]
+        controller = ImageStateController.__new__(ImageStateController)
+        controller.main = main
+
+        with mock.patch("app.controllers.image.Messages.show_busy", return_value=object()):
+            controller.thread_insert(["source.pdf"])
+
+        main.settings_page.get_pdf_import_format.return_value = "png"
+        worker = main.run_threaded.call_args.args[0]
+        worker()
+        main.settings_page.get_pdf_import_format.assert_called_once_with()
+        main.file_handler.prepare_files.assert_called_once_with(
+            ["source.pdf"],
+            True,
+            import_format="jpeg",
+        )
 
     def test_pdf_limit_warning_formats_page_number_and_dimensions(self) -> None:
         main = mock.Mock()
