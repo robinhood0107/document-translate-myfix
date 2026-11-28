@@ -528,6 +528,7 @@ def run_render_job(job: RenderJobInput) -> RenderJobResult:
     renderer.apply_patches(patches or [])
     renderer.add_state_to_image(viewer_state)
     final_rgb = renderer.render_to_image()
+    _check_cancelled(job.is_cancelled)
     final_output_path = write_image_with_format(job.output_path, final_rgb, job.output_format)
 
     return RenderJobResult(

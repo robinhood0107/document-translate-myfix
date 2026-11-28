@@ -285,6 +285,33 @@ class RenderWorkerPurityTests(unittest.TestCase):
                 run_render_job(job)
             self.assertFalse(os.path.exists(job.output_path))
 
+    def test_cancellation_during_rasterize_does_not_publish_output(self) -> None:
+        cancelled = {"value": False}
+
+        def render_and_cancel() -> np.ndarray:
+            cancelled["value"] = True
+            return _nonuniform_image(40, 60)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp_dir,
+            mock.patch(
+                "pipeline.render_worker.ImageSaveRenderer.render_to_image",
+                side_effect=render_and_cancel,
+            ),
+        ):
+            job = _job(tmp_dir, is_cancelled=lambda: cancelled["value"])
+
+            raised_cancelled = False
+            try:
+                run_render_job(job)
+            except OperationCancelledError:
+                raised_cancelled = True
+
+            self.assertFalse(
+                os.path.exists(job.output_path), "cancelled render published its output"
+            )
+            self.assertTrue(raised_cancelled, "cancelled render completed without raising")
+
 
 if __name__ == "__main__":
     unittest.main()
