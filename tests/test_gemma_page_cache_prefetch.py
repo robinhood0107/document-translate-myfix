@@ -39,7 +39,7 @@ class PrefetchOverlapsTheOcrSweepTests(unittest.TestCase):
     def test_the_prefetch_starts_with_the_ocr_prewarm(self) -> None:
         """OCR sweep 71초 뒤에 숨어야 이득이 생긴다."""
 
-        source = inspect.getsource(StageBatchedProcessor.batch_process)
+        source = inspect.getsource(StageBatchedProcessor._batch_process_owned)
         self.assertIn("_start_gemma_page_cache_prefetch()", source)
         self.assertLess(
             source.index("_start_ocr_prewarm(policy)"),

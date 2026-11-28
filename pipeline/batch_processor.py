@@ -150,7 +150,13 @@ class BatchProcessor:
     def _emit_benchmark_event(self, tag: str, image_path: str | None = None, **extra) -> None:
         workflow_mode = ""
         try:
-            workflow_mode = str(self.main_page.settings_page.get_workflow_mode() or "")
+            settings_getter = getattr(self, "_settings_page", None)
+            settings_page = (
+                settings_getter()
+                if callable(settings_getter)
+                else self.main_page.settings_page
+            )
+            workflow_mode = str(settings_page.get_workflow_mode() or "")
         except Exception:
             workflow_mode = ""
         payload = {
@@ -1073,6 +1079,12 @@ class BatchProcessor:
 
     def _start_page_summary(self, image_path: str, source_lang: str, target_lang: str) -> None:
         state = self._ensure_page_state(image_path)
+        settings_getter = getattr(self, "_settings_page", None)
+        settings_page = (
+            settings_getter()
+            if callable(settings_getter)
+            else self.main_page.settings_page
+        )
         summary = self.main_page.image_ctrl.reset_processing_summary(
             image_path, run_type=self._current_run_type()
         )
@@ -1081,7 +1093,7 @@ class BatchProcessor:
             {
                 "source_lang": source_lang,
                 "target_lang": target_lang,
-                "device": resolve_device(self.main_page.settings_page.is_gpu_enabled()),
+                "device": resolve_device(settings_page.is_gpu_enabled()),
                 "stage_status": summary.get("stage_status", {}),
             },
         )

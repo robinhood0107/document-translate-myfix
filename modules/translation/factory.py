@@ -41,7 +41,15 @@ class TranslationFactory:
     DEFAULT_LLM_ENGINE = GPTTranslation
     
     @classmethod
-    def create_engine(cls, settings, source_lang: str, target_lang: str, translator_key: str) -> TranslationEngine:
+    def create_engine(
+        cls,
+        settings,
+        source_lang: str,
+        target_lang: str,
+        translator_key: str,
+        *,
+        cache_scope: str | None = None,
+    ) -> TranslationEngine:
         """
         Create or retrieve an appropriate translation engine based on settings.
         
@@ -56,10 +64,13 @@ class TranslationFactory:
         """
         # Create a cache key based on translator and language pair
         cache_key = cls._create_cache_key(translator_key, source_lang, target_lang, settings)
+        storage_key = cache_key
+        if cache_scope:
+            storage_key = f"stage-batch:{cache_scope}:{cache_key}"
         
         # Return cached engine if available
-        if cache_key in cls._engines:
-            return cls._engines[cache_key]
+        if storage_key in cls._engines:
+            return cls._engines[storage_key]
         
         # Determine engine class and create engine
         engine_class = cls._get_engine_class(translator_key)
@@ -73,8 +84,14 @@ class TranslationFactory:
         
         # Cache the engine
         engine._factory_cache_key = cache_key
-        cls._engines[cache_key] = engine
+        cls._engines[storage_key] = engine
         return engine
+
+    @classmethod
+    def release_cache_scope(cls, cache_scope: str) -> None:
+        prefix = f"stage-batch:{cache_scope}:"
+        for key in [key for key in cls._engines if key.startswith(prefix)]:
+            del cls._engines[key]
     
 
     @classmethod
@@ -122,6 +139,9 @@ class TranslationFactory:
         is_llm = translator_key in cls.LLM_ENGINES
         if is_llm:
             extras["llm"] = settings.get_llm_settings()
+            ocr_getter = getattr(settings, "get_tool_selection", None)
+            if callable(ocr_getter):
+                extras["ocr"] = ocr_getter("ocr")
         if translator_key == "Custom Local Server(Gemma)":
             extras["gemma_local_server"] = settings.get_gemma_local_server_settings()
 

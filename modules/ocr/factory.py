@@ -41,6 +41,7 @@ class OCRFactory:
         ocr_model: str, 
         backend: str = 'onnx',
         selected_ocr_mode: str | None = None,
+        cache_scope: str | None = None,
     ) -> OCREngine:
         """
         Create or retrieve an appropriate OCR engine based on settings.
@@ -62,10 +63,13 @@ class OCRFactory:
             backend,
             selected_ocr_mode=selected_ocr_mode,
         )
+        storage_key = cache_key
+        if cache_scope:
+            storage_key = f"stage-batch:{cache_scope}:{cache_key}"
 
         # 1) if we already made it, return it
-        if cache_key in cls._engines:
-            return cls._engines[cache_key]
+        if storage_key in cls._engines:
+            return cls._engines[storage_key]
 
         # 2) Create the direct/local engine selected in settings.
         engine = cls._create_new_engine(
@@ -75,8 +79,14 @@ class OCRFactory:
             backend,
             selected_ocr_mode=selected_ocr_mode,
         )
-        cls._engines[cache_key] = engine
+        cls._engines[storage_key] = engine
         return engine
+
+    @classmethod
+    def release_cache_scope(cls, cache_scope: str) -> None:
+        prefix = f"stage-batch:{cache_scope}:"
+        for key in [key for key in cls._engines if key.startswith(prefix)]:
+            del cls._engines[key]
     
     @classmethod
     def _create_cache_key(

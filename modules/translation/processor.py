@@ -1,7 +1,8 @@
 import hashlib
 import logging
 import numpy as np
-from typing import Iterable
+from contextlib import contextmanager
+from typing import Any, Callable, Iterable
 from PySide6.QtCore import QCoreApplication
 
 from ..utils.textblock import TextBlock
@@ -38,6 +39,10 @@ class Translator:
         target_lang: str = "",
         *,
         project_glossary: list[dict[str, str]] | None = None,
+        settings_page=None,
+        language_mapping: dict[str, str] | None = None,
+        factory_cache_scope: str | None = None,
+        runtime_identity_observer: Callable[[dict[str, Any]], None] | None = None,
     ):
         """
         Initialize translator with settings and languages.
@@ -48,14 +53,18 @@ class Translator:
             target_lang: Target language name (localized)
         """
         self.main_page = main_page
-        self.settings = main_page.settings_page
+        self.settings = settings_page or main_page.settings_page
+        self._runtime_identity_observer = runtime_identity_observer
+        language_mapping = (
+            main_page.lang_mapping if language_mapping is None else language_mapping
+        )
         
         self.translator_key = self._get_translator_key(self.settings.get_tool_selection('translator'))
         
         self.source_lang = source_lang
-        self.source_lang_en = self._get_english_lang(main_page, self.source_lang)
+        self.source_lang_en = language_mapping.get(self.source_lang, self.source_lang)
         self.target_lang = target_lang
-        self.target_lang_en = self._get_english_lang(main_page, self.target_lang)
+        self.target_lang_en = language_mapping.get(self.target_lang, self.target_lang)
 
         self._local_gemma_runtime_manager: LocalGemmaRuntimeManager | None = None
         if self.translator_key == "Custom Local Server(Gemma)":
@@ -66,11 +75,17 @@ class Translator:
             self._local_gemma_runtime_manager = runtime_manager
         
         # Create appropriate engine using factory
+        factory_options = (
+            {"cache_scope": factory_cache_scope}
+            if factory_cache_scope
+            else {}
+        )
         self.engine = TranslationFactory.create_engine(
             self.settings,
             self.source_lang_en,
             self.target_lang_en,
-            self.translator_key
+            self.translator_key,
+            **factory_options,
         )
         self.translation_cache_identity = getattr(
             self.engine,
@@ -135,6 +150,33 @@ class Translator:
             )
 
         configure_memory(store, memory_settings)
+        observer = self._runtime_identity_observer
+        cache_policy = getattr(self.settings, "can_cache_stage", None)
+        runtime_cache_allowed = (
+            not callable(cache_policy) or cache_policy("translate")
+        )
+
+        def runtime_identity_provider():
+            if not runtime_cache_allowed:
+                return None
+            return runtime_manager.get_translation_cache_identity(self.settings)
+
+        def inference_lease_factory():
+            if observer is None:
+                return runtime_manager.router_inference_lease(self.settings)
+
+            @contextmanager
+            def observed_lease():
+                with runtime_manager.router_inference_lease(self.settings):
+                    identity = runtime_manager.get_translation_cache_identity(
+                        self.settings
+                    )
+                    if isinstance(identity, dict):
+                        observer(identity)
+                    yield
+
+            return observed_lease()
+
         configure_runtime(
             ensure_runtime=lambda: runtime_manager.ensure_server(
                 self.settings,
@@ -149,12 +191,8 @@ class Translator:
                     None,
                 ),
             ),
-            runtime_identity_provider=lambda: runtime_manager.get_translation_cache_identity(
-                self.settings
-            ),
-            inference_lease_factory=lambda: runtime_manager.router_inference_lease(
-                self.settings
-            ),
+            runtime_identity_provider=runtime_identity_provider,
+            inference_lease_factory=inference_lease_factory,
         )
     
     def _get_translator_key(self, localized_translator: str) -> str:

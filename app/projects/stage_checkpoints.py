@@ -242,8 +242,8 @@ def project_checkpoint_page_key(main_page: Any, image_path: str) -> str:
     return f"page:{page_index:08d}"
 
 
-def _project_checkpoint_enabled(main_page: Any) -> bool:
-    settings_page = getattr(main_page, "settings_page", None)
+def _project_checkpoint_enabled(main_page: Any, settings_page: Any = None) -> bool:
+    settings_page = settings_page or getattr(main_page, "settings_page", None)
     getter = getattr(settings_page, "get_project_checkpoint_settings", None)
     if callable(getter):
         try:
@@ -266,8 +266,9 @@ def open_project_stage_checkpoint_store(
     main_page: Any,
     *,
     initialize: bool,
+    settings_page: Any = None,
 ) -> ProjectCheckpointStore | None:
-    if not _project_checkpoint_enabled(main_page):
+    if not _project_checkpoint_enabled(main_page, settings_page):
         return None
     if (
         getattr(

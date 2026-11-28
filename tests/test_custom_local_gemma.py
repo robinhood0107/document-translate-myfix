@@ -1144,6 +1144,51 @@ class CustomLocalGemmaRepetitionGuardTests(unittest.TestCase):
                 1,
             )
 
+    def test_router_identity_without_model_contract_disables_persistent_cache(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            TranslationMemoryStore(Path(temp_dir) / "tm.sqlite3") as store,
+        ):
+            engine = self._engine()
+            engine.configure_translation_memory(
+                store,
+                {
+                    "persistent_cache_enabled": True,
+                    "exact_tm_enabled": False,
+                },
+            )
+            engine.configure_runtime_hooks(
+                ensure_runtime=mock.Mock(),
+                runtime_identity_provider=lambda: {
+                    "managed": True,
+                    "router": True,
+                    "router_pair": "crop",
+                    "router_fingerprint": "synthetic-router",
+                    "router_model_generation": 1,
+                    "api_base_url": "http://127.0.0.1:18080/v1",
+                    "model_name": "synthetic-model",
+                },
+            )
+            blocks = self._blocks("source")
+            with mock.patch.object(
+                engine,
+                "_request_translation",
+                return_value=_response({"translation": "fresh"}),
+            ) as request:
+                engine.translate(
+                    blocks,
+                    np.zeros((1, 1, 3), dtype=np.uint8),
+                    "synthetic context",
+                )
+
+            request.assert_called_once()
+            self.assertEqual(blocks[0].translation, "fresh")
+            self.assertEqual(store.stats()["result_cache_entries"], 0)
+            self.assertEqual(
+                engine.last_benchmark_stats["gemma_tm_cache_disabled_count"],
+                1,
+            )
+
     def test_project_glossary_reaches_gemma_prompt_and_result_identity(self) -> None:
         with (
             tempfile.TemporaryDirectory() as temp_dir,

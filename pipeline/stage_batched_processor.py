@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import os
@@ -8,9 +9,13 @@ import threading
 import time
 import traceback
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from datetime import datetime
+from types import SimpleNamespace
 from typing import Any, Callable
+import uuid
+from urllib.parse import parse_qsl, urlsplit
 
 import imkit as imk
 import numpy as np
@@ -89,6 +94,7 @@ from modules.rendering.render import (
     should_use_strict_render_symbols,
 )
 from modules.translation.local_runtime import LocalGemmaRuntimeManager
+from modules.translation.factory import TranslationFactory
 from modules.translation.processor import Translator
 from modules.utils.correction_dictionary import (
     apply_ocr_result_dictionary,
@@ -125,7 +131,7 @@ from modules.utils.image_utils import (
     release_protected_mask_for_explicit_additions,
 )
 from modules.inpainting.runtime_contract import inpaint_outside_mask_message
-from modules.utils.language_utils import get_language_code, language_codes
+from modules.utils.language_utils import get_language_code, get_layout_direction, language_codes
 from modules.utils.ocr_debug import (
     OCR_EMPTY_REASON_EMBEDDED_UI_CLUSTER,
     OCR_EMPTY_REASON_NON_TEXT_RESPONSE,
@@ -136,8 +142,14 @@ from modules.utils.ocr_debug import (
     split_inpaint_protected_ocr_blocks,
 )
 from modules.utils.ocr_quality import summarize_ocr_quality
-from modules.utils.pipeline_config import get_config, get_inpainter_runtime
+from modules.utils.pipeline_config import (
+    OCR_REQUIREMENTS,
+    TRANSLATOR_REQUIREMENTS,
+    get_config,
+    get_inpainter_runtime,
+)
 from modules.utils.render_style_policy import VERTICAL_ALIGNMENT_CENTER
+from modules.utils.windows_installation import assert_selected_windows_models_installed
 from pipeline.inpaint_cleanup_job import (
     InpaintCleanupInput,
     run_inpaint_cleanup,
@@ -173,6 +185,247 @@ _SOURCE_IMAGE_FAILURE_REASONS = frozenset(
 
 class _OCRRuntimeIdentityChangedError(RuntimeError):
     pass
+
+
+def _settings_sha256(value: Any) -> str:
+    encoded = json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _credential_url_identity(value: str) -> dict[str, Any] | None:
+    url = str(value or "").strip()
+    if not url:
+        return None
+    try:
+        parts = urlsplit(url)
+        host = str(parts.hostname or "").casefold()
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme.casefold() not in {"http", "https"}
+        or not host
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        return None
+    path = parts.path or "/"
+    if path not in {"/v1", "/v1/chat/completions", "/layout-parsing"}:
+        return None
+    allowed_query_names = {"api-version", "version", "deployment"}
+    safe_query = []
+    for key, item in parse_qsl(parts.query, keep_blank_values=True):
+        normalized_key = key.casefold().replace("_", "-")
+        if normalized_key not in allowed_query_names:
+            return None
+        safe_query.append([key, item])
+    display_host = f"[{host}]" if ":" in host else host
+    authority = f"{display_host}:{port}" if port is not None else display_host
+    return {
+        "origin": f"{parts.scheme.casefold()}://{authority}",
+        "path": path,
+        "query": safe_query,
+    }
+
+
+def _safe_runtime_identity(identity: dict[str, Any] | None) -> dict[str, Any] | None:
+    if identity is None:
+        return None
+    safe = copy.deepcopy(identity)
+    for field_name in ("endpoint", "api_base_url"):
+        value = safe.get(field_name)
+        if isinstance(value, str):
+            normalized = _credential_url_identity(value)
+            if normalized is None:
+                return None
+            safe[field_name] = normalized
+    return safe
+
+
+def _non_secret_credential_identity(
+    credentials: dict[str, dict[str, Any]],
+) -> tuple[dict[str, dict[str, Any]], dict[str, bool]]:
+    allowed = {
+        "api_url", "endpoint", "model", "region", "region_translator", "folder_id",
+    }
+    identity: dict[str, dict[str, Any]] = {}
+    cacheable: dict[str, bool] = {}
+    for service, fields in credentials.items():
+        service_cacheable = True
+        safe_fields = {
+            key: value
+            for key, value in fields.items()
+            if key in allowed and key not in {"api_url", "endpoint"}
+        }
+        if any(
+            key not in allowed
+            and key != "save_key"
+            and value not in (None, "", False)
+            for key, value in fields.items()
+        ):
+            service_cacheable = False
+        for key in ("api_url", "endpoint"):
+            if key in fields:
+                endpoint = _credential_url_identity(str(fields.get(key) or ""))
+                if endpoint is not None:
+                    safe_fields[key] = endpoint
+                else:
+                    service_cacheable = False
+        identity[service] = safe_fields
+        cacheable[service] = service_cacheable
+    return identity, cacheable
+
+
+class _StageRunSettingsPage:
+    """실행 시점에 복사한 값만 제공하는 설정 페이지 호환 어댑터."""
+
+    def __init__(
+        self,
+        values: dict[str, Any],
+        translations: dict[str, str],
+        value_mappings: dict[str, str],
+        cacheable_stages: dict[str, bool] | None = None,
+    ):
+        self._values = copy.deepcopy(values)
+        self._translations = copy.deepcopy(translations)
+        self._value_mappings = copy.deepcopy(value_mappings)
+        self._cacheable_stages = dict(cacheable_stages or {})
+        self.ui = SimpleNamespace(
+            tr=lambda text: self._translations.get(text, text),
+            value_mappings=self._value_mappings,
+        )
+
+    def clone(self) -> _StageRunSettingsPage:
+        return type(self)(
+            self._values,
+            self._translations,
+            self._value_mappings,
+            self._cacheable_stages,
+        )
+
+    def can_cache_stage(self, stage: str) -> bool:
+        return bool(self._cacheable_stages.get(stage, True))
+
+    def get_tool_selection(self, tool_type: str) -> str:
+        return self._values["tools"][tool_type]
+
+    def get_workflow_mode(self) -> str:
+        return self._values["workflow_mode"]
+
+    def is_gpu_enabled(self) -> bool:
+        return bool(self._values["use_gpu"])
+
+    def get_hd_strategy_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values["hd_strategy"])
+
+    def get_mask_refiner_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values["mask_refiner"])
+
+    def get_inpainter_runtime_settings(self, inpainter_key: str | None = None) -> dict[str, Any]:
+        if inpainter_key and inpainter_key != self.get_tool_selection("inpainter"):
+            raise RuntimeError("Run settings do not contain the selected inpainter configuration.")
+        return copy.deepcopy(self._values["inpainter_runtime"])
+
+    def get_paddleocr_vl_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values.get("paddleocr_vl", {}))
+
+    def get_paddleocr_vl_spotting_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values.get("paddleocr_vl_spotting", {}))
+
+    def get_hunyuan_ocr_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values.get("hunyuan_ocr", {}))
+
+    def get_mangalmm_ocr_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values.get("mangalmm_ocr", {}))
+
+    def get_gemma_local_server_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values.get("gemma_local_server", {}))
+
+    def get_ocr_generic_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values["ocr_generic"])
+
+    def get_llm_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values["llm"])
+
+    def get_project_checkpoint_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values["project_checkpoint"])
+
+    def get_translation_memory_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values["translation_memory"])
+
+    def get_ocr_result_dictionary_rules(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._values["ocr_rules"])
+
+    def get_translation_result_dictionary_rules(self) -> list[dict[str, Any]]:
+        return copy.deepcopy(self._values["translation_rules"])
+
+    def get_dictionary_settings(self) -> dict[str, list[dict[str, Any]]]:
+        return {
+            "ocr_substitutions": self.get_ocr_result_dictionary_rules(),
+            "translation_substitutions": self.get_translation_result_dictionary_rules(),
+        }
+
+    def get_export_settings(self) -> dict[str, Any]:
+        return copy.deepcopy(self._values["export_settings"])
+
+    def get_credentials(self, service: str = "") -> dict[str, Any]:
+        return copy.deepcopy(self._values["credentials"].get(service, {}))
+
+
+@dataclass
+class StageBatchedExecutionSettings:
+    settings_page: _StageRunSettingsPage
+    page_languages: dict[str, tuple[str, str]]
+    language_mapping: dict[str, str]
+    project_glossary: list[dict[str, str]]
+    export_settings: dict[str, Any]
+    render_settings: Any
+    report_identity: dict[str, Any]
+    identity_sha256: str
+    cacheable_stages: dict[str, bool] = field(default_factory=dict)
+    runtime_identity_sha256: dict[str, str] = field(default_factory=dict)
+
+    def clone(self) -> StageBatchedExecutionSettings:
+        return replace(
+            self,
+            settings_page=self.settings_page.clone(),
+            page_languages=copy.deepcopy(self.page_languages),
+            language_mapping=copy.deepcopy(self.language_mapping),
+            project_glossary=copy.deepcopy(self.project_glossary),
+            export_settings=copy.deepcopy(self.export_settings),
+            render_settings=copy.deepcopy(self.render_settings),
+            report_identity=copy.deepcopy(self.report_identity),
+            cacheable_stages=dict(self.cacheable_stages),
+            runtime_identity_sha256=dict(self.runtime_identity_sha256),
+        )
+
+    def record_runtime_identity(self, stage: str, identity: Any) -> None:
+        safe_identity = _safe_runtime_identity(identity)
+        if safe_identity is None:
+            return
+        digest = _settings_sha256(safe_identity)
+        previous = self.runtime_identity_sha256.get(stage)
+        if previous is not None and previous != digest:
+            raise RuntimeError(
+                QCoreApplication.translate(
+                    "StageBatchedProcessor",
+                    "A runtime identity changed during the Stage-Batched run.",
+                )
+            )
+        self.runtime_identity_sha256[stage] = digest
+
+    def to_report_dict(self) -> dict[str, Any]:
+        return {
+            **copy.deepcopy(self.report_identity),
+            "identity_sha256": self.identity_sha256,
+            "runtime_identity_sha256": dict(self.runtime_identity_sha256),
+        }
 
 
 @dataclass
@@ -505,6 +758,7 @@ class StageBatchedProcessor(BatchProcessor):
         self._runtime_progress_started: dict[tuple[str, str], float] = {}
         self._paddleocr_cache_store: OCRPersistentResultCache | None = None
         self._paddleocr_cache_identity: dict[str, Any] | None = None
+        self._ocr_dispatch_identity: dict[str, Any] | None = None
         self._project_checkpoint_store = None
         self._project_checkpoint_page_keys: list[str] = []
         # Phase 3a: 인페인팅 sweep 뒤에 렌더(약 300ms/page)를 숨기는 전용 단일
@@ -515,6 +769,487 @@ class StageBatchedProcessor(BatchProcessor):
         self._pending_render_jobs: list[_PendingRenderJob] = []
         self._released_page_buffer_bytes = 0
         self._render_context_cache: tuple[Any, str] | None = None
+        self._run_settings_snapshot: StageBatchedExecutionSettings | None = None
+        self._stage_run_lock = threading.Lock()
+        self._stage_run_lock_token: object | None = None
+        self._stage_factory_cache_scope: str | None = None
+
+    def capture_execution_settings(
+        self,
+        image_paths: list[str],
+    ) -> StageBatchedExecutionSettings:
+        main = self.main_page
+        settings = main.settings_page
+        paths = list(image_paths)
+        page_languages: dict[str, tuple[str, str]] = {}
+        for path in paths:
+            state = main.image_ctrl.ensure_page_state(path)
+            page_languages[path] = (
+                str(state.get("source_lang", main.s_combo.currentText())),
+                str(state.get("target_lang", main.t_combo.currentText())),
+            )
+        language_mapping = copy.deepcopy(dict(main.lang_mapping))
+        tools = {
+            name: settings.get_tool_selection(name)
+            for name in ("ocr", "translator", "detector", "inpainter")
+        }
+        workflow_mode = settings.get_workflow_mode()
+        first_source = next(iter(page_languages.values()))[0] if page_languages else main.s_combo.currentText()
+        first_source_english = language_mapping.get(first_source, first_source)
+        policy = resolve_stage_batched_ocr_policy(
+            STAGE_BATCHED_WORKFLOW_MODE,
+            tools["ocr"],
+            first_source_english,
+            tools["translator"],
+        )
+        ocr_engine = str(policy.primary_ocr_engine or "")
+
+        values: dict[str, Any] = {
+            "tools": tools,
+            "workflow_mode": workflow_mode,
+            "use_gpu": bool(settings.is_gpu_enabled()),
+            "hd_strategy": copy.deepcopy(settings.get_hd_strategy_settings()),
+            "mask_refiner": copy.deepcopy(settings.get_mask_refiner_settings()),
+            "inpainter_runtime": copy.deepcopy(
+                settings.get_inpainter_runtime_settings(tools["inpainter"])
+            ),
+            "ocr_generic": copy.deepcopy(settings.get_ocr_generic_settings()),
+            "llm": copy.deepcopy(settings.get_llm_settings()),
+            "translation_memory": copy.deepcopy(
+                settings.get_translation_memory_settings()
+            ),
+            "project_checkpoint": copy.deepcopy(
+                settings.get_project_checkpoint_settings()
+            ),
+            "ocr_rules": copy.deepcopy(settings.get_ocr_result_dictionary_rules()),
+            "translation_rules": copy.deepcopy(
+                settings.get_translation_result_dictionary_rules()
+            ),
+            "export_settings": copy.deepcopy(settings.get_export_settings()),
+        }
+        if ocr_engine == "PaddleOCR VL":
+            values["paddleocr_vl"] = copy.deepcopy(
+                settings.get_paddleocr_vl_settings(migrate=False)
+            )
+        elif ocr_engine == "PaddleOCR VL Spotting":
+            values["paddleocr_vl_spotting"] = copy.deepcopy(
+                settings.get_paddleocr_vl_spotting_settings()
+            )
+        elif ocr_engine == "HunyuanOCR":
+            values["hunyuan_ocr"] = copy.deepcopy(settings.get_hunyuan_ocr_settings())
+        elif ocr_engine == "MangaLMM":
+            values["mangalmm_ocr"] = copy.deepcopy(settings.get_mangalmm_ocr_settings())
+        translator_key = str(tools["translator"] or "")
+        mapped_translator_key = settings.ui.value_mappings.get(
+            translator_key,
+            translator_key,
+        )
+        normalize_service = getattr(settings, "_normalize_service_name", None)
+        normalized_translator_service = (
+            str(normalize_service(mapped_translator_key))
+            if callable(normalize_service)
+            else str(mapped_translator_key)
+        )
+        if normalized_translator_service in {
+            "Custom Local Server(Gemma)",
+            "Custom Local Server",
+        }:
+            values["gemma_local_server"] = copy.deepcopy(
+                settings.get_gemma_local_server_settings(migrate=False)
+            )
+
+        translations = {
+            label: settings.ui.tr(label)
+            for label in (
+                "Resize", "Crop", "Original", "Microsoft Azure", "Google Cloud",
+                "Open AI GPT", "Anthropic Claude", "Google Gemini", "Deepseek",
+                "DeepL", "Yandex", "Custom Service", "Custom Local Server(Gemma)",
+                "Custom Local Server", "Deepseek-v3", "GPT-4.1", "GPT-4.1-mini",
+                "Claude-4.6-Sonnet", "Claude-4.5-Haiku", "Gemini-3.0-Flash",
+                "Gemini-2.5-Pro", "Microsoft Translator",
+            )
+        }
+        translation_credential_services = {
+            translator_key,
+            str(TRANSLATOR_REQUIREMENTS.get(translator_key, ("", ()))[0] or ""),
+        }
+        ocr_credential_services = {
+            ocr_engine,
+            str(OCR_REQUIREMENTS.get(ocr_engine, ("", ()))[0] or ""),
+        }
+        credential_services = translation_credential_services | ocr_credential_services
+        credentials: dict[str, dict[str, Any]] = {}
+        for service in filter(None, credential_services):
+            credential = copy.deepcopy(settings.get_credentials(service))
+            credentials[service] = credential
+            normalize_service = getattr(settings, "_normalize_service_name", None)
+            normalized_service = (
+                str(normalize_service(service)) if callable(normalize_service) else service
+            )
+            credentials[normalized_service] = credential
+            translated_service = translations.get(normalized_service)
+            if translated_service:
+                credentials[translated_service] = credential
+        values["credentials"] = credentials
+
+        project_glossary = copy.deepcopy(
+            getattr(main, "project_glossary", None)
+            if getattr(main, "project_glossary", None) is not None
+            else settings.get_project_glossary_settings()
+        )
+        resolved_export = getattr(main, "get_resolved_export_settings", None)
+        export_settings = copy.deepcopy(
+            resolved_export() if callable(resolved_export) else values["export_settings"]
+        )
+        render_settings = copy.deepcopy(main.render_settings())
+
+        credential_identity, credential_cacheable = _non_secret_credential_identity(
+            credentials
+        )
+
+        def stage_credential_identity(
+            services: set[str],
+        ) -> tuple[dict[str, Any], bool]:
+            names: set[str] = set()
+            normalize_service = getattr(settings, "_normalize_service_name", None)
+            for service in services:
+                normalized = (
+                    str(normalize_service(service))
+                    if callable(normalize_service)
+                    else service
+                )
+                names.update((service, normalized))
+                translated = translations.get(normalized)
+                if translated:
+                    names.add(translated)
+            selected = {
+                name: credential_identity[name]
+                for name in sorted(names)
+                if name in credential_identity
+            }
+            return selected, all(
+                credential_cacheable.get(name, True)
+                for name in names
+                if name in credential_identity
+            )
+
+        glossary_digest = project_glossary_sha256(project_glossary)
+        ocr_settings_key = {
+            "PaddleOCR VL": "paddleocr_vl",
+            "PaddleOCR VL Spotting": "paddleocr_vl_spotting",
+            "HunyuanOCR": "hunyuan_ocr",
+            "MangaLMM": "mangalmm_ocr",
+        }.get(ocr_engine, "")
+        ocr_settings_identity = copy.deepcopy(values.get(ocr_settings_key, {}))
+        ocr_settings_cacheable = True
+        for field_name in ("server_url", "api_url", "endpoint"):
+            if field_name in ocr_settings_identity:
+                endpoint = _credential_url_identity(
+                    str(ocr_settings_identity[field_name] or "")
+                )
+                if endpoint is None:
+                    ocr_settings_cacheable = False
+                    ocr_settings_identity.pop(field_name)
+                else:
+                    ocr_settings_identity[field_name] = endpoint
+        ocr_credentials, ocr_credentials_cacheable = stage_credential_identity(
+            ocr_credential_services
+        )
+        translate_credentials, translate_credentials_cacheable = (
+            stage_credential_identity(translation_credential_services)
+        )
+        cacheable_stages = {
+            "ocr": ocr_settings_cacheable and ocr_credentials_cacheable,
+            "translate": translate_credentials_cacheable,
+        }
+        settings_view = _StageRunSettingsPage(
+            values,
+            translations,
+            copy.deepcopy(settings.ui.value_mappings),
+            cacheable_stages,
+        )
+        stage_configs = {
+            "detect": {"detector": tools["detector"], "use_gpu": values["use_gpu"]},
+            "ocr": {
+                "mode": tools["ocr"], "engine": ocr_engine,
+                "settings": ocr_settings_identity,
+                "generic": values["ocr_generic"],
+                "rules": values["ocr_rules"],
+                "credentials": ocr_credentials,
+                "cache_identity_available": cacheable_stages["ocr"],
+            },
+            "translate": {
+                "translator": translator_key, "ocr": tools["ocr"],
+                "llm": values["llm"],
+                "gemma": values.get("gemma_local_server", {}),
+                "memory": values["translation_memory"],
+                "rules": values["translation_rules"],
+                "glossary_sha256": glossary_digest,
+                "credentials": translate_credentials,
+                "cache_identity_available": cacheable_stages["translate"],
+            },
+            "inpaint": {
+                "inpainter": tools["inpainter"], "runtime": values["inpainter_runtime"],
+                "hd_strategy": values["hd_strategy"], "mask_refiner": values["mask_refiner"],
+            },
+            "render": {
+                "settings": settings.get_text_rendering_settings(),
+                "render": render_settings,
+            },
+            "output": export_settings,
+        }
+        report_identity = {
+            "schema_version": 1,
+            "workflow_mode": STAGE_BATCHED_WORKFLOW_MODE,
+            "stage_configuration_sha256": {
+                stage: _settings_sha256(config) for stage, config in stage_configs.items()
+            },
+            "page_languages_sha256": _settings_sha256(page_languages),
+        }
+        return StageBatchedExecutionSettings(
+            settings_page=settings_view,
+            page_languages=page_languages,
+            language_mapping=language_mapping,
+            project_glossary=project_glossary,
+            export_settings=export_settings,
+            render_settings=render_settings,
+            report_identity=report_identity,
+            identity_sha256=_settings_sha256(report_identity),
+            cacheable_stages=cacheable_stages,
+        )
+
+    def reserve_execution_settings(
+        self,
+        image_paths: list[str],
+    ) -> tuple[StageBatchedExecutionSettings, object]:
+        run_lock = getattr(self, "_stage_run_lock", None)
+        if run_lock is None:
+            run_lock = threading.Lock()
+            self._stage_run_lock = run_lock
+        if not run_lock.acquire(blocking=False):
+            raise RuntimeError(
+                QCoreApplication.translate(
+                    "StageBatchedProcessor",
+                    "A Stage-Batched run is already active.",
+                )
+            )
+        token = object()
+        self._stage_run_lock_token = token
+        try:
+            if not self.can_capture_execution_settings():
+                raise RuntimeError(
+                    QCoreApplication.translate(
+                        "StageBatchedProcessor",
+                        "The Stage-Batched run could not start with the captured settings.",
+                    )
+                )
+            return self.capture_execution_settings(list(image_paths)), token
+        except Exception:
+            self.release_execution_reservation(token)
+            raise
+
+    def release_execution_reservation(self, token: object) -> None:
+        if getattr(self, "_stage_run_lock_token", None) is not token:
+            return
+        self._stage_run_lock_token = None
+        self._stage_run_lock.release()
+
+    def can_capture_execution_settings(self) -> bool:
+        settings = getattr(self.main_page, "settings_page", None)
+        return bool(
+            settings is not None
+            and all(
+                callable(getattr(settings, name, None))
+                for name in (
+                    "get_tool_selection", "get_workflow_mode", "is_gpu_enabled",
+                    "get_hd_strategy_settings", "get_mask_refiner_settings",
+                    "get_inpainter_runtime_settings", "get_ocr_generic_settings",
+                    "get_llm_settings", "get_translation_memory_settings",
+                    "get_project_checkpoint_settings", "get_ocr_result_dictionary_rules",
+                    "get_translation_result_dictionary_rules", "get_export_settings",
+                    "get_credentials", "get_text_rendering_settings",
+                )
+            )
+            and getattr(settings, "ui", None) is not None
+            and callable(getattr(self.main_page, "render_settings", None))
+            and callable(
+                getattr(getattr(self.main_page, "image_ctrl", None), "ensure_page_state", None)
+            )
+        )
+
+    def _settings_page(self):
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        return (
+            snapshot.settings_page
+            if snapshot is not None
+            else getattr(self.main_page, "settings_page", None)
+        )
+
+    def _factory_cache_options(self) -> dict[str, str]:
+        scope = getattr(self, "_stage_factory_cache_scope", None)
+        return (
+            {"cache_scope": scope}
+            if scope and getattr(self, "_run_settings_snapshot", None) is not None
+            else {}
+        )
+
+    def _ocr_cache_identity_available(self) -> bool:
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        return snapshot is None or bool(snapshot.cacheable_stages.get("ocr", True))
+
+    def _with_run_settings_identity(
+        self,
+        identity: dict[str, Any] | None,
+        stage: str,
+    ):
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        if identity is not None and snapshot is not None:
+            stage_hashes = snapshot.report_identity["stage_configuration_sha256"]
+            identity["execution_settings_sha256"] = stage_hashes[stage]
+        return identity
+
+    @staticmethod
+    def _stable_ocr_cache_identity(identity: dict[str, Any] | None):
+        stable = _safe_runtime_identity(identity)
+        if stable is None:
+            return None
+        if bool(stable.get("router")):
+            stable.pop("router_model_generation", None)
+            stable.pop("router_loaded_model", None)
+        return stable
+
+    def _record_actual_ocr_dispatch_identity(
+        self,
+        identity: dict[str, Any] | None,
+    ) -> None:
+        if identity is None:
+            return
+        current = getattr(self, "_ocr_dispatch_identity", None)
+        if current is not None and current != identity:
+            raise _OCRRuntimeIdentityChangedError(
+                "ocr_runtime_identity_changed_after_page"
+            )
+        self._ocr_dispatch_identity = copy.deepcopy(identity)
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        if snapshot is not None:
+            snapshot.record_runtime_identity("ocr", identity)
+
+    @contextmanager
+    def _ocr_router_inference_lease(
+        self,
+        runtime_manager: LocalOCRRuntimeManager,
+        engine_key: str,
+        settings_page: Any,
+        *,
+        device: str,
+        expected_cache_identity: str | None = None,
+        expected_runtime_identity: dict[str, Any] | None = None,
+    ):
+        pair = runtime_manager.router_pair_for_engine(
+            engine_key,
+            settings_page,
+        )
+        with runtime_manager.router_inference_lease(
+            engine_key,
+            settings_page,
+            resource_arbiter=self._runtime_resource_arbiter(),
+            device=device,
+        ):
+            identity = runtime_manager.get_ocr_cache_identity(
+                engine_key,
+                settings_page,
+                require_loaded=True,
+            )
+            if identity is None and pair is not None:
+                raise _OCRRuntimeIdentityChangedError(
+                    "ocr_runtime_identity_unavailable_at_dispatch"
+                )
+            if identity is not None:
+                stable_identity = self._stable_ocr_cache_identity(identity)
+                if (
+                    expected_runtime_identity is not None
+                    and stable_identity
+                    != self._stable_ocr_cache_identity(expected_runtime_identity)
+                ):
+                    raise _OCRRuntimeIdentityChangedError(
+                        "ocr_runtime_identity_changed_before_dispatch"
+                    )
+                actual_cache_identity = self._ocr_cache_identity_from_runtime(
+                    engine_key,
+                    identity,
+                )
+                if (
+                    expected_cache_identity is not None
+                    and actual_cache_identity != expected_cache_identity
+                ):
+                    raise _OCRRuntimeIdentityChangedError(
+                        "ocr_runtime_identity_changed_before_dispatch"
+                    )
+                self._record_actual_ocr_dispatch_identity(identity)
+            yield
+
+    def _ocr_cache_identity_from_runtime(
+        self,
+        engine_key: str,
+        runtime_identity: dict[str, Any] | None,
+    ) -> str | None:
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        if snapshot is None:
+            return None
+        if not snapshot.cacheable_stages.get("ocr", True):
+            return None
+        config_identity = snapshot.report_identity["stage_configuration_sha256"]["ocr"]
+        if engine_key in {"HunyuanOCR", "MangaLMM"}:
+            if runtime_identity is None:
+                return None
+            stable_runtime_identity = self._stable_ocr_cache_identity(runtime_identity)
+            if stable_runtime_identity is None:
+                return None
+            return _settings_sha256(
+                {
+                    "settings_sha256": config_identity,
+                    "runtime": stable_runtime_identity,
+                }
+            )
+        if engine_key in _NATIVE_WORKER_OCR_KEYS:
+            return config_identity
+        return None
+
+    def _ocr_result_cache_identity(
+        self,
+        engine_key: str,
+        settings_page: Any,
+    ) -> str | None:
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        if snapshot is None:
+            return None
+        if not snapshot.cacheable_stages.get("ocr", True):
+            return None
+        config_identity = snapshot.report_identity["stage_configuration_sha256"]["ocr"]
+        if engine_key in {"HunyuanOCR", "MangaLMM"}:
+            manager = getattr(self.main_page, "local_ocr_runtime_manager", None)
+            if not isinstance(manager, LocalOCRRuntimeManager):
+                return None
+            runtime_identity = manager.get_ocr_cache_identity(
+                engine_key,
+                settings_page,
+                require_loaded=True,
+            )
+            if runtime_identity is None:
+                return None
+            return self._ocr_cache_identity_from_runtime(
+                engine_key,
+                runtime_identity,
+            )
+        if engine_key in _NATIVE_WORKER_OCR_KEYS:
+            return config_identity
+        return None
+
+    def _effective_export_settings(self, settings_page) -> dict:
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        if snapshot is not None:
+            return copy.deepcopy(snapshot.export_settings)
+        return super()._effective_export_settings(settings_page)
 
     def _stage_tr(self, text: str) -> str:
         return QCoreApplication.translate("StageBatchedProcessor", text)
@@ -713,7 +1448,11 @@ class StageBatchedProcessor(BatchProcessor):
             self._prewarm_cancel_event = threading.Event()
         else:
             cancel_event.clear()
-        self._runtime_resource_arbiter().reset()
+        arbiter = getattr(self, "_runtime_resource_arbiter_instance", None)
+        if arbiter is None and getattr(self, "main_page", None) is not None:
+            arbiter = self._runtime_resource_arbiter()
+        if arbiter is not None:
+            arbiter.reset()
         self._inpainter_runtime_lease_held = False
         self._runtime_gpu_baselines().clear()
         self._runtime_gpu_release_services().clear()
@@ -1180,7 +1919,7 @@ class StageBatchedProcessor(BatchProcessor):
         engine_key = str(policy["primary_ocr_engine"])
         if engine_key in _NATIVE_WORKER_OCR_KEYS:
             return
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         persistent_cache_requested = bool(
             engine_key == "PaddleOCR VL"
             and settings_page.get_paddleocr_vl_settings().get(
@@ -1272,12 +2011,18 @@ class StageBatchedProcessor(BatchProcessor):
         if not isinstance(runtime_manager, LocalOCRRuntimeManager):
             return
 
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         paddle_settings = (
             settings_page.get_paddleocr_vl_settings()
             if engine_key == "PaddleOCR VL"
             else settings_page.get_paddleocr_vl_spotting_settings()
         )
+        if not self._ocr_cache_identity_available():
+            self._start_ocr_prewarm(
+                policy,
+                cache_miss_confirmed=True,
+            )
+            return
         persistent_cache_requested = bool(
             engine_key == "PaddleOCR VL"
             and paddle_settings.get("persistent_cache_enabled", True)
@@ -1297,9 +2042,8 @@ class StageBatchedProcessor(BatchProcessor):
             getattr(self, "_paddleocr_cache_identity", None) or {}
         ) or None
         if runtime_identity is None:
-            runtime_identity = runtime_manager.get_ocr_cache_identity(
-                engine_key,
-                settings_page,
+            runtime_identity = self._stable_ocr_cache_identity(
+                runtime_manager.get_ocr_cache_identity(engine_key, settings_page)
             )
         if runtime_identity is None:
             self._emit_benchmark_event(
@@ -1315,7 +2059,9 @@ class StageBatchedProcessor(BatchProcessor):
                 cache_miss_confirmed=True,
             )
             return
-        self._paddleocr_cache_identity = dict(runtime_identity)
+        self._paddleocr_cache_identity = self._stable_ocr_cache_identity(
+            runtime_identity
+        )
 
         if project_cache_requested:
             self._prepare_project_ocr_hits(
@@ -1377,7 +2123,7 @@ class StageBatchedProcessor(BatchProcessor):
         runtime_manager = getattr(self.main_page, "local_ocr_runtime_manager", None)
         if not isinstance(runtime_manager, LocalOCRRuntimeManager):
             return
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         engine_key = str(policy["primary_ocr_engine"])
         if engine_key in _NATIVE_WORKER_OCR_KEYS:
             return
@@ -1430,7 +2176,7 @@ class StageBatchedProcessor(BatchProcessor):
         engine_key = str(policy.get("primary_ocr_engine", "") or "")
         if not engine_key or engine_key in _NATIVE_WORKER_OCR_KEYS:
             return
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         service = self._ocr_runtime_service_name(engine_key)
 
         def runner() -> bool:
@@ -1497,7 +2243,7 @@ class StageBatchedProcessor(BatchProcessor):
         )
         if not isinstance(runtime_manager, LocalGemmaRuntimeManager):
             return
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
 
         def runner() -> dict[str, Any]:
             if self._prewarm_cancel_checker():
@@ -1680,7 +2426,7 @@ class StageBatchedProcessor(BatchProcessor):
         runtime_manager = getattr(self.main_page, "local_translation_runtime_manager", None)
         if not isinstance(runtime_manager, LocalGemmaRuntimeManager):
             return
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         self._start_prewarm(
             "gemma",
             "Gemma",
@@ -1702,7 +2448,7 @@ class StageBatchedProcessor(BatchProcessor):
         runtime_manager = getattr(self.main_page, "local_translation_runtime_manager", None)
         if not isinstance(runtime_manager, LocalGemmaRuntimeManager):
             return
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         self._await_prewarm_or_run(
             "gemma",
             "Gemma",
@@ -1728,7 +2474,11 @@ class StageBatchedProcessor(BatchProcessor):
             pass
 
     def _source_lang_english(self, source_lang: str) -> str:
-        return self.main_page.lang_mapping.get(source_lang, source_lang)
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        language_mapping = (
+            snapshot.language_mapping if snapshot is not None else self.main_page.lang_mapping
+        )
+        return language_mapping.get(source_lang, source_lang)
 
     def _load_page_contexts(self, image_list: list[str]) -> list[StagePageContext]:
         pages: list[StagePageContext] = []
@@ -1756,8 +2506,20 @@ class StageBatchedProcessor(BatchProcessor):
                 )
                 project_render_blocks = []
                 project_viewer_state = {}
-            source_lang = str(state.get("source_lang", self.main_page.s_combo.currentText()))
-            target_lang = str(state.get("target_lang", self.main_page.t_combo.currentText()))
+            snapshot = getattr(self, "_run_settings_snapshot", None)
+            captured_languages = (
+                snapshot.page_languages.get(image_path) if snapshot is not None else None
+            )
+            source_lang = str(
+                captured_languages[0]
+                if captured_languages is not None
+                else state.get("source_lang", self.main_page.s_combo.currentText())
+            )
+            target_lang = str(
+                captured_languages[1]
+                if captured_languages is not None
+                else state.get("target_lang", self.main_page.t_combo.currentText())
+            )
             directory, archive_bname = resolve_export_directory(
                 image_path,
                 archive_info=self.main_page.file_handler.archive_info,
@@ -1790,9 +2552,9 @@ class StageBatchedProcessor(BatchProcessor):
         source_lang_english = self._source_lang_english(pages[0].source_lang)
         policy = resolve_stage_batched_ocr_policy(
             STAGE_BATCHED_WORKFLOW_MODE,
-            self.main_page.settings_page.get_tool_selection("ocr"),
+            self._settings_page().get_tool_selection("ocr"),
             source_lang_english,
-            self.main_page.settings_page.get_tool_selection("translator"),
+            self._settings_page().get_tool_selection("translator"),
         )
         if not policy.stage_batched_supported or policy.requires_sidecar_collection:
             reason = policy.unsupported_reason or "selector_or_sidecar_route_is_not_promoted"
@@ -1848,8 +2610,13 @@ class StageBatchedProcessor(BatchProcessor):
         policy: dict[str, Any] | None = None,
     ) -> None:
         total_images = len(pages)
-        settings_page = self.main_page.settings_page
-        detector = self.block_detection.block_detector_cache
+        settings_page = self._settings_page()
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        detector = (
+            None
+            if snapshot is not None
+            else self.block_detection.block_detector_cache
+        )
         checkpoint_store = getattr(self, "_project_checkpoint_store", None)
 
         for index, ctx in enumerate(pages):
@@ -1905,9 +2672,12 @@ class StageBatchedProcessor(BatchProcessor):
                     ctx.image_path,
                 )
                 try:
-                    detection_identity = build_detection_identity(
-                        settings_page,
-                        source_lang_english=source_lang_english,
+                    detection_identity = self._with_run_settings_identity(
+                        build_detection_identity(
+                            settings_page,
+                            source_lang_english=source_lang_english,
+                        ),
+                        "detect",
                     )
                     if detection_identity is not None:
                         ctx.detection_fingerprint = build_detection_fingerprint(
@@ -1945,7 +2715,8 @@ class StageBatchedProcessor(BatchProcessor):
             else:
                 if detector is None:
                     detector = TextBlockDetector(settings_page)
-                    self.block_detection.block_detector_cache = detector
+                    if snapshot is None:
+                        self.block_detection.block_detector_cache = detector
                 with self._measure_performance(
                     stage="detect",
                     operation="model_inference",
@@ -2098,26 +2869,32 @@ class StageBatchedProcessor(BatchProcessor):
     def _run_primary_ocr(self, ctx: StagePageContext, policy: dict[str, Any]) -> dict[str, Any]:
         self._ensure_source_image(ctx)
         self._record_source_unit_roster(ctx)
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         source_lang_english = self._source_lang_english(ctx.source_lang)
         source_lang_code = language_codes.get(source_lang_english, "en")
         for blk in ctx.blk_list:
             blk.source_lang = source_lang_code
         device = resolve_device(settings_page.is_gpu_enabled())
         engine_key = str(policy["primary_ocr_engine"])
-        cache_key = (
-            self.cache_manager._get_ocr_cache_key(
+        cache_identity = self._ocr_result_cache_identity(engine_key, settings_page)
+        cache_key = None
+        if engine_key not in {"PaddleOCR VL", "PaddleOCR VL Spotting"} and (
+            getattr(self, "_run_settings_snapshot", None) is None
+            or cache_identity is not None
+        ):
+            cache_options = {"resolved_ocr_model": engine_key}
+            if cache_identity is not None:
+                cache_options["cache_identity"] = cache_identity
+            cache_key = self.cache_manager._get_ocr_cache_key(
                 ctx.image,
                 ctx.source_lang,
                 engine_key,
                 device,
-                resolved_ocr_model=engine_key,
+                **cache_options,
             )
-            if engine_key
-            not in {"PaddleOCR VL", "PaddleOCR VL Spotting"}
-            else None
-        )
-        cache_status = "miss"
+        cache_status = "disabled" if cache_key is None and engine_key not in {
+            "PaddleOCR VL", "PaddleOCR VL Spotting"
+        } else "miss"
         attempt_count = 0
         page_profile: dict[str, Any] = {}
         engine_name = engine_key
@@ -2132,31 +2909,140 @@ class StageBatchedProcessor(BatchProcessor):
                 for block in ctx.blk_list
             }
 
-        def attach_cancel_checker(engine) -> None:
+        def attach_cancel_checker(
+            engine,
+            *,
+            expected_cache_identity: str | None = None,
+        ) -> None:
             setter = getattr(engine, "set_cancel_checker", None)
             if callable(setter):
                 setter(getattr(self.main_page, "is_current_task_cancelled", None))
-            if engine_key in _NATIVE_WORKER_OCR_KEYS:
-                runtime_manager = getattr(
-                    self.main_page,
-                    "local_ocr_runtime_manager",
-                    None,
-                )
-                lease_setter = getattr(engine, "set_inference_lease_factory", None)
-                device = str(getattr(engine, "device", "cpu") or "cpu")
-                if (
-                    isinstance(runtime_manager, LocalOCRRuntimeManager)
-                    and callable(lease_setter)
-                    and device != "cpu"
-                ):
-                    lease_setter(
-                        lambda: runtime_manager.router_inference_lease(
-                            engine_key,
-                            settings_page,
-                            resource_arbiter=self._runtime_resource_arbiter(),
-                            device=device,
-                        )
+            runtime_manager = getattr(
+                self.main_page,
+                "local_ocr_runtime_manager",
+                None,
+            )
+            lease_setter = getattr(engine, "set_inference_lease_factory", None)
+            device = str(getattr(engine, "device", "cpu") or "cpu")
+            if (
+                isinstance(runtime_manager, LocalOCRRuntimeManager)
+                and callable(lease_setter)
+                and engine_key in _NATIVE_WORKER_OCR_KEYS
+                and device != "cpu"
+            ):
+                lease_setter(
+                    lambda: runtime_manager.router_inference_lease(
+                        engine_key,
+                        settings_page,
+                        resource_arbiter=self._runtime_resource_arbiter(),
+                        device=device,
                     )
+                )
+            elif (
+                isinstance(runtime_manager, LocalOCRRuntimeManager)
+                and callable(lease_setter)
+                and runtime_manager.router_pair_for_engine(
+                    engine_key,
+                    settings_page,
+                ) is not None
+            ):
+                lease_setter(
+                    lambda: self._ocr_router_inference_lease(
+                        runtime_manager,
+                        engine_key,
+                        settings_page,
+                        device=device,
+                        expected_cache_identity=expected_cache_identity,
+                        expected_runtime_identity=(
+                            self._paddleocr_cache_identity
+                            if engine_key
+                            in {"PaddleOCR VL", "PaddleOCR VL Spotting"}
+                            else None
+                        ),
+                    )
+                )
+
+        def process_engine_image(engine) -> None:
+            nonlocal cache_identity, cache_key, cache_status
+            runtime_manager = getattr(
+                self.main_page,
+                "local_ocr_runtime_manager",
+                None,
+            )
+            pair = (
+                runtime_manager.router_pair_for_engine(engine_key, settings_page)
+                if isinstance(runtime_manager, LocalOCRRuntimeManager)
+                else None
+            )
+            if pair is not None and not callable(
+                getattr(engine, "set_inference_lease_factory", None)
+            ):
+                with self._ocr_router_inference_lease(
+                    runtime_manager,
+                    engine_key,
+                    settings_page,
+                    device=str(getattr(engine, "device", "cpu") or "cpu"),
+                    expected_cache_identity=cache_identity,
+                    expected_runtime_identity=(
+                        self._paddleocr_cache_identity
+                        if engine_key
+                        in {"PaddleOCR VL", "PaddleOCR VL Spotting"}
+                        else None
+                    ),
+                ):
+                    engine.process_image(ctx.image, ctx.blk_list)
+                return
+            if isinstance(runtime_manager, LocalOCRRuntimeManager) and engine_key in {
+                "PaddleOCR VL", "PaddleOCR VL Spotting", "HunyuanOCR", "MangaLMM"
+            }:
+                identity = runtime_manager.get_ocr_cache_identity(
+                    engine_key,
+                    settings_page,
+                    require_loaded=True,
+                )
+                if identity is None:
+                    if engine_key in {"HunyuanOCR", "MangaLMM"}:
+                        cache_identity = None
+                        cache_key = None
+                        cache_status = "disabled"
+                else:
+                    actual_cache_identity = self._ocr_cache_identity_from_runtime(
+                        engine_key,
+                        identity,
+                    )
+                    if actual_cache_identity is None:
+                        cache_key = None
+                        cache_status = "disabled"
+                    if (
+                        cache_identity is not None
+                        and actual_cache_identity is not None
+                        and actual_cache_identity != cache_identity
+                    ):
+                        raise _OCRRuntimeIdentityChangedError(
+                            "ocr_runtime_identity_changed_before_dispatch"
+                        )
+                    if actual_cache_identity is None:
+                        cache_identity = None
+                        cache_key = None
+                        cache_status = "disabled"
+                    if (
+                        cache_identity is None
+                        and actual_cache_identity is not None
+                        and self._ocr_cache_identity_available()
+                        and engine_key in {"HunyuanOCR", "MangaLMM"}
+                    ):
+                        cache_identity = actual_cache_identity
+                        cache_key = self.cache_manager._get_ocr_cache_key(
+                            ctx.image,
+                            ctx.source_lang,
+                            engine_key,
+                            device,
+                            resolved_ocr_model=engine_key,
+                            cache_identity=cache_identity,
+                        )
+                        cache_status = "miss"
+                    self._record_actual_ocr_dispatch_identity(identity)
+            engine.process_image(ctx.image, ctx.blk_list)
 
         paddle_plan = ctx.paddleocr_cache_plan
         paddle_engine = ctx.paddleocr_cache_engine
@@ -2204,6 +3090,7 @@ class StageBatchedProcessor(BatchProcessor):
         elif (
             engine_key
             not in {"PaddleOCR VL", "PaddleOCR VL Spotting"}
+            and cache_key is not None
             and self.cache_manager._can_serve_all_blocks_from_ocr_cache(
                 cache_key,
                 ctx.blk_list,
@@ -2220,20 +3107,24 @@ class StageBatchedProcessor(BatchProcessor):
                 source_lang_english,
                 engine_key,
                 selected_ocr_mode=policy["normalized_ocr_mode"],
+                **self._factory_cache_options(),
             )
             if engine_key in _NATIVE_WORKER_OCR_KEYS:
                 engine = copy.copy(engine)
-            attach_cancel_checker(engine)
-            engine.process_image(ctx.image, ctx.blk_list)
+            attach_cancel_checker(
+                engine,
+                expected_cache_identity=cache_identity,
+            )
+            process_engine_image(engine)
             page_profile = dict(getattr(engine, "last_page_profile", {}) or {})
             snapshot_raw_results()
             apply_ocr_result_dictionary(ctx.blk_list, settings_page.get_ocr_result_dictionary_rules())
-            if engine_key not in {
+            if cache_key is not None and engine_key not in {
                 "PaddleOCR VL",
                 "PaddleOCR VL Spotting",
             }:
                 self.cache_manager._cache_ocr_results(cache_key, ctx.blk_list)
-            cache_status = "refreshed"
+            cache_status = "refreshed" if cache_key is not None else "disabled"
             attempt_count = 1
             engine_name = engine.__class__.__name__
             records = []
@@ -2267,6 +3158,7 @@ class StageBatchedProcessor(BatchProcessor):
                             actual_identity = runtime_manager.get_ocr_cache_identity(
                                 engine_key,
                                 settings_page,
+                                require_loaded=True,
                             )
                         except OperationCancelledError:
                             raise
@@ -2274,12 +3166,15 @@ class StageBatchedProcessor(BatchProcessor):
                             raise _OCRRuntimeIdentityChangedError(
                                 "ocr_runtime_identity_changed_after_page"
                             ) from exc
-                        actual_identity = dict(actual_identity or {}) or None
-                        if actual_identity != self._paddleocr_cache_identity:
+                        actual_cache_identity = self._stable_ocr_cache_identity(
+                            actual_identity
+                        )
+                        if actual_cache_identity != self._paddleocr_cache_identity:
                             raise _OCRRuntimeIdentityChangedError(
                                 "ocr_runtime_identity_changed_after_page"
                             )
-                        self._paddleocr_cache_identity = actual_identity
+                        self._record_actual_ocr_dispatch_identity(actual_identity)
+                        self._paddleocr_cache_identity = actual_cache_identity
                 retry_plan = paddle_engine.prepare_persistent_cache(
                     ctx.image,
                     ctx.blk_list,
@@ -2298,18 +3193,19 @@ class StageBatchedProcessor(BatchProcessor):
                     source_lang_english,
                     engine_key,
                     selected_ocr_mode=policy["normalized_ocr_mode"],
+                    **self._factory_cache_options(),
                 )
                 attach_cancel_checker(engine)
-                engine.process_image(ctx.image, ctx.blk_list)
+                process_engine_image(engine)
                 page_profile = dict(getattr(engine, "last_page_profile", {}) or {})
             snapshot_raw_results()
             apply_ocr_result_dictionary(ctx.blk_list, settings_page.get_ocr_result_dictionary_rules())
-            if engine_key not in {
+            if cache_key is not None and engine_key not in {
                 "PaddleOCR VL",
                 "PaddleOCR VL Spotting",
             }:
                 self.cache_manager._cache_ocr_results(cache_key, ctx.blk_list)
-            cache_status = "refreshed"
+            cache_status = "refreshed" if cache_key is not None else "disabled"
             quality = summarize_ocr_quality(ctx.blk_list)
             engine_name = engine.__class__.__name__
 
@@ -2485,6 +3381,10 @@ class StageBatchedProcessor(BatchProcessor):
     ) -> None:
         store = getattr(self, "_project_checkpoint_store", None)
         engine_key = str(policy.get("primary_ocr_engine", ""))
+        if not self._ocr_cache_identity_available():
+            for ctx in pages:
+                ctx.project_ocr_checkpoint_status = "disabled"
+            return
         if store is None or engine_key not in {
             "PaddleOCR VL",
             "PaddleOCR VL Spotting",
@@ -2492,11 +3392,11 @@ class StageBatchedProcessor(BatchProcessor):
             return
         if engine_key == "PaddleOCR VL":
             paddle_settings = (
-                self.main_page.settings_page.get_paddleocr_vl_settings()
+                self._settings_page().get_paddleocr_vl_settings()
             )
         else:
             paddle_settings = (
-                self.main_page.settings_page
+                self._settings_page()
                 .get_paddleocr_vl_spotting_settings()
             )
         for ctx in pages:
@@ -2511,12 +3411,15 @@ class StageBatchedProcessor(BatchProcessor):
             ):
                 continue
             try:
-                identity = build_project_ocr_identity(
-                    detection_fingerprint=ctx.detection_fingerprint,
-                    runtime_identity=runtime_identity,
-                    policy=policy,
-                    paddle_settings=paddle_settings,
-                    source_lang_english=self._source_lang_english(ctx.source_lang),
+                identity = self._with_run_settings_identity(
+                    build_project_ocr_identity(
+                        detection_fingerprint=ctx.detection_fingerprint,
+                        runtime_identity=runtime_identity,
+                        policy=policy,
+                        paddle_settings=paddle_settings,
+                        source_lang_english=self._source_lang_english(ctx.source_lang),
+                    ),
+                    "ocr",
                 )
                 fingerprint = build_project_ocr_fingerprint(identity)
                 ctx.project_ocr_identity = identity
@@ -2548,6 +3451,9 @@ class StageBatchedProcessor(BatchProcessor):
         ctx: StagePageContext,
         result: dict[str, Any],
     ) -> None:
+        if not self._ocr_cache_identity_available():
+            ctx.project_ocr_checkpoint_status = "disabled"
+            return
         if (
             ctx.failed_stage
             or ctx.project_ocr_checkpoint_status == "hit"
@@ -2783,7 +3689,7 @@ class StageBatchedProcessor(BatchProcessor):
 
     def _ocr_all(self, pages: list[StagePageContext], policy: dict[str, Any]) -> None:
         total_images = len(pages)
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         runtime_manager = getattr(self.main_page, "local_ocr_runtime_manager", None)
         engine_key = str(policy["primary_ocr_engine"])
         self._canonicalize_ocr_inputs(pages)
@@ -2804,9 +3710,10 @@ class StageBatchedProcessor(BatchProcessor):
                     True,
                 )
             )
+            and self._ocr_cache_identity_available()
         )
         defer_project_checkpoint_lookup = persistent_cache_requested
-        cache_identity_required = bool(
+        cache_identity_required = self._ocr_cache_identity_available() and bool(
             persistent_cache_requested
             or getattr(self, "_project_checkpoint_store", None) is not None
         )
@@ -2819,9 +3726,8 @@ class StageBatchedProcessor(BatchProcessor):
             in {"PaddleOCR VL", "PaddleOCR VL Spotting"}
             and isinstance(runtime_manager, LocalOCRRuntimeManager)
         ):
-            runtime_identity = runtime_manager.get_ocr_cache_identity(
-                engine_key,
-                settings_page,
+            runtime_identity = self._stable_ocr_cache_identity(
+                runtime_manager.get_ocr_cache_identity(engine_key, settings_page)
             )
             if runtime_identity is not None and not defer_project_checkpoint_lookup:
                 self._prepare_project_ocr_hits(
@@ -2861,9 +3767,8 @@ class StageBatchedProcessor(BatchProcessor):
             and isinstance(runtime_manager, LocalOCRRuntimeManager)
             and has_project_miss()
         ):
-            runtime_identity = runtime_manager.get_ocr_cache_identity(
-                engine_key,
-                settings_page,
+            runtime_identity = self._stable_ocr_cache_identity(
+                runtime_manager.get_ocr_cache_identity(engine_key, settings_page)
             )
             if runtime_identity is not None and not defer_project_checkpoint_lookup:
                 self._prepare_project_ocr_hits(
@@ -2872,7 +3777,6 @@ class StageBatchedProcessor(BatchProcessor):
                     runtime_identity,
                 )
 
-        processed_runtime_identity: dict[str, Any] | None = None
         processed_page_indices: set[int] = set()
 
         def fail_closed_runtime_identity_drift() -> None:
@@ -2966,20 +3870,24 @@ class StageBatchedProcessor(BatchProcessor):
                             actual_identity = runtime_manager.get_ocr_cache_identity(
                                 engine_key,
                                 settings_page,
+                                require_loaded=True,
                             )
-                            actual_identity = dict(actual_identity or {}) or None
-                            if actual_identity != runtime_identity:
-                                if (
-                                    processed_runtime_identity is not None
-                                    and processed_runtime_identity != actual_identity
-                                ):
-                                    fail_closed_runtime_identity_drift()
-                                    break
-                                runtime_identity = actual_identity
-                                self._paddleocr_cache_identity = (
-                                    dict(runtime_identity)
-                                    if runtime_identity is not None
-                                    else None
+                            actual_cache_identity = self._stable_ocr_cache_identity(
+                                actual_identity
+                            )
+                            if (
+                                processed_page_indices
+                                and
+                                runtime_identity is not None
+                                and actual_cache_identity is not None
+                                and actual_cache_identity != runtime_identity
+                            ):
+                                fail_closed_runtime_identity_drift()
+                                break
+                            if actual_cache_identity != runtime_identity:
+                                runtime_identity = actual_cache_identity
+                                self._paddleocr_cache_identity = copy.deepcopy(
+                                    runtime_identity
                                 )
                                 for pending_ctx in pages[index:]:
                                     pending_ctx.paddleocr_cache_plan = None
@@ -3012,7 +3920,6 @@ class StageBatchedProcessor(BatchProcessor):
                     self._release_source_image(ctx)
                 self._raise_if_cancelled()
                 if persistent_cache_requested and runtime_identity is not None and page_had_ocr_input:
-                    processed_runtime_identity = dict(runtime_identity)
                     processed_page_indices.add(index)
                 quality = result["quality"]
                 self._log_ocr_quality(ctx.image_path, quality, int(result["attempt_count"]))
@@ -3127,10 +4034,11 @@ class StageBatchedProcessor(BatchProcessor):
         index_offset: int = 0,
         total_images: int | None = None,
     ) -> bool:
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         store = self._get_paddleocr_cache_store()
+        runtime_identity = self._stable_ocr_cache_identity(runtime_identity)
         self._paddleocr_cache_store = store
-        self._paddleocr_cache_identity = dict(runtime_identity)
+        self._paddleocr_cache_identity = dict(runtime_identity or {}) or None
 
         requires_runtime = False
         total_images = len(pages) if total_images is None else total_images
@@ -3162,6 +4070,7 @@ class StageBatchedProcessor(BatchProcessor):
                     source_lang_english,
                     "PaddleOCR VL",
                     selected_ocr_mode=policy["normalized_ocr_mode"],
+                    **self._factory_cache_options(),
                 )
                 if not isinstance(engine, PaddleOCRVLEngine):
                     raise RuntimeError(
@@ -3203,7 +4112,7 @@ class StageBatchedProcessor(BatchProcessor):
         return requires_runtime
 
     def _get_paddleocr_cache_store(self) -> OCRPersistentResultCache:
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         cache_settings = settings_page.get_paddleocr_vl_settings()
         cache_limit = int(cache_settings.get("persistent_cache_limit", 50_000))
         store = getattr(
@@ -3219,7 +4128,7 @@ class StageBatchedProcessor(BatchProcessor):
         return store
 
     def _ensure_inpainter(self):
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         runtime = get_inpainter_runtime(settings_page)
         uses_cuda = str(runtime.get("device", "") or "").lower().startswith(
             "cuda"
@@ -3231,7 +4140,7 @@ class StageBatchedProcessor(BatchProcessor):
                 "inpainter"
             )
             self._inpainter_runtime_lease_held = True
-        self.inpainting._ensure_inpainter()
+        self.inpainting._ensure_inpainter(settings_page=settings_page)
         if uses_cuda:
             self._runtime_resource_arbiter().mark_external_model_ready(
                 "inpainter"
@@ -3310,7 +4219,7 @@ class StageBatchedProcessor(BatchProcessor):
         hd_strategy: str,
         export_settings: dict[str, Any],
     ) -> None:
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         ctx.patches = self.inpainting.get_inpainted_patches(
             ctx.mask,
             ctx.inpaint_input_img,
@@ -3431,7 +4340,7 @@ class StageBatchedProcessor(BatchProcessor):
 
     def _inpaint_pages(self, pages: list[StagePageContext]) -> bool:
         total_images = len(pages)
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         export_settings = self._effective_export_settings(settings_page)
         hd_strategy_settings = settings_page.get_hd_strategy_settings()
         hd_strategy = settings_page.ui.value_mappings.get(
@@ -3443,6 +4352,9 @@ class StageBatchedProcessor(BatchProcessor):
             str(runtime.get("key", "") or ""),
             str(runtime.get("backend", "") or ""),
         )
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        if snapshot is not None:
+            snapshot.record_runtime_identity("inpaint", model_identity)
         mask_settings = settings_page.get_mask_refiner_settings()
         config = get_config(settings_page)
         checkpoint_store = getattr(self, "_project_checkpoint_store", None)
@@ -3636,16 +4548,19 @@ class StageBatchedProcessor(BatchProcessor):
                     and ctx.project_ocr_fingerprint
                 ):
                     try:
-                        ctx.project_inpaint_identity = build_inpaint_identity(
-                            source_sha256=ctx.source_decoded_sha256,
-                            detection_fingerprint=ctx.detection_fingerprint,
-                            ocr_fingerprint=ctx.project_ocr_fingerprint,
-                            blocks=inpaint_blocks,
-                            brush_strokes=brush_strokes,
-                            runtime=runtime,
-                            model_identity=model_identity,
-                            hd_strategy=hd_strategy_settings,
-                            mask_settings=mask_settings,
+                        ctx.project_inpaint_identity = self._with_run_settings_identity(
+                            build_inpaint_identity(
+                                source_sha256=ctx.source_decoded_sha256,
+                                detection_fingerprint=ctx.detection_fingerprint,
+                                ocr_fingerprint=ctx.project_ocr_fingerprint,
+                                blocks=inpaint_blocks,
+                                brush_strokes=brush_strokes,
+                                runtime=runtime,
+                                model_identity=model_identity,
+                                hd_strategy=hd_strategy_settings,
+                                mask_settings=mask_settings,
+                            ),
+                            "inpaint",
                         )
                         ctx.project_inpaint_fingerprint = (
                             build_inpaint_fingerprint(
@@ -3834,18 +4749,21 @@ class StageBatchedProcessor(BatchProcessor):
                     if not ctx.project_inpaint_identity:
                         continue
                     page_state = self._ensure_page_state(ctx.image_path)
-                    ctx.project_inpaint_identity = build_inpaint_identity(
-                        source_sha256=ctx.source_decoded_sha256,
-                        detection_fingerprint=ctx.detection_fingerprint,
-                        ocr_fingerprint=ctx.project_ocr_fingerprint,
-                        blocks=inpaint_blocks,
-                        brush_strokes=list(
-                            page_state.get("brush_strokes", []) or []
+                    ctx.project_inpaint_identity = self._with_run_settings_identity(
+                        build_inpaint_identity(
+                            source_sha256=ctx.source_decoded_sha256,
+                            detection_fingerprint=ctx.detection_fingerprint,
+                            ocr_fingerprint=ctx.project_ocr_fingerprint,
+                            blocks=inpaint_blocks,
+                            brush_strokes=list(
+                                page_state.get("brush_strokes", []) or []
+                            ),
+                            runtime=runtime,
+                            model_identity=model_identity,
+                            hd_strategy=hd_strategy_settings,
+                            mask_settings=mask_settings,
                         ),
-                        runtime=runtime,
-                        model_identity=model_identity,
-                        hd_strategy=hd_strategy_settings,
-                        mask_settings=mask_settings,
+                        "inpaint",
                     )
                     ctx.project_inpaint_fingerprint = (
                         build_inpaint_fingerprint(
@@ -3873,6 +4791,7 @@ class StageBatchedProcessor(BatchProcessor):
                         ctx.mask,
                         inpaint_blocks,
                         config=config,
+                        settings_page=settings_page,
                         raw_source_mask=ctx.raw_mask,
                         positive_claim_raw_mask=ctx.mask_details.get(
                             "positive_claim_raw_mask"
@@ -4120,16 +5039,21 @@ class StageBatchedProcessor(BatchProcessor):
         runtime_manager: Any,
     ) -> dict[str, Any] | None:
         checkpoint_store = getattr(self, "_project_checkpoint_store", None)
+        snapshot = getattr(self, "_run_settings_snapshot", None)
         if (
             checkpoint_store is None
+            or (
+                snapshot is not None
+                and not snapshot.cacheable_stages.get("translate", True)
+            )
             or not ctx.project_ocr_fingerprint
             or not translator.uses_persistent_translation_memory
             or not isinstance(runtime_manager, LocalGemmaRuntimeManager)
         ):
             return None
         try:
-            runtime_identity = runtime_manager.get_translation_cache_identity(
-                self.main_page.settings_page
+            runtime_identity = _safe_runtime_identity(
+                runtime_manager.get_translation_cache_identity(self._settings_page())
             )
             if (
                 not isinstance(runtime_identity, dict)
@@ -4183,7 +5107,7 @@ class StageBatchedProcessor(BatchProcessor):
                 if callable(tm_revision_getter)
                 else 0
             )
-            settings_page = self.main_page.settings_page
+            settings_page = self._settings_page()
             engine_contract["translation_memory"] = {
                 **dict(
                     settings_page.get_translation_memory_settings() or {}
@@ -4210,24 +5134,27 @@ class StageBatchedProcessor(BatchProcessor):
                     for block in ctx.translation_blocks
                 ],
             }
-            return build_translation_identity(
-                ocr_fingerprint=ctx.project_ocr_fingerprint,
-                source_lang=ctx.source_lang,
-                target_lang=ctx.target_lang,
-                extra_context=extra_context,
-                translator_key=translator.translator_key,
-                translator_engine=engine.__class__.__name__,
-                translator_settings=engine_contract,
-                runtime_identity=runtime_identity,
-                dictionary_fingerprint=canonical_sha256(
-                    settings_page.get_translation_result_dictionary_rules()
-                    or []
+            return self._with_run_settings_identity(
+                build_translation_identity(
+                    ocr_fingerprint=ctx.project_ocr_fingerprint,
+                    source_lang=ctx.source_lang,
+                    target_lang=ctx.target_lang,
+                    extra_context=extra_context,
+                    translator_key=translator.translator_key,
+                    translator_engine=engine.__class__.__name__,
+                    translator_settings=engine_contract,
+                    runtime_identity=runtime_identity,
+                    dictionary_fingerprint=canonical_sha256(
+                        settings_page.get_translation_result_dictionary_rules()
+                        or []
+                    ),
+                    project_glossary_sha256=(
+                        project_glossary_sha256(project_glossary)
+                        if project_glossary
+                        else ""
+                    ),
                 ),
-                project_glossary_sha256=(
-                    project_glossary_sha256(project_glossary)
-                    if project_glossary
-                    else ""
-                ),
+                "translate",
             )
         except Exception:
             logger.warning(
@@ -4260,10 +5187,13 @@ class StageBatchedProcessor(BatchProcessor):
 
     def _translate_all(self, pages: list[StagePageContext]) -> None:
         total_images = len(pages)
-        settings_page = self.main_page.settings_page
+        settings_page = self._settings_page()
         extra_context = settings_page.get_llm_settings()["extra_context"]
-        raw_project_glossary = list(
-            getattr(self.main_page, "project_glossary", []) or []
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        raw_project_glossary = copy.deepcopy(
+            snapshot.project_glossary
+            if snapshot is not None
+            else list(getattr(self.main_page, "project_glossary", []) or [])
         )
         translator_key = settings_page.get_tool_selection("translator")
         runtime_manager = getattr(
@@ -4326,6 +5256,22 @@ class StageBatchedProcessor(BatchProcessor):
                 ctx.source_lang,
                 ctx.target_lang,
                 project_glossary=raw_project_glossary,
+                settings_page=settings_page,
+                language_mapping=(
+                    snapshot.language_mapping if snapshot is not None else None
+                ),
+                factory_cache_scope=(
+                    getattr(self, "_stage_factory_cache_scope", None)
+                    if snapshot is not None
+                    else None
+                ),
+                runtime_identity_observer=(
+                    lambda identity: snapshot.record_runtime_identity(
+                        "translate", identity
+                    )
+                    if snapshot is not None
+                    else None
+                ),
             )
             prepared_translators[id(ctx)] = translator
             identity = self._build_project_translation_identity(
@@ -4762,26 +5708,35 @@ class StageBatchedProcessor(BatchProcessor):
                     anchor_path=anchor,
                 )
             )
-            ctx.project_render_identity = build_render_identity(
-                source_sha256=ctx.source_decoded_sha256,
-                translation_fingerprint=(
-                    ctx.project_translation_fingerprint
-                ),
-                inpaint_fingerprint=ctx.project_inpaint_fingerprint,
-                inpaint_artifact_sha256=(
-                    ctx.project_inpaint_artifact_sha256
-                ),
-                blocks=ctx.blk_list,
-                render_settings=self._render_settings_checkpoint_mapping(
-                    render_settings
-                ),
-                export_settings=export_settings,
-                font_identity=resolve_font_identity(
+            snapshot = getattr(self, "_run_settings_snapshot", None)
+            font_identity = (
+                resolve_font_identity(
                     self.main_page,
                     str(render_settings.font_family or ""),
+                )
+            )
+            if snapshot is not None:
+                snapshot.record_runtime_identity("render", font_identity)
+            ctx.project_render_identity = self._with_run_settings_identity(
+                build_render_identity(
+                    source_sha256=ctx.source_decoded_sha256,
+                    translation_fingerprint=(
+                        ctx.project_translation_fingerprint
+                    ),
+                    inpaint_fingerprint=ctx.project_inpaint_fingerprint,
+                    inpaint_artifact_sha256=(
+                        ctx.project_inpaint_artifact_sha256
+                    ),
+                    blocks=ctx.blk_list,
+                    render_settings=self._render_settings_checkpoint_mapping(
+                        render_settings
+                    ),
+                    export_settings=export_settings,
+                    font_identity=font_identity,
+                    target_language_code=target_language_code,
+                    output_base_root=output_base_root,
                 ),
-                target_language_code=target_language_code,
-                output_base_root=output_base_root,
+                "render",
             )
             ctx.project_render_fingerprint = build_render_fingerprint(
                 ctx.project_render_identity
@@ -4847,8 +5802,16 @@ class StageBatchedProcessor(BatchProcessor):
         cached = getattr(self, "_render_context_cache", None)
         if cached is not None:
             return cached
-        render_settings = self.main_page.render_settings()
-        target_lang_en = self.main_page.lang_mapping.get(ctx.target_lang, ctx.target_lang)
+        snapshot = getattr(self, "_run_settings_snapshot", None)
+        if snapshot is None:
+            render_settings = self.main_page.render_settings()
+            target_lang_en = self.main_page.lang_mapping.get(ctx.target_lang, ctx.target_lang)
+        else:
+            target_lang_en = snapshot.language_mapping.get(ctx.target_lang, ctx.target_lang)
+            render_settings = replace(
+                copy.deepcopy(snapshot.render_settings),
+                direction=get_layout_direction(target_lang_en),
+            )
         trg_lng_cd = get_language_code(target_lang_en)
         self._warm_render_font_caches(render_settings)
         cached = (render_settings, trg_lng_cd)
@@ -5761,6 +6724,11 @@ class StageBatchedProcessor(BatchProcessor):
             started_at_local=self._run_started_wall_text(),
             terminal_status=terminal_status,
             processing_status=processing_status,
+            execution_settings_identity=(
+                self._run_settings_snapshot.to_report_dict()
+                if getattr(self, "_run_settings_snapshot", None) is not None
+                else None
+            ),
             report_status="completed",
             cleanup_status=cleanup_status,
             processing_error=(
@@ -5912,12 +6880,151 @@ class StageBatchedProcessor(BatchProcessor):
                     pending,
                 )
 
-    def batch_process(self, selected_paths: list[str] | None = None):
+    def batch_process(
+        self,
+        selected_paths: list[str] | None = None,
+        *,
+        execution_settings: StageBatchedExecutionSettings | None = None,
+        run_lock_token: object | None = None,
+    ):
+        run_lock = getattr(self, "_stage_run_lock", None)
+        if run_lock is None:
+            run_lock = threading.Lock()
+            self._stage_run_lock = run_lock
+        owns_reservation = run_lock_token is None
+        if run_lock_token is None:
+            if not run_lock.acquire(blocking=False):
+                raise RuntimeError(
+                    QCoreApplication.translate(
+                        "StageBatchedProcessor",
+                        "A Stage-Batched run is already active.",
+                    )
+                )
+            run_lock_token = object()
+            self._stage_run_lock_token = run_lock_token
+        elif (
+            getattr(self, "_stage_run_lock_token", None) is not run_lock_token
+            or not run_lock.locked()
+        ):
+            raise RuntimeError(
+                QCoreApplication.translate(
+                    "StageBatchedProcessor",
+                    "The Stage-Batched run could not start with the captured settings.",
+                )
+            )
+        cache_scope = uuid.uuid4().hex
+        self._stage_factory_cache_scope = cache_scope
+        try:
+            return self._batch_process_owned(
+                selected_paths,
+                execution_settings=execution_settings,
+            )
+        finally:
+            try:
+                OCRFactory.release_cache_scope(cache_scope)
+            finally:
+                try:
+                    TranslationFactory.release_cache_scope(cache_scope)
+                finally:
+                    self._stage_factory_cache_scope = None
+                    self._run_settings_snapshot = None
+                    self._ocr_dispatch_identity = None
+                    if owns_reservation:
+                        self.release_execution_reservation(run_lock_token)
+
+    def _batch_process_owned(
+        self,
+        selected_paths: list[str] | None = None,
+        *,
+        execution_settings: StageBatchedExecutionSettings | None = None,
+    ):
         # A completed run sets its render token during teardown. Render jobs
         # capture that Event at submission, so a new run needs a fresh token;
         # clearing the old one could wake a retiring job.
         self._render_cancel_event = threading.Event()
-        image_list = selected_paths if selected_paths is not None else self.main_page.image_files
+        image_list = list(
+            selected_paths if selected_paths is not None else self.main_page.image_files
+        )
+        snapshot = (
+            execution_settings.clone()
+            if execution_settings is not None
+            else (
+                self.capture_execution_settings(image_list)
+                if image_list and self.can_capture_execution_settings()
+                else None
+            )
+        )
+        if snapshot is not None and any(path not in snapshot.page_languages for path in image_list):
+            raise RuntimeError(
+                QCoreApplication.translate(
+                    "StageBatchedProcessor",
+                    "The Stage-Batched run could not start with the captured settings.",
+                )
+            )
+        settings_page = (
+            snapshot.settings_page if snapshot is not None else self._settings_page()
+        )
+        workflow_getter = getattr(settings_page, "get_workflow_mode", None)
+        if (
+            snapshot is None
+            and image_list
+            and callable(workflow_getter)
+            and workflow_getter() == STAGE_BATCHED_WORKFLOW_MODE
+        ):
+            raise RuntimeError(
+                QCoreApplication.translate(
+                    "StageBatchedProcessor",
+                    "The Stage-Batched run could not start with the captured settings.",
+                )
+            )
+        if snapshot is not None:
+            if settings_page.get_workflow_mode() != STAGE_BATCHED_WORKFLOW_MODE:
+                raise RuntimeError(
+                    QCoreApplication.translate(
+                        "StageBatchedProcessor",
+                        "The Stage-Batched run could not start with the captured settings.",
+                    )
+                )
+            source_languages = dict.fromkeys(
+                source for source, _ in snapshot.page_languages.values()
+            )
+        else:
+            current_source = str(
+                getattr(
+                    getattr(self.main_page, "s_combo", None),
+                    "currentText",
+                    lambda: "",
+                )()
+                or ""
+            )
+            ensure_page_state = getattr(
+                getattr(self.main_page, "image_ctrl", None),
+                "ensure_page_state",
+                None,
+            )
+            image_states = getattr(self.main_page, "image_states", {})
+            resolved_sources = []
+            for path in image_list:
+                page_state = (
+                    ensure_page_state(path)
+                    if callable(ensure_page_state)
+                    else image_states.get(path, {})
+                ) or {}
+                source = str(page_state.get("source_lang") or current_source)
+                if source:
+                    resolved_sources.append(source)
+            source_languages = tuple(dict.fromkeys(resolved_sources))
+        language_mapping = (
+            snapshot.language_mapping
+            if snapshot is not None
+            else getattr(self.main_page, "lang_mapping", {})
+        )
+        for source_language in source_languages:
+            assert_selected_windows_models_installed(
+                settings_page,
+                language_mapping.get(source_language, source_language),
+            )
+        self._run_settings_snapshot = snapshot
         total_images = len(image_list)
         self._run_started_at = time.monotonic()
         self._page_started_at = None
@@ -5953,6 +7060,7 @@ class StageBatchedProcessor(BatchProcessor):
             self._released_page_buffer_bytes = 0
             self._paddleocr_cache_store = None
             self._paddleocr_cache_identity = None
+            self._ocr_dispatch_identity = None
             self._render_context_cache = None
             self._record_performance_workload(
                 "pipeline",
@@ -6023,10 +7131,17 @@ class StageBatchedProcessor(BatchProcessor):
             ):
                 pages = self._load_page_contexts(image_list)
                 policy = self._ensure_stage_policy(pages)
-                self._project_checkpoint_store = open_project_stage_checkpoint_store(
-                    self.main_page,
-                    initialize=True,
-                )
+                if self._run_settings_snapshot is None:
+                    self._project_checkpoint_store = open_project_stage_checkpoint_store(
+                        self.main_page,
+                        initialize=True,
+                    )
+                else:
+                    self._project_checkpoint_store = open_project_stage_checkpoint_store(
+                        self.main_page,
+                        initialize=True,
+                        settings_page=self._run_settings_snapshot.settings_page,
+                    )
             self._project_checkpoint_page_keys = (
                 [
                     project_checkpoint_page_key(self.main_page, image_path)
@@ -6071,16 +7186,19 @@ class StageBatchedProcessor(BatchProcessor):
                         "Could not record the failed preparation event.",
                         exc_info=True,
                     )
-            self._finalize_batch_run(
-                pages=pages,
-                policy=policy,
-                batch_completed=False,
-                processing_status=processing_status,
-                processing_error=processing_error,
-                output_summary=output_summary,
-                autosave_deferral_started=False,
-                runtime_cleanup_needed=runtime_cleanup_needed,
-            )
+            try:
+                self._finalize_batch_run(
+                    pages=pages,
+                    policy=policy,
+                    batch_completed=False,
+                    processing_status=processing_status,
+                    processing_error=processing_error,
+                    output_summary=output_summary,
+                    autosave_deferral_started=False,
+                    runtime_cleanup_needed=runtime_cleanup_needed,
+                )
+            finally:
+                self._run_settings_snapshot = None
             if not requested:
                 raise RuntimeError(str(exc) or "Unexpected preparation cancellation") from exc
             raise
@@ -6095,16 +7213,19 @@ class StageBatchedProcessor(BatchProcessor):
                 )
             except Exception:
                 logger.debug("Could not record the failed preparation event.", exc_info=True)
-            self._finalize_batch_run(
-                pages=pages,
-                policy=policy,
-                batch_completed=False,
-                processing_status=processing_status,
-                processing_error=processing_error,
-                output_summary=output_summary,
-                autosave_deferral_started=False,
-                runtime_cleanup_needed=runtime_cleanup_needed,
-            )
+            try:
+                self._finalize_batch_run(
+                    pages=pages,
+                    policy=policy,
+                    batch_completed=False,
+                    processing_status=processing_status,
+                    processing_error=processing_error,
+                    output_summary=output_summary,
+                    autosave_deferral_started=False,
+                    runtime_cleanup_needed=runtime_cleanup_needed,
+                )
+            finally:
+                self._run_settings_snapshot = None
             raise
         try:
             self._raise_if_cancelled()
@@ -6324,7 +7445,7 @@ class StageBatchedProcessor(BatchProcessor):
             output_summary = self._reconcile_page_outputs(
                 pages,
                 export_settings=self._effective_export_settings(
-                    self.main_page.settings_page
+                    self._settings_page()
                 ),
             )
             if int(output_summary.get("output_count", 0)) != total_images:
@@ -6394,16 +7515,19 @@ class StageBatchedProcessor(BatchProcessor):
                 )
             raise
         finally:
-            self._finalize_batch_run(
-                pages=pages,
-                policy=policy,
-                batch_completed=batch_completed,
-                processing_status=processing_status,
-                processing_error=processing_error,
-                output_summary=output_summary,
-                autosave_deferral_started=autosave_deferral_started,
-                runtime_cleanup_needed=runtime_cleanup_needed,
-            )
+            try:
+                self._finalize_batch_run(
+                    pages=pages,
+                    policy=policy,
+                    batch_completed=batch_completed,
+                    processing_status=processing_status,
+                    processing_error=processing_error,
+                    output_summary=output_summary,
+                    autosave_deferral_started=autosave_deferral_started,
+                    runtime_cleanup_needed=runtime_cleanup_needed,
+                )
+            finally:
+                self._run_settings_snapshot = None
 
     def _complete_ocr_stage_ceiling(self, pages: list[StagePageContext]) -> None:
         total_images = len(pages)

@@ -3709,6 +3709,18 @@ Redémarrer maintenant ?</translation>
 <context>
     <name>StageBatchedProcessor</name>
     <message>
+        <source>A runtime identity changed during the Stage-Batched run.</source>
+        <translation>Une identité d’exécution a changé pendant cette exécution Stage-Batched.</translation>
+    </message>
+    <message>
+        <source>A Stage-Batched run is already active.</source>
+        <translation>Une exécution Stage-Batched est déjà en cours.</translation>
+    </message>
+    <message>
+        <source>The Stage-Batched run could not start with the captured settings.</source>
+        <translation>L’exécution Stage-Batched n’a pas pu démarrer avec les paramètres capturés.</translation>
+    </message>
+    <message>
         <source>Managed runtime GPU release was not confirmed.</source>
         <translation>La libération de la mémoire GPU de l&apos;environnement d&apos;exécution géré n&apos;a pas été confirmée.</translation>
     </message>

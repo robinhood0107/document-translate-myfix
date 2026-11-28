@@ -24,7 +24,12 @@ from app.projects.project_types import (
 from modules.ocr.local_runtime import LocalOCRRuntimeManager
 from modules.translation.local_runtime import LocalGemmaRuntimeManager
 from modules.utils.local_llama_router import LocalLlamaRouterCoordinator
-from modules.ocr.selection import OCR_MODE_BEST_LOCAL, normalize_ocr_mode, resolve_ocr_engine
+from modules.ocr.selection import (
+    OCR_MODE_BEST_LOCAL,
+    STAGE_BATCHED_WORKFLOW_MODE,
+    normalize_ocr_mode,
+    resolve_ocr_engine,
+)
 from app.ui.canvas.text_item import TextBlockItem
 from app.ui.commands.box import DeleteBoxesCommand, DeleteTextBoxCommand
 from app.path_materialization import ensure_path_materialized
@@ -198,7 +203,13 @@ class ComicTranslate(ComicTranslateUI):
         self._batch_active = False
         self._batch_cancel_requested = False
         self._batch_pause_requested = False
+        self._batch_archive_finalizing = False
         self._batch_failed = False
+        self._active_batch_callback_token = None
+        self._active_batch_operation_callback = None
+        self._active_stage_run_processor = None
+        self._active_stage_run_token = None
+        self._active_stage_export_settings = None
         self._current_batch_run_type = None
         self._last_batch_request_paths = []
         self._last_batch_run_type = "batch"
@@ -1498,7 +1509,21 @@ class ComicTranslate(ComicTranslateUI):
         self.task_runner_ctrl.clear_operation_queue()
 
     def cancel_current_task(self):
+        if getattr(self, "_batch_archive_finalizing", False):
+            return
         self._batch_pause_requested = False
+        callback = getattr(self, "_active_batch_operation_callback", None)
+        cancel_operation = getattr(self.task_runner_ctrl, "cancel_operation", None)
+        if (
+            self._batch_active
+            and getattr(self, "_active_batch_callback_token", None) is not None
+        ):
+            if callback is not None and callable(cancel_operation):
+                self._batch_cancel_requested = True
+                if cancel_operation(callback):
+                    return
+                self._batch_cancel_requested = False
+            return
         self.task_runner_ctrl.cancel_current_task()
 
     def is_current_task_cancelled(self) -> bool:
@@ -1513,13 +1538,19 @@ class ComicTranslate(ComicTranslateUI):
         if not self._batch_active:
             return False
         self._batch_pause_requested = True
-        worker = getattr(self, "current_worker", None)
-        if worker:
-            worker.cancel()
-        self.clear_operation_queue()
+        callback = getattr(self, "_active_batch_operation_callback", None)
+        cancel_operation = getattr(self.task_runner_ctrl, "cancel_operation", None)
+        if getattr(self, "_active_batch_callback_token", None) is not None:
+            if callback is not None and callable(cancel_operation):
+                cancel_operation(callback)
+        else:
+            worker = getattr(self, "current_worker", None)
+            if worker:
+                worker.cancel()
+            self.clear_operation_queue()
         panel = getattr(self, "pipeline_status_panel", None)
         update_event = getattr(panel, "update_event", None)
-        if callable(update_event):
+        if self._batch_active and callable(update_event):
             update_event({
                 "phase": "pipeline",
                 "service": "batch",
@@ -1675,6 +1706,8 @@ class ComicTranslate(ComicTranslateUI):
         )
 
     def _on_automatic_progress_cancel(self):
+        if getattr(self, "_batch_archive_finalizing", False):
+            return
         self._batch_pause_requested = False
         self.cancel_current_task()
         self._ensure_automatic_progress_dialog().update_event({
@@ -2212,9 +2245,14 @@ class ComicTranslate(ComicTranslateUI):
         *,
         attempt: bool = True,
         reason_code: str | None = None,
+        export_settings: dict[str, object] | None = None,
     ) -> dict[str, object]:
         try:
-            export_settings = self.settings_page.get_export_settings()
+            export_settings = (
+                dict(export_settings)
+                if export_settings is not None
+                else self.settings_page.get_export_settings()
+            )
         except Exception as exc:
             logger.warning("Could not read automatic TXT/MD export settings.", exc_info=True)
             return {
@@ -2397,8 +2435,13 @@ class ComicTranslate(ComicTranslateUI):
         page_paths: list[str],
         *,
         progress_callback: Callable[[dict], None] | None = None,
+        export_settings: dict[str, object] | None = None,
     ) -> dict[str, object]:
-        export_settings = self.get_resolved_export_settings()
+        export_settings = (
+            dict(export_settings)
+            if export_settings is not None
+            else self.get_resolved_export_settings()
+        )
         archive_items: list[tuple[str, str]] = []
         archive_source_paths: list[str] = []
         source_staging_dirs: set[str] = set()
@@ -2560,6 +2603,49 @@ class ComicTranslate(ComicTranslateUI):
         result = ComicTranslate._build_single_archive_output(self, page_paths)
         return ComicTranslate._apply_single_archive_output_result(self, result)
 
+    def _complete_batch_callback(self, callback_token: object | None) -> bool:
+        active_token = getattr(self, "_active_batch_callback_token", None)
+        if callback_token is not None and active_token is not callback_token:
+            return False
+        if callback_token is None and active_token is not None:
+            return False
+        stage_processor = getattr(self, "_active_stage_run_processor", None)
+        stage_token = getattr(self, "_active_stage_run_token", None)
+        self._active_batch_callback_token = None
+        self._active_batch_operation_callback = None
+        self._active_stage_run_processor = None
+        self._active_stage_run_token = None
+        self._active_stage_export_settings = None
+        self._batch_archive_finalizing = False
+        self._batch_active = False
+        self._batch_cancel_requested = False
+        self._batch_pause_requested = False
+        self._batch_failed = False
+        try:
+            if stage_processor is not None and stage_token is not None:
+                stage_processor.release_execution_reservation(stage_token)
+        finally:
+            refresh = getattr(getattr(self, "batch_report_ctrl", None), "refresh_action_buttons", None)
+            if callable(refresh):
+                refresh()
+        return True
+
+    def _on_batch_task_discarded(self, callback_token: object) -> None:
+        if getattr(self, "_active_batch_callback_token", None) is not callback_token:
+            return
+        was_paused = bool(
+            getattr(self, "_batch_pause_requested", False)
+            and not getattr(self, "_batch_cancel_requested", False)
+        )
+        self._batch_cancel_requested = not was_paused
+        self._batch_failed = False
+        self._last_batch_failure_detail = ""
+        self.on_batch_process_finished(callback_token, discarded=True)
+
+    def _on_batch_worker_error(self, callback_token: object, error_tuple) -> None:
+        if getattr(self, "_active_batch_callback_token", None) is callback_token:
+            self.default_error_handler(error_tuple)
+
     def _start_batch_process_for_paths(self, selected_paths: list[str], run_type: str = "batch") -> bool:
         if not selected_paths:
             return False
@@ -2567,73 +2653,136 @@ class ComicTranslate(ComicTranslateUI):
         selected_paths = [path for path in selected_paths if path in self.image_files]
         if not selected_paths:
             return False
+        if bool(getattr(self, "_batch_active", False)):
+            return False
 
-        self._last_batch_request_paths = list(selected_paths)
-        self._last_batch_run_type = run_type
-        self._batch_failed = False
-        self._batch_pause_requested = False
-        self._last_batch_failure_detail = ""
-        reset_output_reservations = getattr(self, "reset_automatic_output_reservations", None)
-        if callable(reset_output_reservations):
-            reset_output_reservations()
-        # 사전 검사로 실행을 막지 않는다. 게이트가 만든 피해가 그것이 막아준 문제보다
-        # 컸다. 설정이 맞는데도 시작이 거부되고, 모달이 뜨고, 검사 자체가 GUI 스레드를
-        # 멈췄다. 페이지 상태만 준비하고 바로 파이프라인으로 넘긴다.
-        #
-        # 빠진 설정은 실행을 취소할 이유가 아니라 보고할 사실이다. 런타임 오류는
-        # 파이프라인이 작업 스레드에서 진행 패널과 배치 리포트에 남기고, 폰트가 비어
-        # 있으면 렌더가 시스템 기본 폰트로 대체한다.
-        for path in selected_paths:
-            self.image_ctrl.ensure_page_state(path)
-
-        prepare_preview_run = getattr(self, "_prepare_intermediate_preview_run", None)
-        if callable(prepare_preview_run):
-            prepare_preview_run(run_type)
-        else:
-            self._intermediate_preview_disabled_notices = set()
-        self.image_ctrl.clear_page_skip_errors_for_paths(selected_paths)
-        self._start_batch_report(selected_paths, run_type=run_type)
-        self.selected_batch = selected_paths
-        self._current_batch_run_type = run_type
-        prepare_debug_artifact_run(
-            self,
-            selected_paths,
-            run_type=run_type,
-        )
-
-        if self.manual_radio.isChecked():
-            self.automatic_radio.setChecked(True)
-            self.batch_mode_selected()
+        callback_token = object()
+        self._active_batch_callback_token = callback_token
         self._batch_active = True
-        self._batch_cancel_requested = False
-        self._set_project_navigation_enabled(False)
-        self.set_runtime_editing_locked(True)
-        self.translate_button.setEnabled(False)
-        self.cancel_button.setEnabled(True)
-        self.save_as_project_button.setEnabled(False)
-        self.webtoon_toggle.setEnabled(False)
-        self.progress_bar.setVisible(True)
-        self.batch_report_ctrl.refresh_action_buttons()
-        self._show_automatic_progress_dialog(selected_paths, run_type)
-        self.pipeline_status_panel.set_series_queue_pause_visible(
-            run_type == "series_queue",
-            pause_requested=False,
-        )
+        self._batch_archive_finalizing = False
+        execution_settings = None
+        stage_processor = None
+        run_lock_token = None
+        report_started = False
+        try:
+            settings_page = getattr(self, "settings_page", None)
+            if (
+                not self.webtoon_mode
+                and settings_page is not None
+                and settings_page.get_workflow_mode() == STAGE_BATCHED_WORKFLOW_MODE
+            ):
+                stage_processor = getattr(self.pipeline, "stage_batched_processor", None)
+                reserve = getattr(stage_processor, "reserve_execution_settings", None)
+                if not callable(reserve):
+                    raise RuntimeError(
+                        QCoreApplication.translate(
+                            "StageBatchedProcessor",
+                            "The Stage-Batched run could not start with the captured settings.",
+                        )
+                    )
+                execution_settings, run_lock_token = reserve(list(selected_paths))
+                self._active_stage_run_processor = stage_processor
+                self._active_stage_run_token = run_lock_token
 
-        if self.webtoon_mode:
-            self.run_threaded(
-                lambda: self.pipeline.webtoon_batch_process(selected_paths),
-                None,
-                self.default_error_handler,
-                self.on_batch_process_finished
+            self._last_batch_request_paths = list(selected_paths)
+            self._last_batch_run_type = run_type
+            self._batch_failed = False
+            self._batch_pause_requested = False
+            self._last_batch_failure_detail = ""
+            reset_output_reservations = getattr(self, "reset_automatic_output_reservations", None)
+            if callable(reset_output_reservations):
+                reset_output_reservations()
+            # 사전 검사로 실행을 막지 않는다. 페이지 상태만 준비하고 바로 파이프라인으로 넘긴다.
+            for path in selected_paths:
+                self.image_ctrl.ensure_page_state(path)
+
+            prepare_preview_run = getattr(self, "_prepare_intermediate_preview_run", None)
+            if callable(prepare_preview_run):
+                prepare_preview_run(run_type)
+            else:
+                self._intermediate_preview_disabled_notices = set()
+            self.image_ctrl.clear_page_skip_errors_for_paths(selected_paths)
+            self.selected_batch = selected_paths
+            self._current_batch_run_type = run_type
+            report_started = True
+            self._start_batch_report(selected_paths, run_type=run_type)
+            prepare_debug_artifact_run(
+                self,
+                selected_paths,
+                run_type=run_type,
             )
-        else:
-            self.run_threaded(
-                lambda: self.pipeline.batch_process(selected_paths),
-                None,
-                self.default_error_handler,
-                self.on_batch_process_finished
+
+            if self.manual_radio.isChecked():
+                self.automatic_radio.setChecked(True)
+                self.batch_mode_selected()
+            self._batch_cancel_requested = False
+            self._set_project_navigation_enabled(False)
+            self.set_runtime_editing_locked(True)
+            self.translate_button.setEnabled(False)
+            self.cancel_button.setEnabled(True)
+            self.save_as_project_button.setEnabled(False)
+            self.webtoon_toggle.setEnabled(False)
+            self.progress_bar.setVisible(True)
+            self.batch_report_ctrl.refresh_action_buttons()
+            self._show_automatic_progress_dialog(selected_paths, run_type)
+            self.pipeline_status_panel.set_series_queue_pause_visible(
+                run_type == "series_queue",
+                pause_requested=False,
             )
+
+            self._active_stage_export_settings = (
+                dict(execution_settings.export_settings)
+                if execution_settings is not None
+                else None
+            )
+            if self.webtoon_mode:
+                process = lambda: self.pipeline.webtoon_batch_process(selected_paths)
+            else:
+                if execution_settings is None:
+                    process = lambda: self.pipeline.batch_process(selected_paths)
+                else:
+                    process = lambda: self.pipeline.batch_process(
+                        selected_paths,
+                        execution_settings=execution_settings,
+                        run_lock_token=run_lock_token,
+                    )
+            self._active_batch_operation_callback = process
+            self.run_threaded(
+                process,
+                None,
+                lambda error: self._on_batch_worker_error(callback_token, error),
+                lambda: self.on_batch_process_finished(callback_token),
+                _discarded_callback=lambda: self._on_batch_task_discarded(
+                    callback_token
+                ),
+                )
+        except Exception as exc:
+            if getattr(self, "_active_batch_callback_token", None) is callback_token:
+                if report_started:
+                    self._batch_failed = True
+                    self._batch_cancel_requested = False
+                    self._batch_pause_requested = False
+                    self._last_batch_failure_detail = str(exc)
+                    try:
+                        self.on_batch_process_finished(
+                            callback_token,
+                            discarded=True,
+                            setup_error=exc,
+                        )
+                    except Exception:
+                        logger.exception("Failed to settle a batch that could not start.")
+                if getattr(self, "_active_batch_callback_token", None) is callback_token:
+                    self._set_project_navigation_enabled(True)
+                    self.set_runtime_editing_locked(False)
+                    self.progress_bar.setVisible(False)
+                    self.translate_button.setEnabled(True)
+                    self.cancel_button.setEnabled(True)
+                    self.save_as_project_button.setEnabled(True)
+                    self.webtoon_toggle.setEnabled(True)
+                    self.selected_batch = []
+                    self._current_batch_run_type = None
+                    self._complete_batch_callback(callback_token)
+            raise
         return True
 
     def _confirm_and_apply_auto_languages(self, selected_paths: list[str], run_type: str) -> bool:
@@ -2757,10 +2906,18 @@ class ComicTranslate(ComicTranslateUI):
         processing_status: str | None = None,
         archive_status: str = "not_applicable",
         processing_error: dict[str, object] | None = None,
+        export_settings: dict[str, object] | None = None,
+        skip_model_cache_release: bool = False,
     ) -> None:
-        application_cleanup_status, application_cleanup_errors = (
-            self._release_batch_model_caches()
-        )
+        if skip_model_cache_release:
+            application_cleanup_status, application_cleanup_errors = (
+                "not_applicable",
+                [],
+            )
+        else:
+            application_cleanup_status, application_cleanup_errors = (
+                self._release_batch_model_caches()
+            )
         if processing_status is None:
             processing_status = (
                 "cancelled"
@@ -2784,10 +2941,15 @@ class ComicTranslate(ComicTranslateUI):
                 archive_status=archive_status,
             )
         )
+        auto_export_kwargs = {
+            "attempt": auto_export_reason_code is None,
+            "reason_code": auto_export_reason_code,
+        }
+        if export_settings is not None:
+            auto_export_kwargs["export_settings"] = export_settings
         auto_export_result = self._run_txt_md_auto_exports(
             completed_batch_paths,
-            attempt=auto_export_reason_code is None,
-            reason_code=auto_export_reason_code,
+            **auto_export_kwargs,
         )
         report = self._finalize_batch_report(
             was_cancelled,
@@ -3005,7 +3167,10 @@ class ComicTranslate(ComicTranslateUI):
         completed_batch_paths: list[str],
         total_images: int,
         processing_status: str,
+        export_settings: dict[str, object] | None = None,
+        callback_token: object | None = None,
     ) -> None:
+        self._batch_archive_finalizing = True
         self.cancel_button.setEnabled(False)
         self._emit_archive_finalization_progress(
             message=self.tr("페이지 처리가 완료되었습니다. 최종 아카이브 생성 중..."),
@@ -3020,8 +3185,19 @@ class ComicTranslate(ComicTranslateUI):
             "error_type": "",
             "report_message": "",
         }
+        terminal = {"value": False}
+
+        def is_current_callback() -> bool:
+            active_token = getattr(self, "_active_batch_callback_token", None)
+            return (
+                active_token is None
+                if callback_token is None
+                else active_token is callback_token
+            )
 
         def progress_callback(event: dict) -> None:
+            if terminal["value"] or not is_current_callback():
+                return
             self._emit_archive_finalization_progress(
                 message=str(event.get("message") or "최종 아카이브 생성 중..."),
                 total_images=int(event.get("page_total") or total_images),
@@ -3031,17 +3207,26 @@ class ComicTranslate(ComicTranslateUI):
             )
 
         def worker() -> dict[str, object]:
+            if export_settings is None:
+                return ComicTranslate._build_single_archive_output(
+                    self,
+                    completed_batch_paths,
+                    progress_callback=progress_callback,
+                )
             return ComicTranslate._build_single_archive_output(
                 self,
                 completed_batch_paths,
                 progress_callback=progress_callback,
+                export_settings=export_settings,
             )
 
         def on_result(result: dict[str, object]) -> None:
-            if isinstance(result, dict):
+            if not terminal["value"] and is_current_callback() and isinstance(result, dict):
                 archive_result.update(result)
 
         def on_error(error_tuple) -> None:
+            if terminal["value"] or not is_current_callback():
+                return
             archive_failed["value"] = True
             try:
                 exctype, value, traceback_str = error_tuple
@@ -3056,6 +3241,9 @@ class ComicTranslate(ComicTranslateUI):
                 logger.exception("Failed to finalize automatic archive output.")
 
         def on_finished() -> None:
+            if terminal["value"] or not is_current_callback():
+                return
+            terminal["value"] = True
             failed = bool(archive_failed["value"])
             archive_path = ""
             if not failed:
@@ -3083,28 +3271,47 @@ class ComicTranslate(ComicTranslateUI):
                     "page_index": max(total_images - 1, 0),
                     "panel_state": "failed",
                 })
-            self._finish_batch_process_ui(
-                was_cancelled=False,
-                failed=failed,
-                total_images=total_images,
-                completed_batch_paths=completed_batch_paths,
-                archive_path=archive_path,
-                processing_status=processing_status,
-                archive_status="failed" if failed else "completed",
-                processing_error=(
-                    {
-                        "error_type": archive_failed["error_type"] or "ArchiveFinalizationError",
-                        "phase": "archive_finalization",
-                        "message": archive_failed["report_message"] or archive_failed["detail"][:1024],
-                    }
-                    if failed
-                    else None
-                ),
-            )
+            finish_kwargs = {
+                "was_cancelled": False,
+                "failed": failed,
+                "total_images": total_images,
+                "completed_batch_paths": completed_batch_paths,
+                "archive_path": archive_path,
+                "processing_status": processing_status,
+                "archive_status": "failed" if failed else "completed",
+            }
+            if failed:
+                finish_kwargs["processing_error"] = {
+                    "error_type": archive_failed["error_type"] or "ArchiveFinalizationError",
+                    "phase": "archive_finalization",
+                    "message": archive_failed["report_message"] or archive_failed["detail"][:1024],
+                }
+            if export_settings is not None:
+                finish_kwargs["export_settings"] = export_settings
+            try:
+                self._finish_batch_process_ui(**finish_kwargs)
+            finally:
+                ComicTranslate._complete_batch_callback(self, callback_token)
 
-        self.run_threaded_immediate(worker, on_result, on_error, on_finished)
+        try:
+            self.run_threaded_immediate(worker, on_result, on_error, on_finished)
+        except Exception as exc:
+            on_error((type(exc), exc, traceback.format_exc()))
+            on_finished()
 
-    def on_batch_process_finished(self):
+    def on_batch_process_finished(
+        self,
+        callback_token: object | None = None,
+        *,
+        discarded: bool = False,
+        setup_error: BaseException | None = None,
+    ):
+        active_token = getattr(self, "_active_batch_callback_token", None)
+        if callback_token is None and active_token is not None:
+            return
+        if callback_token is not None and active_token is not callback_token:
+            return
+        self._active_batch_operation_callback = None
         try:
             if self._memlogger is not None:
                 self._memlogger.emit("batch_finished")
@@ -3112,25 +3319,56 @@ class ComicTranslate(ComicTranslateUI):
             pass
         was_paused = self._batch_pause_requested and not self._batch_cancel_requested
         was_cancelled = self._batch_cancel_requested and not was_paused
-        failed = self._batch_failed
+        failed = bool(self._batch_failed or setup_error is not None)
+        if setup_error is not None:
+            was_cancelled = False
+            was_paused = False
         total_images = len(self.selected_batch)
-        completed_batch_paths = list(self.selected_batch)
-        self._batch_active = False
+        completed_batch_paths = (
+            []
+            if discarded or setup_error is not None
+            else list(self.selected_batch)
+        )
+        stage_export_settings = getattr(self, "_active_stage_export_settings", None)
+        export_settings = (
+            dict(stage_export_settings)
+            if stage_export_settings is not None
+            else None
+        )
+        self._active_stage_export_settings = None
         self._batch_cancel_requested = False
         self._batch_pause_requested = False
         self._batch_failed = False
         self._current_batch_run_type = None
+        setup_processing_error = (
+            {
+                "error_type": type(setup_error).__name__,
+                "phase": "batch_start",
+                "message": str(setup_error)[:1024],
+            }
+            if setup_error is not None
+            else None
+        )
         if getattr(self, "_is_shutting_down", False):
             release_caches = getattr(self, "_release_batch_model_caches", None)
             cleanup_status, cleanup_errors = (
-                release_caches()
-                if callable(release_caches)
-                else ("not_observed", [])
+                ("not_applicable", [])
+                if discarded or setup_error is not None
+                else (
+                    release_caches()
+                    if callable(release_caches)
+                    else ("not_observed", [])
+                )
             )
+            auto_export_kwargs = {
+                "attempt": False,
+                "reason_code": "shutdown",
+            }
+            if export_settings is not None:
+                auto_export_kwargs["export_settings"] = export_settings
             auto_export_result = self._run_txt_md_auto_exports(
                 completed_batch_paths,
-                attempt=False,
-                reason_code="shutdown",
+                **auto_export_kwargs,
             )
             self._finalize_batch_report(
                 False,
@@ -3142,6 +3380,7 @@ class ComicTranslate(ComicTranslateUI):
             )
             finish_debug_artifact_run(self, status="interrupted")
             self.selected_batch = []
+            ComicTranslate._complete_batch_callback(self, callback_token)
             return
         processing_status = (
             "cancelled"
@@ -3158,31 +3397,74 @@ class ComicTranslate(ComicTranslateUI):
                 not was_cancelled
                 and not was_paused
                 and not failed
-                and is_single_archive_mode(self.get_resolved_export_settings())
+                and is_single_archive_mode(
+                    export_settings
+                    if export_settings is not None
+                    else self.get_resolved_export_settings()
+                )
             )
         except Exception:
             logger.warning("Could not resolve automatic archive cleanup status.", exc_info=True)
             archive_requested = False
             archive_status = "not_observed"
-        if (
-            archive_requested
-        ):
-            self._start_batch_archive_finalization(
-                completed_batch_paths=completed_batch_paths,
-                total_images=total_images,
-                processing_status=processing_status,
-            )
+        if archive_requested:
+            finalize_kwargs = {
+                "completed_batch_paths": completed_batch_paths,
+                "total_images": total_images,
+                "processing_status": processing_status,
+            }
+            if callback_token is not None:
+                finalize_kwargs["callback_token"] = callback_token
+            if export_settings is not None:
+                finalize_kwargs["export_settings"] = export_settings
+            try:
+                self._start_batch_archive_finalization(**finalize_kwargs)
+            except Exception as exc:
+                logger.exception("Could not start automatic archive finalization.")
+                try:
+                    self._finish_batch_process_ui(
+                        was_cancelled=False,
+                        failed=True,
+                        total_images=total_images,
+                        completed_batch_paths=completed_batch_paths,
+                        was_paused=False,
+                        processing_status="failed",
+                        archive_status="failed",
+                        processing_error={
+                            "error_type": type(exc).__name__,
+                            "phase": "archive_start",
+                            "message": str(exc)[:1024],
+                        },
+                        skip_model_cache_release=discarded,
+                        **(
+                            {"export_settings": export_settings}
+                            if export_settings is not None
+                            else {}
+                        ),
+                    )
+                finally:
+                    ComicTranslate._complete_batch_callback(self, callback_token)
             return
 
-        self._finish_batch_process_ui(
-            was_cancelled=was_cancelled,
-            failed=failed,
-            total_images=total_images,
-            completed_batch_paths=completed_batch_paths,
-            was_paused=was_paused,
-            processing_status=processing_status,
-            archive_status=archive_status,
-        )
+        finish_kwargs = {
+            "was_cancelled": was_cancelled,
+            "failed": failed,
+            "total_images": total_images,
+            "completed_batch_paths": completed_batch_paths,
+            "was_paused": was_paused,
+            "processing_status": processing_status,
+            "archive_status": archive_status,
+        }
+        if setup_processing_error is not None:
+            finish_kwargs["processing_error"] = setup_processing_error
+        if discarded or setup_error is not None:
+            finish_kwargs["skip_model_cache_release"] = True
+        if export_settings is not None:
+            finish_kwargs["export_settings"] = export_settings
+        try:
+            self._finish_batch_process_ui(**finish_kwargs)
+        finally:
+            ComicTranslate._complete_batch_callback(self, callback_token)
 
     def _find_latest_batch_output_root(self, page_paths: list[str]) -> str:
         for file_path in reversed(list(page_paths or [])):

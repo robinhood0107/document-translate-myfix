@@ -3709,6 +3709,18 @@ Riavviare ora?</translation>
 <context>
     <name>StageBatchedProcessor</name>
     <message>
+        <source>A runtime identity changed during the Stage-Batched run.</source>
+        <translation>Un’identità di runtime è cambiata durante questa esecuzione Stage-Batched.</translation>
+    </message>
+    <message>
+        <source>A Stage-Batched run is already active.</source>
+        <translation>È già in corso un’esecuzione Stage-Batched.</translation>
+    </message>
+    <message>
+        <source>The Stage-Batched run could not start with the captured settings.</source>
+        <translation>Impossibile avviare l’esecuzione Stage-Batched con le impostazioni acquisite.</translation>
+    </message>
+    <message>
         <source>Managed runtime GPU release was not confirmed.</source>
         <translation>Non è stato confermato il rilascio della memoria GPU del runtime gestito.</translation>
     </message>

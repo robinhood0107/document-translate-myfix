@@ -3708,6 +3708,18 @@ Restart now?</source>
 <context>
     <name>StageBatchedProcessor</name>
     <message>
+        <source>A runtime identity changed during the Stage-Batched run.</source>
+        <translation>Stage-Batched 任务运行期间运行时身份发生了变化。</translation>
+    </message>
+    <message>
+        <source>A Stage-Batched run is already active.</source>
+        <translation>Stage-Batched 任务已在运行。</translation>
+    </message>
+    <message>
+        <source>The Stage-Batched run could not start with the captured settings.</source>
+        <translation>无法使用已捕获的设置启动 Stage-Batched 任务。</translation>
+    </message>
+    <message>
         <source>Managed runtime GPU release was not confirmed.</source>
         <translation>无法确认受管运行时已释放 GPU 显存。</translation>
     </message>

@@ -794,12 +794,16 @@ class LocalOCRRuntimeManager:
         self,
         engine_key: str,
         settings_page: Any,
+        *,
+        require_loaded: bool = False,
     ) -> dict[str, Any] | None:
         """Return a trustworthy identity without starting the managed runtime."""
 
         if engine_key not in {
             "PaddleOCR VL",
             "PaddleOCR VL Spotting",
+            "HunyuanOCR",
+            "MangaLMM",
         }:
             return None
         router_pair = self.router_pair_for_engine(engine_key, settings_page)
@@ -814,6 +818,8 @@ class LocalOCRRuntimeManager:
                 # is safer than reusing an identity whose model generation is
                 # unknown.
                 return None
+            if require_loaded and router_snapshot.loaded_model != router_pair.ocr_alias:
+                return None
             return {
                 "identity_schema_version": 4,
                 "managed": True,
@@ -821,28 +827,79 @@ class LocalOCRRuntimeManager:
                 "router_pair": router_pair.kind.value,
                 "router_fingerprint": router_snapshot.fingerprint,
                 "router_model_generation": router_snapshot.model_generation,
+                "router_loaded_model": router_snapshot.loaded_model,
                 "engine": engine_key,
                 "endpoint": self._resolve_server_url(engine_key, settings_page),
                 "model_name": router_pair.ocr_alias,
             }
         if not self.should_manage_engine(engine_key, settings_page):
             return None
-        try:
-            expected_names = self._managed_container_names(engine_key)
-            present_names = self._present_managed_container_names(engine_key)
-            if (
-                len(present_names) != len(expected_names)
-                or not self._managed_containers_match_contract(
-                    engine_key,
-                    present_names,
-                )
-            ):
+        if engine_key in {"HunyuanOCR", "MangaLMM"}:
+            if require_loaded and self._active_engine != engine_key:
                 return None
             contract = (
-                self._paddle_runtime_contract()
-                if engine_key == "PaddleOCR VL"
-                else self._paddle_spotting_runtime_contract()
+                self._hunyuan_ocr_runtime_contract_cache
+                if engine_key == "HunyuanOCR"
+                else self._mangalmm_runtime_contract_cache
             )
+            if contract is None or not contract.llama_image_id:
+                return None
+            if engine_key == "HunyuanOCR":
+                model_name = HUNYUAN_OCR_MODEL_NAME
+                mmproj_name = HUNYUAN_OCR_MMPROJ_NAME
+                specs = HUNYUAN_OCR_MODEL_SPECS
+            else:
+                model_name = MANGALMM_MODEL_NAME
+                mmproj_name = MANGALMM_MMPROJ_NAME
+                specs = MANGALMM_MODEL_SPECS
+            return {
+                "identity_schema_version": 1,
+                "managed": True,
+                "engine": engine_key,
+                "backend": "llama.cpp",
+                "endpoint": _normalize_url(
+                    self._resolve_server_url(engine_key, settings_page)
+                ),
+                "model_file": model_name,
+                "model_sha256": str(specs[model_name]["sha256"]),
+                "mmproj_file": mmproj_name,
+                "mmproj_sha256": str(specs[mmproj_name]["sha256"]),
+                "model_volume": contract.volume_name,
+                "ready_manifest_sha256": contract.ready_manifest_sha256,
+                "llama_image_ref": contract.llama_image_ref,
+                "llama_image_id": contract.llama_image_id,
+                "compose_sha256": contract.compose_file_sha256,
+                "command_sha256": contract.command_sha256,
+                "runtime_fingerprint": contract.fingerprint,
+            }
+        if require_loaded and self._active_engine != engine_key:
+            return None
+        try:
+            contract = (
+                (
+                    self._paddle_runtime_contract_cache
+                    if engine_key == "PaddleOCR VL"
+                    else self._paddle_spotting_runtime_contract_cache
+                )
+                if require_loaded
+                else None
+            )
+            if contract is None:
+                expected_names = self._managed_container_names(engine_key)
+                present_names = self._present_managed_container_names(engine_key)
+                if (
+                    len(present_names) != len(expected_names)
+                    or not self._managed_containers_match_contract(
+                        engine_key,
+                        present_names,
+                    )
+                ):
+                    return None
+                contract = (
+                    self._paddle_runtime_contract()
+                    if engine_key == "PaddleOCR VL"
+                    else self._paddle_spotting_runtime_contract()
+                )
         except OperationCancelledError:
             raise
         except Exception:
