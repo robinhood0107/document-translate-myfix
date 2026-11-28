@@ -1478,10 +1478,13 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 last_benchmark_stats = {}
 
             class _SyntheticTranslator:
-                def __init__(self, *_args):
+                def __init__(self, *_args, project_glossary=None, **_kwargs):
                     self.engine = _SyntheticEngine()
+                    self.project_glossary = list(project_glossary or [])
 
-                def translate_with_cache_manager(self, blocks, *_args):
+                def translate_with_cache_manager(
+                    self, blocks, *_args, project_glossary=None
+                ):
                     if current_path["value"] == image_paths[1]:
                         raise RuntimeError("synthetic translation failure")
                     for current in blocks:
