@@ -780,6 +780,31 @@ class ImageStateController:
                 self.main.image_viewer.resetTransform()
                 self.main.image_viewer.fitInView()
                 self.main.batch_report_ctrl.refresh_action_buttons()
+                if prepared.prepare_remaining is not None:
+                    coordinator.first_ready()
+                    self._show_pdf_import_warnings()
+
+                    def on_remaining_ready(new_files):
+                        prepared.prepare_remaining = None
+                        files.extend(new_files)
+                        self.main.image_files.extend(new_files)
+                        QtCore.QTimer.singleShot(0, self.main, apply_chunk)
+
+                    def on_remaining_error(error_tuple):
+                        coordinator.fail(error_tuple)
+
+                    def on_remaining_discarded():
+                        if coordinator.active:
+                            error = RuntimeError("PDF page preparation was interrupted.")
+                            coordinator.fail((type(error), error, ""))
+
+                    self.main.run_threaded(
+                        prepared.prepare_remaining,
+                        on_remaining_ready,
+                        on_remaining_error,
+                        _discarded_callback=on_remaining_discarded,
+                    )
+                    return
                 self._show_pdf_import_warnings()
                 coordinator.complete()
             except Exception as exc:

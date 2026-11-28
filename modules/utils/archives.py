@@ -14,6 +14,7 @@ from .pdf_pages import (
     close_pdf_cache as close_pdf_cache,
     materialize_page,
     materialize_transaction,
+    scan_pdf_page,
     scan_pdf,
 )
 from .image_safety import inspect_image_stream_dimensions
@@ -279,6 +280,19 @@ def list_archive_image_entries(
         safe_entries,
         key=lambda entry: natural_sort_key(entry.get("entry_name", "")),
     )
+
+
+def list_pdf_first_page_entry(
+    file_path: str,
+    import_format: str = "png",
+) -> tuple[int, dict]:
+    _identity, page_count, plan = scan_pdf_page(file_path, 0, import_format)
+    return page_count, {
+        "kind": "pdf_page",
+        "page_index": 0,
+        "ext": plan.extension,
+        "pdf_plan": plan.to_dict(),
+    }
 
 
 def materialize_archive_entry(file_path: str, entry: dict, output_path: str) -> bool:

@@ -20,6 +20,7 @@ class PreparedWorkspace:
     file_handler: FileHandler
     file_paths: list[str]
     first_image: np.ndarray | None
+    prepare_remaining: Callable[[], list[str]] | None = None
     _committed: bool = False
     _success_callbacks: list[Callable[[], None]] = field(default_factory=list)
 
@@ -332,6 +333,10 @@ class OpenWorkspaceCoordinator:
             return
         self.overlay.update_progress(dict(event or {}))
 
+    def first_ready(self) -> None:
+        if self.active:
+            self.overlay.hide()
+
     def complete(self) -> None:
         transaction = self._transaction
         self._transaction = None
@@ -467,11 +472,18 @@ class OpenWorkspaceCoordinator:
             report_progress(
                 {"stage": "validate", "message": main.tr("Checking selected files...")}
             )
-            file_paths = staged_handler.prepare_files(
-                paths,
-                progress_callback=report_progress,
-                import_format=pdf_import_format,
-            )
+            pdf_first_ready = bool(paths) and paths[0].lower().endswith(".pdf")
+            if pdf_first_ready:
+                file_paths = staged_handler.prepare_pdf_first_page(
+                    paths[0],
+                    import_format=pdf_import_format,
+                )
+            else:
+                file_paths = staged_handler.prepare_files(
+                    paths,
+                    progress_callback=report_progress,
+                    import_format=pdf_import_format,
+                )
             first_image = None
             if file_paths:
                 report_progress(
@@ -488,7 +500,27 @@ class OpenWorkspaceCoordinator:
                 first_image = imk.read_image(file_paths[0])
                 if first_image is None:
                     raise RuntimeError(main.tr("The first page could not be decoded."))
-            return PreparedWorkspace(staged_handler, file_paths, first_image)
+            prepare_remaining = None
+            if pdf_first_ready:
+                def prepare_remaining() -> list[str]:
+                    remaining = staged_handler.prepare_remaining_pdf_pages()
+                    if len(paths) > 1:
+                        additional = staged_handler.prepare_files(
+                            paths[1:],
+                            extend=True,
+                            import_format=pdf_import_format,
+                        )
+                        file_paths.extend(additional)
+                        staged_handler.file_paths = file_paths
+                        remaining.extend(additional)
+                    return remaining
+
+            return PreparedWorkspace(
+                staged_handler,
+                file_paths,
+                first_image,
+                prepare_remaining,
+            )
         except Exception:
             staged_handler.cleanup()
             raise

@@ -1352,6 +1352,31 @@ def scan_pdf(
     return identity, plans
 
 
+def scan_pdf_page(
+    file_path: str,
+    page_index: int = 0,
+    import_format: str = "png",
+) -> tuple[PdfSourceIdentity, int, PdfPagePlan]:
+    abs_path = os.path.abspath(file_path)
+    import_format = normalize_pdf_import_format(import_format)
+    identity = _source_identity(abs_path)
+    with _borrow_pdf_entry(abs_path, identity) as entry:
+        page_count = len(entry.pike_pdf.pages)
+        if page_index < 0 or page_index >= page_count:
+            raise PdfImportError(
+                "PDF_PAGE_PLAN_FAILED",
+                page_index=page_index,
+                detail_code="page_index_invalid",
+            )
+        plans = entry.plans.get(import_format)
+        plan = (
+            plans[page_index]
+            if plans is not None
+            else _scan_page(entry, page_index, import_format)
+        )
+    return identity, page_count, plan
+
+
 @contextmanager
 def _entry_for_plan(file_path: str, plan: PdfPagePlan):
     if plan.schema_version != PDF_PAGE_PLAN_SCHEMA:
@@ -1367,12 +1392,19 @@ def _entry_for_plan(file_path: str, plan: PdfPagePlan):
             retryable=True, detail_code="plan_source_mismatch"
         )
     with _borrow_pdf_entry(abs_path, identity) as entry:
-        plans = _plans_for_format(entry, plan.import_format)
-        if (
-            plan.page_index < 0
-            or plan.page_index >= len(plans)
-            or plans[plan.page_index] != plan
-        ):
+        if plan.page_index < 0 or plan.page_index >= len(entry.pike_pdf.pages):
+            raise PdfImportError(
+                "PDF_PAGE_MATERIALIZATION_FAILED",
+                page_index=plan.page_index,
+                detail_code="page_index_invalid",
+            )
+        plans = entry.plans.get(plan.import_format)
+        actual_plan = (
+            plans[plan.page_index]
+            if plans is not None
+            else _scan_page(entry, plan.page_index, plan.import_format)
+        )
+        if actual_plan != plan:
             raise PdfImportError(
                 "PDF_SOURCE_CHANGED", page_index=plan.page_index,
                 retryable=True, detail_code="plan_source_mismatch"

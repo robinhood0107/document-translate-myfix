@@ -10,6 +10,7 @@ from .archives import (
     close_comic_cache,
     close_pdf_cache,
     inspect_archive_entry_dimensions,
+    list_pdf_first_page_entry,
     list_archive_image_entries,
     materialize_archive_entry,
     materialize_archive_entries,
@@ -115,6 +116,7 @@ class FileHandler:
         self._pdf_import_warnings: list[dict[str, object]] = []
         self._pdf_warning_cursor = 0
         self._image_resource_plan = ImageResourcePlan()
+        self._pending_pdf_import: dict | None = None
 
     def cleanup(self) -> None:
         for archive in list(self.archive_info):
@@ -130,6 +132,98 @@ class FileHandler:
         self._pdf_import_warnings = []
         self._pdf_warning_cursor = 0
         self._image_resource_plan = ImageResourcePlan()
+        self._pending_pdf_import = None
+
+    def prepare_pdf_first_page(
+        self,
+        file_path: str,
+        import_format: str = "png",
+    ) -> list[str]:
+        self.cleanup()
+        archive_stem = os.path.splitext(os.path.basename(file_path))[0]
+        temp_prefix = f"tmp_{sanitize_export_path_component(archive_stem)[:80]}_"
+        temp_dir = tempfile.mkdtemp(prefix=temp_prefix, dir=os.path.dirname(file_path))
+        try:
+            page_count, entry = list_pdf_first_page_entry(file_path, import_format)
+            digits = len(str(page_count))
+            ext = str(entry["ext"])
+            lazy_path = os.path.join(temp_dir, f"{1:0{digits}d}{ext.lower()}")
+            _register_lazy_source(lazy_path, {"archive_path": file_path, "entry": entry})
+            self.file_paths = [lazy_path]
+            self.archive_info = [{
+                "archive_path": file_path,
+                "extracted_images": [lazy_path],
+                "temp_dir": temp_dir,
+            }]
+            plan = PdfPagePlan.from_dict(entry["pdf_plan"])
+            warning = plan.warning_payload()
+            if warning is not None:
+                self._pdf_import_warnings.append(warning)
+            if not ensure_prepared_path_materialized(lazy_path):
+                raise PdfImportError(
+                    "PDF_PAGE_MATERIALIZATION_FAILED",
+                    page_index=0,
+                    detail_code="output_validation_failed",
+                )
+            self._pending_pdf_import = {
+                "archive_path": file_path,
+                "page_count": page_count,
+                "import_format": import_format,
+                "first_plan": entry["pdf_plan"],
+                "temp_dir": temp_dir,
+            }
+            return self.file_paths
+        except Exception:
+            close_comic_cache(file_path)
+            close_pdf_cache(file_path)
+            _clear_lazy_sources_under_dir(temp_dir)
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            self.archive_info = []
+            self.file_paths = []
+            self._pdf_import_warnings = []
+            raise
+
+    def prepare_remaining_pdf_pages(self) -> list[str]:
+        pending = self._pending_pdf_import
+        if pending is None:
+            return []
+
+        archive_path = str(pending["archive_path"])
+        entries = list_archive_image_entries(
+            archive_path,
+            str(pending["import_format"]),
+        )
+        first_plan = PdfPagePlan.from_dict(pending["first_plan"])
+        if (
+            len(entries) != int(pending["page_count"])
+            or not entries
+            or PdfPagePlan.from_dict(entries[0]["pdf_plan"]) != first_plan
+        ):
+            raise PdfImportError(
+                "PDF_SOURCE_CHANGED",
+                page_index=0,
+                retryable=True,
+                detail_code="source_hash_changed",
+            )
+
+        digits = len(str(pending["page_count"]))
+        new_paths = []
+        for index, entry in enumerate(entries[1:], start=2):
+            ext = str(entry["ext"])
+            lazy_path = os.path.join(
+                str(pending["temp_dir"]),
+                f"{index:0{digits}d}{ext.lower()}",
+            )
+            _register_lazy_source(lazy_path, {"archive_path": archive_path, "entry": entry})
+            new_paths.append(lazy_path)
+            warning = PdfPagePlan.from_dict(entry["pdf_plan"]).warning_payload()
+            if warning is not None:
+                self._pdf_import_warnings.append(warning)
+
+        self.file_paths.extend(new_paths)
+        self.archive_info[0]["extracted_images"].extend(new_paths)
+        self._pending_pdf_import = None
+        return new_paths
 
     def prepare_files(
         self,
@@ -277,6 +371,11 @@ class FileHandler:
         paths: list[str],
         should_cancel=None,
     ) -> int:
+        if self._pending_pdf_import is not None:
+            from .exceptions import OperationCancelledError
+
+            raise OperationCancelledError("PDF pages are still being prepared.")
+
         canonical_plans: dict[tuple[str, str], list[PdfPagePlan]] = {}
         selected_pdf_paths = 0
         resources: list[tuple[str, int, int]] = []
@@ -336,6 +435,8 @@ class FileHandler:
         return self._image_resource_plan
 
     def should_pre_materialize(self, target_paths: list[str] | None = None) -> bool:
+        if self._pending_pdf_import is not None:
+            return False
         paths = list(target_paths or [])
         if not paths:
             return False
@@ -348,6 +449,8 @@ class FileHandler:
         return target_count == total_count or ratio >= 0.7
 
     def pre_materialize(self, target_paths: list[str] | None = None) -> int:
+        if self._pending_pdf_import is not None:
+            self.prepare_remaining_pdf_pages()
         paths = list(target_paths or self.file_paths or [])
         if not paths:
             return 0
