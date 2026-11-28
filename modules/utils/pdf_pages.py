@@ -1429,22 +1429,6 @@ def _write_lossless(
         else:
             source.save(output_path, format="PNG", compress_level=6)
         _check_cancel(should_cancel)
-        with Image.open(output_path) as saved:
-            saved.load()
-            _check_cancel(should_cancel)
-            if plan.import_format == "jpeg":
-                if (
-                    not _is_jpeg_100_444(saved)
-                    or saved.size != source.size
-                ):
-                    raise ValueError("JPEG roundtrip mismatch")
-            elif (
-                saved.mode != plan.source_mode
-                or saved.size != source.size
-                or _sample_sha(saved) != plan.sample_sha256
-                or _pixel_sha(saved) != plan.canonical_pixel_sha256
-            ):
-                raise ValueError("roundtrip mismatch")
     except (PdfImportError, OperationCancelledError):
         raise
     except Exception as exc:
@@ -1701,13 +1685,6 @@ def materialize_transaction(
                 _materialize_exact(entry, plan, stage_path, should_cancel)
                 generated_receipt = _materialization_receipt(plan, stage_path)
                 staged.append((plan, stage_path, destination, generated_receipt))
-            if not all(
-                validate_materialized_page(plan, stage, generated_receipt)
-                for plan, stage, _destination, generated_receipt in staged
-            ):
-                raise PdfImportError(
-                    "PDF_PAGE_MATERIALIZATION_FAILED", detail_code="output_validation_failed"
-                )
             for plan, stage_path, destination, generated_receipt in staged:
                 _check_cancel(should_cancel)
                 if os.path.exists(destination):

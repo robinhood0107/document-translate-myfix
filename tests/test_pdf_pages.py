@@ -673,6 +673,60 @@ class PdfPagesTests(unittest.TestCase):
 
         self.assertEqual(identity.call_count, 1)
 
+    def test_each_staged_image_is_decoded_once_before_publish(self) -> None:
+        native_pdf, _images = self._image_pdf(image_format="JPEG", count=2)
+        native_plans = scan_pdf(native_pdf)[1]
+        real_standalone_image = pdf_pages_module._standalone_image
+        with mock.patch(
+            "modules.utils.pdf_pages._standalone_image",
+            wraps=real_standalone_image,
+        ) as standalone_image:
+            materialize_transaction(
+                native_pdf,
+                [
+                    (native_plans[0], self._path("native_0.jpg")),
+                    (native_plans[1], self._path("native_1.jpg")),
+                ],
+            )
+        self.assertEqual(standalone_image.call_count, 4)
+
+        flate_pdf, _images = self._image_pdf(image_format="PNG")
+        plans = {
+            import_format: scan_pdf(flate_pdf, import_format)[1][0]
+            for import_format in ("png", "jpeg")
+        }
+        real_image_open = Image.open
+        staged_decodes: dict[str, int] = {}
+
+        def count_staged_decode(source, *args, **kwargs):
+            if isinstance(source, (str, bytes, os.PathLike)) and ".pdf_staging_" in os.fspath(source):
+                path = os.path.abspath(os.fspath(source))
+                staged_decodes[path] = staged_decodes.get(path, 0) + 1
+            return real_image_open(source, *args, **kwargs)
+
+        with mock.patch("modules.utils.pdf_pages.Image.open", side_effect=count_staged_decode):
+            materialize_transaction(
+                flate_pdf,
+                [
+                    (plans["png"], self._path("flate.png")),
+                    (plans["jpeg"], self._path("flate.jpg")),
+                ],
+            )
+        self.assertEqual(sorted(staged_decodes.values()), [1, 1])
+
+        render_pdf = self._path("blank.pdf")
+        with pikepdf.new() as pdf:
+            pdf.add_blank_page(page_size=(72, 72))
+            pdf.save(render_pdf)
+        render_plan = scan_pdf(render_pdf)[1][0]
+        staged_decodes.clear()
+        with mock.patch("modules.utils.pdf_pages.Image.open", side_effect=count_staged_decode):
+            materialize_transaction(
+                render_pdf,
+                [(render_plan, self._path("render.png"))],
+            )
+        self.assertEqual(sorted(staged_decodes.values()), [1])
+
     def test_prepared_jpeg_receipt_rejects_valid_but_replaced_image(self) -> None:
         pdf_path, _images = self._image_pdf(image_format="PNG")
         handler = FileHandler()
