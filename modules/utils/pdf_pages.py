@@ -28,6 +28,7 @@ PDF_RENDER_PIXEL_LIMIT = 100_000_000
 PDF_RENDER_LONG_SIDE_LIMIT = 25_000
 PDF_DECODE_BUFFER_LIMIT = 512 * 1024**2
 PDF_RENDER_BASE_DPI = 600.0
+PDF_GEOMETRY_RELATIVE_TOLERANCE = 1e-6
 
 _RENDER_SEMAPHORE = threading.Semaphore(1)
 _CACHE_LOCK = threading.RLock()
@@ -239,8 +240,19 @@ def _sha256_bytes(value: bytes) -> str:
 
 
 def _pixel_sha(image: Image.Image) -> str:
-    rgb = image.convert("RGB")
-    return _sha256_bytes(rgb.tobytes())
+    rgb = image if image.mode == "RGB" else image.convert("RGB")
+    digest = hashlib.sha256()
+    try:
+        for top in range(0, rgb.height, 64):
+            band = rgb.crop((0, top, rgb.width, min(top + 64, rgb.height)))
+            try:
+                digest.update(band.tobytes())
+            finally:
+                band.close()
+        return digest.hexdigest()
+    finally:
+        if rgb is not image:
+            rgb.close()
 
 
 def _sample_sha(image: Image.Image) -> str:
@@ -518,6 +530,34 @@ def _render_dimensions(
     )
 
 
+def _source_dimensions_are_safe(size: tuple[int, int]) -> bool:
+    width, height = size
+    return (
+        width > 0
+        and height > 0
+        and width * height <= PDF_RENDER_PIXEL_LIMIT
+        and max(width, height) <= PDF_RENDER_LONG_SIDE_LIMIT
+        and width * height * 4 <= PDF_DECODE_BUFFER_LIMIT
+    )
+
+
+def _native_comparison_is_safe(
+    size: tuple[int, int], mode: str, encoded_bytes: int
+) -> bool:
+    source_channels = {"1": 1, "L": 1, "RGB": 3, "CMYK": 4}.get(mode)
+    if source_channels is None:
+        return False
+    converted_channels = 0 if mode == "RGB" else 3
+    comparison_buffers = size[0] * size[1] * (
+        source_channels + converted_channels + 11
+    )
+    hash_band_buffers = size[0] * min(size[1], 64) * 9
+    return (
+        encoded_bytes + comparison_buffers + hash_band_buffers
+        <= PDF_DECODE_BUFFER_LIMIT
+    )
+
+
 def _requested_dpi(
     images: Iterable[object],
     visible_box: tuple[float, float, float, float],
@@ -637,6 +677,41 @@ def _standard_colorspace(stream: object) -> str | None:
     return name if name in {"/DeviceGray", "/DeviceRGB", "/DeviceCMYK"} else None
 
 
+def _icc_components(stream: object) -> int | None:
+    try:
+        colorspace = stream.get("/ColorSpace")
+        if len(colorspace) != 2 or _name(colorspace[0]) != "/ICCBased":
+            return None
+        components = int(colorspace[1].get("/N", 0))
+        return components if components in {1, 3, 4} else None
+    except Exception:
+        return None
+
+
+def _color_context_requires_page_render(
+    pike_pdf: object,
+    page: object,
+    stream: object,
+    image: Image.Image | None = None,
+) -> bool:
+    try:
+        output_intents = pike_pdf.Root.get("/OutputIntents")
+        if output_intents is not None and len(output_intents):
+            return True
+        resources = _inherited(page.obj, "/Resources")
+        color_spaces = resources.get("/ColorSpace") if resources is not None else None
+        if color_spaces is not None and any(
+            color_spaces.get(name) is not None
+            for name in ("/DefaultGray", "/DefaultRGB", "/DefaultCMYK")
+        ):
+            return True
+        if _icc_components(stream) is not None:
+            return True
+        return bool(image is not None and image.info.get("icc_profile"))
+    except Exception:
+        return True
+
+
 def _default_decode(stream: object, components: int) -> bool:
     value = stream.get("/Decode")
     if value is None:
@@ -660,6 +735,21 @@ def _image_dictionary_is_safe(stream: object, colorspace: str, bits: int) -> boo
         if not _default_decode(stream, components):
             return False
         return bits in {1, 8}
+    except Exception:
+        return False
+
+
+def _icc_image_dictionary_is_safe(stream: object, bits: int) -> bool:
+    try:
+        components = _icc_components(stream)
+        if (
+            components is None
+            or bits != 8
+            or not _image_dictionary_keys_are_safe(stream)
+            or any(stream.get(key) is not None for key in ("/Mask", "/SMask", "/ImageMask"))
+        ):
+            return False
+        return _default_decode(stream, components)
     except Exception:
         return False
 
@@ -710,8 +800,15 @@ def _image_dictionary_keys_are_safe(stream: object) -> bool:
         return False
 
 
-def _standalone_image(raw: bytes) -> Image.Image:
+def _standalone_image(raw: bytes, expected_size: tuple[int, int]) -> Image.Image:
     image = Image.open(BytesIO(raw))
+    if (
+        image.size != expected_size
+        or not _source_dimensions_are_safe(image.size)
+        or not _native_comparison_is_safe(image.size, image.mode, len(raw))
+    ):
+        image.close()
+        raise ValueError("unsafe source dimensions")
     image.load()
     return image
 
@@ -729,9 +826,48 @@ def _pdfium_image_rgb(pdfium_image: object) -> Image.Image:
             pass
 
 
+def _pdfium_page_rgb(
+    pdfium_page: object, expected_size: tuple[int, int]
+) -> Image.Image | None:
+    page_width, page_height = (float(value) for value in pdfium_page.get_size())
+    width, height = expected_size
+    cross_left = width * page_height
+    cross_right = height * page_width
+    if (
+        page_width <= 0
+        or page_height <= 0
+        or abs(cross_left - cross_right)
+        > max(cross_left, cross_right) * PDF_GEOMETRY_RELATIVE_TOLERANCE
+    ):
+        return None
+    bitmap = None
+    with _RENDER_SEMAPHORE:
+        try:
+            bitmap = pdfium_page.render(
+                scale=width / page_width,
+                optimize_mode="print",
+                draw_annots=False,
+                fill_color=(255, 255, 255, 255),
+                limit_image_cache=True,
+                rev_byteorder=True,
+            )
+            image = bitmap.to_pil().convert("RGB")
+            image.load()
+            return image if image.size == expected_size else None
+        finally:
+            if bitmap is not None:
+                try:
+                    bitmap.close()
+                except Exception:
+                    pass
+
+
 def _native_candidate(
     stream: object,
     pdfium_image: object,
+    pdfium_page: object,
+    pike_pdf: object,
+    page: object,
 ) -> tuple[str, int, int, str, str, int, str] | None:
     filters = _filters(stream)
     if len(filters) != 1 or filters[0] not in {"/DCTDecode", "/JPXDecode"}:
@@ -739,19 +875,32 @@ def _native_candidate(
     if stream.get("/DecodeParms") is not None:
         return None
     try:
-        raw = bytes(stream.read_raw_bytes())
-        standalone = _standalone_image(raw)
-        width, height = standalone.size
-        if (width, height) != tuple(int(value) for value in pdfium_image.get_px_size()):
+        width = int(stream.get("/Width", 0))
+        height = int(stream.get("/Height", 0))
+        expected_size = (width, height)
+        if (
+            tuple(int(value) for value in pdfium_image.get_px_size()) != expected_size
+            or not _source_dimensions_are_safe(expected_size)
+        ):
             return None
+        declared_length = int(stream.get("/Length", 0) or 0)
+        if declared_length <= 0 or declared_length > PDF_DECODE_BUFFER_LIMIT:
+            return None
+        raw = bytes(stream.read_raw_bytes())
+        if len(raw) > PDF_DECODE_BUFFER_LIMIT:
+            return None
+        standalone = _standalone_image(raw, expected_size)
         colorspace = _standard_colorspace(stream)
+        icc_components = _icc_components(stream)
         if filters[0] == "/DCTDecode":
-            if not raw.startswith(b"\xff\xd8\xff") or colorspace is None:
+            if not raw.startswith(b"\xff\xd8\xff") or (colorspace is None and icc_components is None):
                 return None
             bits = int(stream.get("/BitsPerComponent", 8))
-            expected_mode = {
-                "/DeviceGray": "L", "/DeviceRGB": "RGB", "/DeviceCMYK": "CMYK"
-            }[colorspace]
+            expected_mode = (
+                {"/DeviceGray": "L", "/DeviceRGB": "RGB", "/DeviceCMYK": "CMYK"}[colorspace]
+                if colorspace is not None
+                else {1: "L", 3: "RGB", 4: "CMYK"}[icc_components]
+            )
             if bits != 8 or standalone.mode != expected_mode:
                 return None
             extension = ".jpg"
@@ -768,14 +917,21 @@ def _native_candidate(
             bits = int(stream.get("/BitsPerComponent", 8))
             if bits != 8:
                 return None
-            if colorspace is not None:
-                expected_mode = {
-                    "/DeviceGray": "L", "/DeviceRGB": "RGB", "/DeviceCMYK": "CMYK"
-                }[colorspace]
+            if colorspace is not None or icc_components is not None:
+                expected_mode = (
+                    {"/DeviceGray": "L", "/DeviceRGB": "RGB", "/DeviceCMYK": "CMYK"}[colorspace]
+                    if colorspace is not None
+                    else {1: "L", 3: "RGB", 4: "CMYK"}[icc_components]
+                )
                 if standalone.mode != expected_mode:
                     return None
         standalone_hash = _pixel_sha(standalone)
-        pdfium_rgb = _pdfium_image_rgb(pdfium_image)
+        if _color_context_requires_page_render(pike_pdf, page, stream, standalone):
+            pdfium_rgb = _pdfium_page_rgb(pdfium_page, expected_size)
+            if pdfium_rgb is None:
+                return None
+        else:
+            pdfium_rgb = _pdfium_image_rgb(pdfium_image)
         if pdfium_rgb.size != standalone.size or _pixel_sha(pdfium_rgb) != standalone_hash:
             return None
         return (
@@ -789,6 +945,17 @@ def _native_candidate(
         )
     except Exception:
         return None
+    finally:
+        if "standalone" in locals():
+            try:
+                standalone.close()
+            except Exception:
+                pass
+        if "pdfium_rgb" in locals() and pdfium_rgb is not None:
+            try:
+                pdfium_rgb.close()
+            except Exception:
+                pass
 
 
 def _lossless_candidate(stream: object) -> tuple[str, int, int, str, str, str] | None:
@@ -831,6 +998,7 @@ def _direct_geometry_is_safe(
     visible_box: tuple[float, float, float, float],
     media_box: tuple[float, float, float, float],
     crop_box: tuple[float, float, float, float],
+    pixel_size: tuple[int, int],
     user_unit: float,
     rotation: int,
 ) -> bool:
@@ -846,9 +1014,23 @@ def _direct_geometry_is_safe(
         bounds = tuple(float(value) for value in pdfium_image.get_bounds())
         if not _boxes_match(bounds, visible_box):
             return False
+        pixel_width, pixel_height = pixel_size
+        page_width = visible_box[2] - visible_box[0]
+        page_height = visible_box[3] - visible_box[1]
+        cross_left = pixel_width * page_height
+        cross_right = pixel_height * page_width
+        if (
+            abs(cross_left - cross_right)
+            > max(cross_left, cross_right) * PDF_GEOMETRY_RELATIVE_TOLERANCE
+        ):
+            return False
         a, b, c, d, _e, _f = (float(value) for value in pdfium_image.get_matrix().get())
-        tolerance = 1e-7
-        return a > 0 and d > 0 and abs(b) <= tolerance and abs(c) <= tolerance
+        return (
+            a > 0
+            and d > 0
+            and abs(b) <= abs(a) * PDF_GEOMETRY_RELATIVE_TOLERANCE
+            and abs(c) <= abs(d) * PDF_GEOMETRY_RELATIVE_TOLERANCE
+        )
     except Exception:
         return False
 
@@ -870,15 +1052,8 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
             )
         rotation = int(_number(_inherited(page.obj, "/Rotate", 0), 0)) % 360
         objects, pdfium_images = _page_objects(pdfium_page)
-        page_size = tuple(float(value) for value in pdfium_page.get_size())
-        requested_dpi = _requested_dpi(pdfium_images, crop_box, user_unit)
-        requested_size, render_size, applied_dpi, cap_applied = _render_dimensions(
-            page_size, user_unit, requested_dpi
-        )
-
         strategy = "render"
         extension = ".png"
-        width, height = render_size
         encoded_sha = None
         pixel_sha = None
         sample_sha = None
@@ -886,11 +1061,11 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
         encoded_size = None
         xobject_name = None
         reason = "render_required"
+        lossless_stream = None
 
         pike_images = list(page.images.items())
         if (
-            not cap_applied
-            and len(objects) == 1
+            len(objects) == 1
             and len(pdfium_images) == 1
             and len(pike_images) == 1
         ):
@@ -906,6 +1081,7 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
             if (
                 pike_size == pdfium_size
                 and pike_size[0] > 0
+                and _source_dimensions_are_safe(pike_size)
                 and _content_is_single_image(page, selected_name)
                 and _direct_geometry_is_safe(
                     entry.pike_pdf,
@@ -914,6 +1090,7 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
                     crop_box,
                     media_box,
                     crop_box,
+                    pike_size,
                     user_unit,
                     rotation,
                 )
@@ -923,17 +1100,19 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
                 dictionary_safe = (
                     colorspace is not None
                     and _image_dictionary_is_safe(stream, colorspace, bits)
-                )
+                ) or _icc_image_dictionary_is_safe(stream, bits)
+                filters = _filters(stream)
                 if (
                     not dictionary_safe
-                    and _filters(stream) == ["/JPXDecode"]
+                    and filters == ["/JPXDecode"]
                     and _jpx_without_declared_colorspace_is_safe(stream, bits)
                 ):
                     dictionary_safe = True
                 if dictionary_safe:
-                    filters = _filters(stream)
                     if filters in (["/DCTDecode"], ["/JPXDecode"]):
-                        native = _native_candidate(stream, pdfium_image)
+                        native = _native_candidate(
+                            stream, pdfium_image, pdfium_page, entry.pike_pdf, page
+                        )
                         if native is not None:
                             (
                                 extension, width, height, encoded_sha, pixel_sha,
@@ -942,27 +1121,38 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
                             strategy = "native"
                             reason = "safe_native_image"
                             xobject_name = selected_name
-                    else:
-                        lossless = _lossless_candidate(stream)
-                        if lossless is not None:
-                            (
-                                extension, width, height, pixel_sha, sample_sha, source_mode
-                            ) = lossless
-                            strategy = "lossless"
-                            reason = "safe_lossless_image"
-                            xobject_name = selected_name
+                    elif (
+                        not _color_context_requires_page_render(
+                            entry.pike_pdf, page, stream
+                        )
+                    ):
+                        lossless_stream = (stream, selected_name)
 
-        if cap_applied:
-            strategy = "render"
-            extension = ".png"
+        if strategy == "native":
+            requested_dpi = PDF_RENDER_BASE_DPI
+            applied_dpi = PDF_RENDER_BASE_DPI
+            requested_size = (width, height)
+            render_size = (width, height)
+            cap_applied = False
+        else:
+            page_size = tuple(float(value) for value in pdfium_page.get_size())
+            requested_dpi = _requested_dpi(pdfium_images, crop_box, user_unit)
+            requested_size, render_size, applied_dpi, cap_applied = _render_dimensions(
+                page_size, user_unit, requested_dpi
+            )
             width, height = render_size
-            encoded_sha = None
-            pixel_sha = None
-            sample_sha = None
-            source_mode = None
-            encoded_size = None
-            xobject_name = None
-            reason = "resource_cap"
+            if lossless_stream is not None and not cap_applied:
+                stream, selected_name = lossless_stream
+                lossless = _lossless_candidate(stream)
+                if lossless is not None:
+                    (
+                        extension, width, height, pixel_sha, sample_sha, source_mode
+                    ) = lossless
+                    strategy = "lossless"
+                    reason = "safe_lossless_image"
+                    xobject_name = selected_name
+            if cap_applied:
+                reason = "resource_cap"
 
         return PdfPagePlan(
             page_index=page_index,
@@ -979,7 +1169,7 @@ def _scan_page(entry: _PdfCacheEntry, page_index: int) -> PdfPagePlan:
             applied_dpi=applied_dpi,
             requested_size=requested_size,
             render_size=render_size,
-            cap_applied=cap_applied,
+            cap_applied=cap_applied and strategy == "render",
             reason=reason,
             xobject_name=xobject_name,
             source_identity=entry.identity,
@@ -1120,7 +1310,7 @@ def _write_native(
         _check_cancel(should_cancel)
         if _sha256_bytes(raw) != plan.encoded_sha256:
             raise ValueError("encoded mismatch")
-        image = _standalone_image(raw)
+        image = _standalone_image(raw, (plan.width, plan.height))
         _check_cancel(should_cancel)
         if image.size != (plan.width, plan.height) or _pixel_sha(image) != plan.canonical_pixel_sha256:
             raise ValueError("pixel mismatch")
@@ -1244,7 +1434,7 @@ def validate_materialized_page(plan: PdfPagePlan, output_path: str) -> bool:
                 raw = source.read()
             if _sha256_bytes(raw) != plan.encoded_sha256:
                 return False
-            image = _standalone_image(raw)
+            image = _standalone_image(raw, (plan.width, plan.height))
             return (
                 image.size == (plan.width, plan.height)
                 and _pixel_sha(image) == plan.canonical_pixel_sha256
