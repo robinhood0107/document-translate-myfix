@@ -1,0 +1,99 @@
+name: Measurement
+description: Record a completed measurement with its conditions, denominator, and decision.
+title: "measurement: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this to report measured values and their limits. Use Experiment for a hypothesis or comparison that needs a decision rule; use Task for implementation work.
+  - type: input
+    id: summary
+    attributes:
+      label: One-line summary
+      description: In plain language, say what was measured and what the result means.
+    validations:
+      required: true
+  - type: input
+    id: fingerprint
+    attributes:
+      label: Measurement fingerprint
+      description: Metric, target, conditions, and decision this result informs.
+    validations:
+      required: true
+  - type: textarea
+    id: conditions
+    attributes:
+      label: Conditions and method
+      description: Give the baseline or comparison source, environment, method, command, unit, and repetition count.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Measured values
+      description: Report the values, units, and any before-and-after comparison. Separate observation from explanation.
+    validations:
+      required: true
+  - type: textarea
+    id: denominator
+    attributes:
+      label: Eligible units and denominator
+      description: State the eligible units and actual denominator, or explain why a denominator does not apply.
+    validations:
+      required: true
+  - type: textarea
+    id: states
+    attributes:
+      label: Failed, unjudged, and unmeasured
+      description: Give a count for each state, or N/A with a reason.
+      placeholder: |
+        failed: <count>
+        unjudged: <count>
+        unmeasured: <count>
+    validations:
+      required: true
+  - type: dropdown
+    id: evidence_status
+    attributes:
+      label: Evidence status
+      options:
+        - Complete
+        - Partial
+        - Unavailable
+    validations:
+      required: true
+  - type: textarea
+    id: evidence_details
+    attributes:
+      label: Evidence and limits
+      description: State what supports the result, what is uncertain, and whether checks were automatic or human-reviewed.
+    validations:
+      required: true
+  - type: textarea
+    id: validation
+    attributes:
+      label: Validation commands and results
+      description: List the commands and outcomes, including checks that were not run.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Interpretation and decision
+      description: Explain what the numbers support, their limits, and what decision follows.
+    validations:
+      required: true
+  - type: textarea
+    id: not_run
+    attributes:
+      label: Not run
+      description: Name unrun checks or measurements and why, or state that none were skipped.
+    validations:
+      required: true
+  - type: textarea
+    id: follow_up
+    attributes:
+      label: Follow-up links
+      description: Link related issues or pull requests and state the next action.
+    validations:
+      required: true

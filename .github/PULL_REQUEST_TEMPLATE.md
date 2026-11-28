@@ -1,6 +1,10 @@
 ## Summary
 
-<Describe one reviewable logical change.>
+<In one sentence, say what changed and why.>
+
+## In plain language
+
+<Explain what users or maintainers will notice after this change.>
 
 ## Issue references
 
@@ -35,6 +39,14 @@ status: <complete|partial|unavailable> — <explain missing or partial evidence.
 ## Not run
 
 <List checks and experiments not run, or state that none were skipped.>
+
+## Full briefing
+
+<Explain the chosen approach and why, what is out of scope, and the next step or remaining work. List important files in reading order.>
+
+| File | Role / review note |
+| --- | --- |
+|  |  |
 
 ## Checks
 

@@ -5,26 +5,33 @@ body:
   - type: markdown
     attributes:
       value: |
-        One issue should describe one independently fixable defect. Search for a matching fingerprint before creating a duplicate and update that issue when the defect is the same.
+        Use this for one reproducible product defect. Search for the same fingerprint first and update its issue when the defect already exists. Keep public details free of local paths, source material, credentials, and generated output.
+  - type: input
+    id: summary
+    attributes:
+      label: One-line summary
+      description: In plain language, say what is wrong and who or what it affects.
+    validations:
+      required: true
   - type: input
     id: fingerprint
     attributes:
       label: Duplicate fingerprint
-      description: Component, entrypoint, violated invariant, and observable symptom.
+      description: Component, entry point, expected rule, and observable symptom.
     validations:
       required: true
   - type: textarea
     id: defect
     attributes:
       label: Expected and observed behavior
-      description: Include only public-safe descriptions. Do not add local paths, raw source material, credentials, or generated outputs.
+      description: Explain what should happen and what actually happened, using only public-safe details.
     validations:
       required: true
   - type: textarea
     id: denominator
     attributes:
       label: Measurement denominator
-      description: State the confirmed eligible units and denominator, or explain why measurement does not apply.
+      description: Give the eligible units and actual denominator, or explain why measurement does not apply.
     validations:
       required: true
   - type: textarea
@@ -51,8 +58,8 @@ body:
   - type: textarea
     id: evidence_details
     attributes:
-      label: Evidence status details
-      description: Summarize what supports this report and what remains uncertain.
+      label: Evidence and limits
+      description: State what supports this report, what is uncertain, and whether checks were automatic or human-reviewed.
     validations:
       required: true
   - type: textarea
@@ -81,5 +88,12 @@ body:
     attributes:
       label: Not run
       description: Name unrun checks or experiments, or state that none were skipped.
+    validations:
+      required: true
+  - type: textarea
+    id: follow_up
+    attributes:
+      label: Decision and follow-up links
+      description: State the next action or decision and link related issues or pull requests.
     validations:
       required: true

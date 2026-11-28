@@ -5,7 +5,14 @@ body:
   - type: markdown
     attributes:
       value: |
-        Keep this issue to one reviewable outcome. Search for a matching fingerprint before opening a duplicate; update an existing issue when the intended outcome is the same.
+        Use this for one reviewable product or maintenance outcome. Search for the same fingerprint first and update its issue when the intended outcome already exists.
+  - type: input
+    id: summary
+    attributes:
+      label: One-line summary
+      description: In plain language, say what will change and who or what it affects.
+    validations:
+      required: true
   - type: input
     id: fingerprint
     attributes:
@@ -24,7 +31,7 @@ body:
     id: denominator
     attributes:
       label: Measurement denominator
-      description: State the confirmed eligible units and denominator, or explain why measurement does not apply.
+      description: Give the eligible units and actual denominator, or explain why measurement does not apply.
     validations:
       required: true
   - type: textarea
@@ -51,8 +58,8 @@ body:
   - type: textarea
     id: evidence_details
     attributes:
-      label: Evidence status details
-      description: Summarize what supports this task and what remains uncertain.
+      label: Evidence and limits
+      description: State what supports this task, what is uncertain, and whether checks were automatic or human-reviewed.
     validations:
       required: true
   - type: textarea
@@ -81,5 +88,12 @@ body:
     attributes:
       label: Not run
       description: Name unrun checks or experiments, or state that none were skipped.
+    validations:
+      required: true
+  - type: textarea
+    id: follow_up
+    attributes:
+      label: Decision and follow-up links
+      description: State the next action or decision and link related issues or pull requests.
     validations:
       required: true
