@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -17,7 +19,7 @@ import img2pdf
 import imkit as imk
 import numpy as np
 import pikepdf
-from PIL import Image, features
+from PIL import Image, ImageCms, features
 
 from modules.utils import pdf_pages as pdf_pages_module
 from modules.utils.file_handler import FileHandler
@@ -38,12 +40,6 @@ from modules.utils.pdf_pages import (
     scan_pdf,
     validate_materialized_page,
 )
-
-
-def _icc_profile_stream(pdf: pikepdf.Pdf):
-    profile = pdf.make_stream(b"\0" * 128)
-    profile["/N"] = 3
-    return profile
 
 
 def _prepend_content(pdf: pikepdf.Pdf, prefix: bytes, suffix: bytes) -> None:
@@ -103,6 +99,25 @@ class PdfPagesTests(unittest.TestCase):
             mutator(pdf)
             pdf.save(destination)
         return destination
+
+    def _expand_page_without_resampling(self, source: str, destination: str) -> str:
+        def expand(pdf) -> None:
+            page = pdf.pages[0]
+            contents = bytes(page.obj["/Contents"].read_bytes())
+            match = re.search(
+                rb"(?m)^([-0-9.]+) 0 0 ([-0-9.]+) [-0-9.]+ [-0-9.]+ cm$",
+                contents,
+            )
+            self.assertIsNotNone(match)
+            width = 3000.0
+            height = width * float(match.group(2)) / float(match.group(1))
+            contents = contents[: match.start()] + (
+                f"{width:.4f} 0 0 {height:.4f} 0 0 cm".encode()
+            ) + contents[match.end() :]
+            page.obj["/Contents"] = pdf.make_stream(contents)
+            page.obj["/MediaBox"] = pikepdf.Array([0, 0, width, height])
+
+        return self._rewrite_pdf(source, destination, expand)
 
     def _assert_working_image_contract(self, path: str) -> None:
         image = imk.read_image(path)
@@ -196,6 +211,285 @@ class PdfPagesTests(unittest.TestCase):
         materialize_page(pdf_path, plans[0], output)
         self.assertEqual(Path(output).read_bytes(), Path(image_path).read_bytes())
         self._assert_working_image_contract(output)
+
+    def test_native_bytes_survive_virtual_render_cap(self) -> None:
+        if not features.check("jpg_2000"):
+            self.skipTest("Pillow JPEG2000 support is unavailable")
+        requested, _render_size, _applied_dpi, capped = pdf_pages_module._render_dimensions(
+            (3000.0, 2000.0), 1.0, 600.0
+        )
+        self.assertTrue(capped)
+        self.assertGreater(requested[0] * requested[1], PDF_RENDER_PIXEL_LIMIT)
+        for image_format, extension in (("JPEG", ".jpg"), ("JPEG2000", ".jp2"), ("raw_j2k", ".j2k")):
+            with self.subTest(image_format=image_format):
+                if image_format == "raw_j2k":
+                    image_path = self._path("wide_source.j2k")
+                    Image.new("RGB", (120, 80), (20, 40, 60)).save(
+                        image_path, "JPEG2000", no_jp2=True
+                    )
+                    source = self._path("wide_source.pdf")
+                    Path(source).write_bytes(img2pdf.convert(image_path))
+                    images = [image_path]
+                else:
+                    source, images = self._image_pdf(image_format=image_format)
+                capped = self._expand_page_without_resampling(
+                    source, self._path(f"capped_{image_format}.pdf")
+                )
+
+                with mock.patch(
+                    "modules.utils.pdf_pages._render_dimensions",
+                    wraps=pdf_pages_module._render_dimensions,
+                ) as render_dimensions:
+                    plan = scan_pdf(capped)[1][0]
+                self.assertEqual(plan.strategy, "native")
+                self.assertEqual(plan.extension, extension)
+                self.assertEqual((plan.width, plan.height), (120, 80))
+                self.assertEqual(plan.requested_size, (120, 80))
+                self.assertEqual(plan.render_size, (120, 80))
+                self.assertFalse(plan.cap_applied)
+                self.assertIsNone(plan.warning_payload())
+                restored = type(plan).from_dict(plan.to_dict())
+                self.assertEqual(restored, plan)
+                self.assertIsNone(restored.warning_payload())
+                render_dimensions.assert_not_called()
+
+                output = self._path(f"capped{extension}")
+                materialize_page(capped, plan, output)
+                self.assertEqual(Path(output).read_bytes(), Path(images[0]).read_bytes())
+                self.assertEqual(plan.encoded_sha256, pdf_pages_module._sha256_bytes(Path(images[0]).read_bytes()))
+
+        source, _images = self._image_pdf(image_format="PNG")
+        capped_flate = self._expand_page_without_resampling(
+            source, self._path("capped_flate.pdf")
+        )
+        plan = scan_pdf(capped_flate)[1][0]
+        self.assertEqual(plan.strategy, "render")
+        self.assertTrue(plan.cap_applied)
+        self.assertIsNotNone(plan.warning_payload())
+
+    def test_rgb_pixel_sha_skips_same_mode_conversion(self) -> None:
+        image = Image.new("RGB", (2, 2), (1, 2, 3))
+        expected = hashlib.sha256(image.tobytes()).hexdigest()
+
+        with mock.patch.object(
+            Image.Image,
+            "convert",
+            side_effect=AssertionError("RGB hashing must reuse the source buffer"),
+        ):
+            self.assertEqual(pdf_pages_module._pixel_sha(image), expected)
+
+    def test_native_candidate_checks_declared_size_before_read_or_bitmap(self) -> None:
+        self.assertTrue(pdf_pages_module._source_dimensions_are_safe((10_000, 10_000)))
+        self.assertFalse(pdf_pages_module._source_dimensions_are_safe((10_001, 10_000)))
+        stream = SimpleNamespace(
+            get=lambda key, default=None: {
+                "/Filter": pikepdf.Name("/DCTDecode"),
+                "/DecodeParms": None,
+                "/Width": 25_001,
+                "/Height": 1,
+            }.get(key, default),
+            read_raw_bytes=mock.Mock(side_effect=AssertionError("must not read")),
+        )
+        pdfium_image = SimpleNamespace(
+            get_px_size=lambda: (25_001, 1),
+            get_bitmap=mock.Mock(side_effect=AssertionError("must not allocate")),
+        )
+
+        self.assertIsNone(
+            pdf_pages_module._native_candidate(
+                stream, pdfium_image, object(), object(), object()
+            )
+        )
+        stream.read_raw_bytes.assert_not_called()
+        pdfium_image.get_bitmap.assert_not_called()
+
+    def test_native_candidate_checks_declared_encoded_bytes_before_read(self) -> None:
+        stream = SimpleNamespace(
+            get=lambda key, default=None: {
+                "/Filter": pikepdf.Name("/DCTDecode"),
+                "/DecodeParms": None,
+                "/Width": 120,
+                "/Height": 80,
+                "/Length": pdf_pages_module.PDF_DECODE_BUFFER_LIMIT + 1,
+            }.get(key, default),
+            read_raw_bytes=mock.Mock(side_effect=AssertionError("must not read")),
+        )
+        pdfium_image = SimpleNamespace(
+            get_px_size=lambda: (120, 80),
+            get_bitmap=mock.Mock(side_effect=AssertionError("must not allocate")),
+        )
+
+        self.assertIsNone(
+            pdf_pages_module._native_candidate(
+                stream, pdfium_image, object(), object(), object()
+            )
+        )
+        stream.read_raw_bytes.assert_not_called()
+        pdfium_image.get_bitmap.assert_not_called()
+
+    def test_native_candidate_checks_header_size_before_load_or_bitmap(self) -> None:
+        raw = self._path("header_source.jpg")
+        Image.new("RGB", (120, 80), (20, 40, 60)).save(raw, "JPEG")
+        data = Path(raw).read_bytes()
+        stream = SimpleNamespace(
+            get=lambda key, default=None: {
+                "/Filter": pikepdf.Name("/DCTDecode"),
+                "/DecodeParms": None,
+                "/Width": 119,
+                "/Height": 80,
+                "/Length": len(data),
+                "/ColorSpace": pikepdf.Name("/DeviceRGB"),
+                "/BitsPerComponent": 8,
+            }.get(key, default),
+            read_raw_bytes=lambda: data,
+        )
+        image = SimpleNamespace(
+            size=(120, 80),
+            mode="RGB",
+            load=mock.Mock(),
+            close=mock.Mock(),
+        )
+        pdfium_image = SimpleNamespace(
+            get_px_size=lambda: (119, 80),
+            get_bitmap=mock.Mock(side_effect=AssertionError("must not allocate")),
+        )
+
+        with mock.patch("modules.utils.pdf_pages.Image.open", return_value=image):
+            self.assertIsNone(
+                pdf_pages_module._native_candidate(
+                    stream, pdfium_image, object(), object(), object()
+                )
+            )
+        image.load.assert_not_called()
+        image.close.assert_called_once()
+        pdfium_image.get_bitmap.assert_not_called()
+
+    def test_native_comparison_buffer_limit_precedes_load(self) -> None:
+        raw = b"\xff\xd8\xff"
+        stream = SimpleNamespace(
+            get=lambda key, default=None: {
+                "/Filter": pikepdf.Name("/DCTDecode"),
+                "/DecodeParms": None,
+                "/Width": 5_600,
+                "/Height": 5_600,
+                "/Length": len(raw),
+                "/ColorSpace": pikepdf.Name("/DeviceCMYK"),
+                "/BitsPerComponent": 8,
+            }.get(key, default),
+            read_raw_bytes=lambda: raw,
+        )
+        image = SimpleNamespace(
+            size=(5_600, 5_600),
+            mode="CMYK",
+            load=mock.Mock(),
+            close=mock.Mock(),
+        )
+        pdfium_image = SimpleNamespace(
+            get_px_size=lambda: (5_600, 5_600),
+            get_bitmap=mock.Mock(side_effect=AssertionError("must not allocate")),
+        )
+
+        with mock.patch("modules.utils.pdf_pages.Image.open", return_value=image):
+            self.assertIsNone(
+                pdf_pages_module._native_candidate(
+                    stream, pdfium_image, object(), object(), object()
+                )
+            )
+        image.load.assert_not_called()
+        image.close.assert_called_once()
+        pdfium_image.get_bitmap.assert_not_called()
+
+    def test_direct_geometry_checks_aspect_ratio_cross_product(self) -> None:
+        page_object = SimpleNamespace(get=lambda _key: None)
+        pike_pdf = SimpleNamespace(Root=SimpleNamespace(get=lambda _key: None))
+        matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+        image = SimpleNamespace(
+            get_bounds=lambda: (0.0, 0.0, 120.0, 80.0),
+            get_matrix=lambda: SimpleNamespace(get=lambda: tuple(matrix)),
+        )
+        page = SimpleNamespace(obj=page_object)
+
+        def geometry_is_safe(height: float) -> bool:
+            box = (0.0, 0.0, 120.0, height)
+            image.get_bounds = lambda: box
+            return pdf_pages_module._direct_geometry_is_safe(
+                pike_pdf, page, image, box, box, box, (120, 80), 1.0, 0
+            )
+
+        self.assertTrue(geometry_is_safe(80.00004))
+        self.assertFalse(geometry_is_safe(80.0002))
+        matrix[:] = [1e-5, 5e-12, 0.0, 1e-5, 0.0, 0.0]
+        self.assertTrue(geometry_is_safe(80.0))
+        matrix[1] = 1e-8
+        self.assertFalse(geometry_is_safe(80.0))
+
+    def test_icc_native_copy_requires_page_rgb_match(self) -> None:
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        source, _images = self._image_pdf(image_format="JPEG")
+
+        def add_icc(pdf) -> None:
+            stream = next(iter(pdf.pages[0].images.values()))
+            icc = pdf.make_stream(profile)
+            icc["/N"] = 3
+            icc["/Alternate"] = pikepdf.Name("/DeviceRGB")
+            stream["/ColorSpace"] = pikepdf.Array(
+                [pikepdf.Name("/ICCBased"), icc]
+            )
+
+        icc_path = self._rewrite_pdf(source, self._path("icc_equal.pdf"), add_icc)
+        _identity, plans = scan_pdf(icc_path)
+        self.assertEqual(plans[0].strategy, "native")
+        self.assertEqual(plans[0].extension, ".jpg")
+
+        close_pdf_cache(icc_path)
+        with mock.patch(
+            "modules.utils.pdf_pages._pdfium_page_rgb",
+            return_value=Image.new("RGB", (120, 80), (0, 0, 0)),
+        ) as page_rgb:
+            _identity, plans = scan_pdf(icc_path)
+        self.assertEqual(plans[0].strategy, "render")
+        page_rgb.assert_called_once()
+
+    def test_default_colorspace_and_output_intent_require_page_rgb_match(self) -> None:
+        profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        source, _images = self._image_pdf(image_format="JPEG")
+
+        def add_default_rgb(pdf) -> None:
+            icc = pdf.make_stream(profile)
+            icc["/N"] = 3
+            icc["/Alternate"] = pikepdf.Name("/DeviceRGB")
+            pdf.pages[0].obj["/Resources"]["/ColorSpace"] = pikepdf.Dictionary(
+                DefaultRGB=pikepdf.Array([pikepdf.Name("/ICCBased"), icc])
+            )
+
+        def add_output_intent(pdf) -> None:
+            icc = pdf.make_stream(profile)
+            icc["/N"] = 3
+            pdf.Root["/OutputIntents"] = pikepdf.Array(
+                [
+                    pikepdf.Dictionary(
+                        Type=pikepdf.Name("/OutputIntent"),
+                        S=pikepdf.Name("/GTS_PDFA1"),
+                        OutputConditionIdentifier=pikepdf.String("sRGB"),
+                        DestOutputProfile=icc,
+                    )
+                ]
+            )
+
+        for name, mutator in (
+            ("default_rgb", add_default_rgb),
+            ("output_intent", add_output_intent),
+        ):
+            with self.subTest(name=name):
+                path = self._rewrite_pdf(source, self._path(f"{name}.pdf"), mutator)
+                with mock.patch(
+                    "modules.utils.pdf_pages._pdfium_page_rgb",
+                    return_value=Image.new("RGB", (120, 80), (0, 0, 0)),
+                ) as page_rgb:
+                    _identity, plans = scan_pdf(path)
+                self.assertEqual(plans[0].strategy, "render")
+                page_rgb.assert_called_once()
+                close_pdf_cache(path)
 
     def test_flate_rgb_is_lossless_png(self) -> None:
         pdf_path, _images = self._image_pdf(image_format="PNG")
@@ -351,17 +645,6 @@ class PdfPagesTests(unittest.TestCase):
                     "/Decode", pikepdf.Array([1, 0, 1, 0, 1, 0])
                 )
             ),
-            "icc": mutate_image(
-                lambda pdf, stream: stream.__setitem__(
-                    "/ColorSpace",
-                    pikepdf.Array(
-                        [
-                            pikepdf.Name("/ICCBased"),
-                            _icc_profile_stream(pdf),
-                        ]
-                    ),
-                )
-            ),
             "optional_content": mutate_image(
                 lambda _pdf, stream: stream.__setitem__(
                     "/OC",
@@ -382,7 +665,27 @@ class PdfPagesTests(unittest.TestCase):
             "clip": lambda pdf: _prepend_content(
                 pdf, b"q 0 0 10 10 re W n\n", b"Q\n"
             ),
+            "shear": lambda pdf: _prepend_content(
+                pdf, b"q 1 0.1 0 1 0 0 cm\n", b"Q\n"
+            ),
+            "flip": lambda pdf: _prepend_content(
+                pdf, b"q -1 0 0 1 120 0 cm\n", b"Q\n"
+            ),
             "text": lambda pdf: _prepend_content(pdf, b"BT ET\n", b""),
+            "annotation": lambda pdf: pdf.pages[0].obj.__setitem__(
+                "/Annots",
+                pikepdf.Array(
+                    [
+                        pdf.make_indirect(
+                            pikepdf.Dictionary(
+                                Type=pikepdf.Name("/Annot"),
+                                Subtype=pikepdf.Name("/Text"),
+                                Rect=pikepdf.Array([0, 0, 1, 1]),
+                            )
+                        )
+                    ]
+                ),
+            ),
             "two_images": _append_duplicate_image,
             "page_group": lambda pdf: pdf.pages[0].obj.__setitem__(
                 "/Group",
