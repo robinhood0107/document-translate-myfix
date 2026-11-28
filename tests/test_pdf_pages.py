@@ -30,6 +30,7 @@ from modules.utils.file_handler import (
 from modules.utils.exceptions import OperationCancelledError
 from modules.ocr.base import OCREngine
 from modules.utils.archives import list_archive_image_entries
+from app.controllers.open_workspace import OpenWorkspaceCoordinator
 from modules.utils.pdf_pages import (
     PDF_RENDER_LONG_SIDE_LIMIT,
     PDF_RENDER_PIXEL_LIMIT,
@@ -1762,6 +1763,131 @@ class PdfPagesTests(unittest.TestCase):
         entries = list_archive_image_entries(pdf_path)
         self.assertEqual([entry["page_index"] for entry in entries], [0, 1, 2])
         self.assertEqual([entry["ext"] for entry in entries], [".jpg"] * 3)
+
+    def test_open_workspace_returns_first_pdf_page_before_scanning_following_pages(self) -> None:
+        pdf_path, source_images = self._image_pdf(image_format="JPEG", count=3)
+        events: list[dict] = []
+        scanned_pages: list[int] = []
+        real_scan_page = pdf_pages_module._scan_page
+
+        def record_scan(entry, page_index: int, import_format: str):
+            scanned_pages.append(page_index)
+            return real_scan_page(entry, page_index, import_format)
+
+        with mock.patch(
+            "modules.utils.pdf_pages._scan_page", side_effect=record_scan
+        ):
+            prepared = OpenWorkspaceCoordinator.prepare_regular_files(
+                events.append,
+                SimpleNamespace(tr=lambda text: text),
+                [pdf_path],
+                "png",
+            )
+            self.addCleanup(prepared.cleanup)
+            self.assertEqual(scanned_pages, [0, 0])
+            self.assertEqual(len(prepared.file_paths), 1)
+            first_path = prepared.file_paths[0]
+            self.assertTrue(first_path.endswith(".jpg"))
+            self.assertTrue(os.path.isfile(first_path))
+            with Image.open(first_path) as first, Image.open(source_images[0]) as source:
+                self.assertTrue(np.array_equal(np.asarray(first), np.asarray(source)))
+            self.assertIsNotNone(prepared.first_image)
+            self.assertIsNotNone(prepared.prepare_remaining)
+            with self.assertRaises(OperationCancelledError):
+                prepared.file_handler.preflight_for_processing(prepared.file_paths)
+            self.assertFalse(prepared.file_handler.should_pre_materialize(prepared.file_paths))
+
+            prepared.prepare_remaining()
+
+            self.assertEqual(len(prepared.file_paths), 3)
+            self.assertEqual(scanned_pages, [0, 0, 0, 1, 2])
+            self.assertEqual(
+                [os.path.basename(path) for path in prepared.file_paths],
+                ["1.jpg", "2.jpg", "3.jpg"],
+            )
+            self.assertFalse(os.path.exists(prepared.file_paths[1]))
+            self.assertFalse(os.path.exists(prepared.file_paths[2]))
+            self.assertEqual(prepared.file_handler.preflight_for_processing(prepared.file_paths), 3)
+            self.assertEqual(prepared.file_handler.pre_materialize(prepared.file_paths), 2)
+
+    def test_bulk_materialization_completes_pending_pdf_page_plan(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="JPEG", count=2)
+        handler = FileHandler()
+        self.addCleanup(handler.cleanup)
+
+        first_paths = handler.prepare_pdf_first_page(pdf_path)
+
+        self.assertEqual(len(first_paths), 1)
+        self.assertEqual(handler.pre_materialize(), 1)
+        self.assertEqual(len(handler.file_paths), 2)
+        self.assertTrue(os.path.isfile(handler.file_paths[1]))
+
+    def test_open_workspace_appends_selected_files_after_deferred_pdf_pages(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="JPEG", count=2)
+        image_path = self._path("selected.png")
+        Image.new("RGB", (12, 8), (20, 40, 60)).save(image_path, "PNG")
+        prepared = OpenWorkspaceCoordinator.prepare_regular_files(
+            lambda _event: None,
+            SimpleNamespace(tr=lambda text: text),
+            [pdf_path, image_path],
+            "png",
+        )
+        self.addCleanup(prepared.cleanup)
+
+        self.assertEqual(len(prepared.file_paths), 1)
+        prepared.prepare_remaining()
+
+        self.assertEqual(len(prepared.file_paths), 3)
+        self.assertEqual(
+            [os.path.basename(path) for path in prepared.file_paths[:2]],
+            ["1.jpg", "2.jpg"],
+        )
+        self.assertEqual(prepared.file_paths[2], image_path)
+
+    def test_open_workspace_rejects_pdf_replaced_before_deferred_page_scan(self) -> None:
+        pdf_path, _images = self._image_pdf(image_format="JPEG", count=2)
+        prepared = OpenWorkspaceCoordinator.prepare_regular_files(
+            lambda _event: None,
+            SimpleNamespace(tr=lambda text: text),
+            [pdf_path],
+            "png",
+        )
+        self.addCleanup(prepared.cleanup)
+        first_path = prepared.file_paths[0]
+        self.assertTrue(os.path.isfile(first_path))
+
+        replacement, _images = self._image_pdf(image_format="JPEG", count=2)
+        close_pdf_cache(pdf_path)
+        os.replace(replacement, pdf_path)
+
+        with self.assertRaises(PdfImportError) as raised:
+            prepared.prepare_remaining()
+
+        self.assertEqual(raised.exception.code, "PDF_SOURCE_CHANGED")
+        self.assertEqual(len(prepared.file_paths), 1)
+        self.assertTrue(os.path.isfile(first_path))
+
+    @unittest.skipUnless(features.check("jpg_2000"), "JPEG2000 codec unavailable")
+    def test_open_workspace_first_ready_preserves_jp2_extension_and_bytes(self) -> None:
+        pdf_path, source_images = self._image_pdf(image_format="JPEG2000", count=2)
+        prepared = OpenWorkspaceCoordinator.prepare_regular_files(
+            lambda _event: None,
+            SimpleNamespace(tr=lambda text: text),
+            [pdf_path],
+            "png",
+        )
+        self.addCleanup(prepared.cleanup)
+
+        self.assertEqual(len(prepared.file_paths), 1)
+        self.assertTrue(prepared.file_paths[0].endswith(".jp2"))
+        self.assertEqual(
+            Path(prepared.file_paths[0]).read_bytes(),
+            Path(source_images[0]).read_bytes(),
+        )
+
+        prepared.prepare_remaining()
+
+        self.assertTrue(prepared.file_paths[1].endswith(".jp2"))
 
     def test_preflight_rechecks_source_even_when_first_page_is_ready(self) -> None:
         pdf_path, _images = self._image_pdf(image_format="JPEG")

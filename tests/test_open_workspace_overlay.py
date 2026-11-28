@@ -59,6 +59,20 @@ class OpenWorkspaceOverlayTests(unittest.TestCase):
         self.assertFalse(overlay.isWindow())
         self.assertFalse(overlay.close_button.isHidden())
 
+    def test_first_ready_hides_overlay_without_unlocking_workspace(self) -> None:
+        host = QtWidgets.QWidget()
+        overlay = OpenWorkspaceOverlay(host)
+        self.addCleanup(host.deleteLater)
+        coordinator = object.__new__(OpenWorkspaceCoordinator)
+        coordinator.active = True
+        coordinator.overlay = overlay
+        overlay.show()
+
+        coordinator.first_ready()
+
+        self.assertTrue(overlay.isHidden())
+        self.assertTrue(coordinator.active)
+
     def test_project_preparation_mutates_only_the_staging_context(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             main = SimpleNamespace(
