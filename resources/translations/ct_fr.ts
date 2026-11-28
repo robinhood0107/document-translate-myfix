@@ -702,6 +702,17 @@ Use Custom Local Server(Gemma) with the included Gemma Docker setup.</source>
     </message>
 </context>
 <context>
+    <name>CustomLocalGemmaTranslation</name>
+    <message>
+        <source>Managed Gemma request cannot proceed because its context budget could not be verified. Check the managed runtime and retry.</source>
+        <translation>La requête Gemma gérée ne peut pas continuer, car son budget de contexte n’a pas pu être vérifié. Vérifiez le runtime géré et réessayez.</translation>
+    </message>
+    <message>
+        <source>Managed Gemma request exceeds its context window: {prompt_tokens} prompt tokens plus {completion_tokens} requested output tokens exceed {context_tokens}. Reduce the current chunk or supplied context/glossary, or increase LLAMA_CTX_SIZE.</source>
+        <translation>La requête Gemma gérée dépasse la fenêtre de contexte : {prompt_tokens} jetons de prompt plus {completion_tokens} jetons de sortie demandés dépassent {context_tokens}. Réduisez le bloc actuel ou le contexte/glossaire fourni, ou augmentez LLAMA_CTX_SIZE.</translation>
+    </message>
+</context>
+<context>
     <name>CustomTitleBar</name>
     <message>
         <source>Auto-Save</source>

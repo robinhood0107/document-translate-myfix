@@ -702,6 +702,17 @@ Use Custom Local Server(Gemma) with the included Gemma Docker setup.</source>
     </message>
 </context>
 <context>
+    <name>CustomLocalGemmaTranslation</name>
+    <message>
+        <source>Managed Gemma request cannot proceed because its context budget could not be verified. Check the managed runtime and retry.</source>
+        <translation>无法验证托管 Gemma 请求的上下文预算，因此无法继续。请检查托管运行时后重试。</translation>
+    </message>
+    <message>
+        <source>Managed Gemma request exceeds its context window: {prompt_tokens} prompt tokens plus {completion_tokens} requested output tokens exceed {context_tokens}. Reduce the current chunk or supplied context/glossary, or increase LLAMA_CTX_SIZE.</source>
+        <translation>托管 Gemma 请求超出上下文窗口：提示词 {prompt_tokens} 个 token 加上请求的输出 {completion_tokens} 个 token，超过 {context_tokens}。请缩短当前分块或提供的上下文/词汇表，或增大 LLAMA_CTX_SIZE。</translation>
+    </message>
+</context>
+<context>
     <name>CustomTitleBar</name>
     <message>
         <source>Auto-Save</source>

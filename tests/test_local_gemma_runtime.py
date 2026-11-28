@@ -6,6 +6,7 @@ import subprocess
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -23,6 +24,10 @@ from modules.utils.exceptions import (
     LocalServiceResponseError,
     LocalServiceSetupError,
     OperationCancelledError,
+)
+from modules.utils.local_llama_router.contracts import (
+    DEFAULT_GEMMA_ROUTER_MODEL,
+    router_pair_for_engine_key,
 )
 
 
@@ -555,14 +560,265 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
         self.assertEqual(identity["runtime_command_sha256"], "c" * 64)
         self.assertEqual(identity["runtime_options"], {"LLAMA_CTX_SIZE": "4096"})
 
+    def test_managed_runtime_instance_identity_uses_active_container_start(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        contract = _runtime_contract()
+        manager._managed_active = True
+        manager._active_contract = contract
+        settings = _DummyGemmaSettingsPage(
+            api_url="http://127.0.0.1:18080/v1",
+        )
+        state = {
+            "exists": True,
+            "running": True,
+            "matches": True,
+            "container_id": "container-a",
+            "started_at": "2026-11-28T10:00:00Z",
+        }
+
+        with mock.patch.object(
+            manager,
+            "_inspect_managed_container_state",
+            return_value=state,
+        ) as inspect:
+            identity = manager.get_managed_runtime_instance_identity(settings)
+
+        inspect.assert_called_once_with(contract)
+        self.assertEqual(identity, ("container-a", "2026-11-28T10:00:00Z"))
+
+    def test_managed_runtime_instance_identity_rejects_external_stop(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        manager._managed_active = True
+        manager._active_contract = _runtime_contract()
+        settings = _DummyGemmaSettingsPage(
+            api_url="http://127.0.0.1:18080/v1",
+        )
+
+        with mock.patch.object(
+            manager,
+            "_inspect_managed_container_state",
+            return_value=_container_state(running=False),
+        ):
+            with self.assertRaisesRegex(
+                LocalServiceSetupError,
+                "stopped or changed outside the application",
+            ):
+                manager.get_managed_runtime_instance_identity(settings)
+
+        with mock.patch.object(manager, "_stop_managed_container") as stop:
+            manager.shutdown()
+        stop.assert_called_once_with()
+
+    def test_standalone_managed_inference_lease_releases_after_cancellation(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        manager._managed_active = True
+        manager._active_contract = _runtime_contract()
+        settings = _DummyGemmaSettingsPage(
+            api_url="http://127.0.0.1:18080/v1",
+        )
+
+        with (
+            mock.patch.object(
+                manager,
+                "_load_runtime_contract",
+                return_value=manager._active_contract,
+            ),
+            mock.patch.object(manager, "_stop_managed_container") as stop,
+        ):
+            with self.assertRaises(OperationCancelledError):
+                with manager.router_inference_lease(
+                    settings,
+                    expected_api_base_url="http://127.0.0.1:18080/v1",
+                    expected_model="gemma-test.gguf",
+                ):
+                    raise OperationCancelledError("cancelled")
+            manager.shutdown()
+
+        stop.assert_called_once_with()
+
+    def test_standalone_managed_inference_leases_allow_parallel_requests(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        manager._managed_active = True
+        manager._active_contract = _runtime_contract()
+        settings = _DummyGemmaSettingsPage(
+            api_url="http://127.0.0.1:18080/v1",
+        )
+        second_entered = threading.Event()
+        release_second = threading.Event()
+
+        def second_request() -> None:
+            with manager.router_inference_lease(settings):
+                second_entered.set()
+                release_second.wait(1.0)
+
+        with mock.patch.object(
+            manager,
+            "_load_runtime_contract",
+            return_value=manager._active_contract,
+        ):
+            with manager.router_inference_lease(settings):
+                thread = threading.Thread(target=second_request)
+                thread.start()
+                self.assertTrue(second_entered.wait(1.0))
+                release_second.set()
+                thread.join(timeout=1.0)
+
+        self.assertFalse(thread.is_alive())
+
+    def test_router_request_lease_yields_matching_identity_without_manager_lock(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        pair = router_pair_for_engine_key("PaddleOCR VL")
+        self.assertIsNotNone(pair)
+        manager._router_spec = SimpleNamespace(pair=pair)
+        manager._router_pair = pair
+        lease_active = False
+
+        @contextmanager
+        def router_lease(*, pair, model_alias):
+            nonlocal lease_active
+            self.assertEqual(pair, manager._router_spec.pair)
+            self.assertEqual(model_alias, DEFAULT_GEMMA_ROUTER_MODEL)
+            lease_active = True
+            try:
+                yield
+            finally:
+                lease_active = False
+
+        manager._router_coordinator = SimpleNamespace(
+            current_pair_for_gemma=mock.Mock(return_value=pair),
+            snapshot=mock.Mock(
+                return_value=SimpleNamespace(
+                    fingerprint="router-fingerprint",
+                    model_generation=3,
+                )
+            ),
+            inference_lease=mock.Mock(side_effect=router_lease),
+        )
+        settings = _DummyGemmaSettingsPage(
+            api_url=pair.gemma_endpoint,
+            model=DEFAULT_GEMMA_ROUTER_MODEL,
+        )
+        self.assertIsNone(manager.get_managed_runtime_instance_identity(settings))
+        acquired = threading.Event()
+
+        def acquire_manager_lock() -> None:
+            with manager._lock:
+                acquired.set()
+
+        with manager.router_inference_lease(
+            settings,
+            expected_api_base_url=pair.gemma_endpoint,
+            expected_model=DEFAULT_GEMMA_ROUTER_MODEL,
+        ) as identity:
+            self.assertTrue(lease_active)
+            self.assertTrue(identity["managed"])
+            self.assertEqual(identity["router_fingerprint"], "router-fingerprint")
+            thread = threading.Thread(target=acquire_manager_lock)
+            thread.start()
+            self.assertTrue(acquired.wait(1.0))
+            thread.join(timeout=1.0)
+
+        with self.assertRaisesRegex(
+            LocalServiceSetupError,
+            "route changed before request dispatch",
+        ):
+            with manager.router_inference_lease(
+                settings,
+                expected_api_base_url=pair.gemma_endpoint,
+                expected_model="wrong-model.gguf",
+            ):
+                self.fail("mismatched managed route must not yield")
+
+    def test_router_managed_inference_uses_manager_lifecycle_reader(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        pair = router_pair_for_engine_key("PaddleOCR VL")
+        self.assertIsNotNone(pair)
+        manager._router_spec = SimpleNamespace(pair=pair)
+        manager._router_pair = pair
+        settings = _DummyGemmaSettingsPage(
+            api_url=pair.gemma_endpoint,
+            model=DEFAULT_GEMMA_ROUTER_MODEL,
+        )
+
+        @contextmanager
+        def router_lease(*, pair, model_alias):
+            self.assertEqual(manager._managed_inference_count, 1)
+            yield
+
+        manager._router_coordinator = SimpleNamespace(
+            current_pair_for_gemma=mock.Mock(return_value=pair),
+            snapshot=mock.Mock(
+                return_value=SimpleNamespace(
+                    fingerprint="router-fingerprint",
+                    model_generation=3,
+                )
+            ),
+            inference_lease=mock.Mock(side_effect=router_lease),
+        )
+
+        with manager.router_inference_lease(settings) as identity:
+            self.assertTrue(identity["router"])
+            self.assertEqual(manager._managed_inference_count, 1)
+
+        self.assertEqual(manager._managed_inference_count, 0)
+
+    def test_standalone_managed_inference_lease_blocks_shutdown(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        manager._managed_active = True
+        manager._active_contract = _runtime_contract()
+        settings = _DummyGemmaSettingsPage(
+            api_url="http://127.0.0.1:18080/v1",
+        )
+        shutdown_started = threading.Event()
+        container_stop_entered = threading.Event()
+        shutdown_finished = threading.Event()
+
+        def shutdown() -> None:
+            shutdown_started.set()
+            manager.shutdown()
+            shutdown_finished.set()
+
+        with (
+            mock.patch.object(
+                manager,
+                "_load_runtime_contract",
+                return_value=manager._active_contract,
+            ),
+            mock.patch.object(
+                manager,
+                "_stop_managed_container",
+                side_effect=container_stop_entered.set,
+            ),
+        ):
+            with manager.router_inference_lease(
+                settings,
+                expected_api_base_url="http://127.0.0.1:18080/v1",
+                expected_model="gemma-test.gguf",
+            ) as identity:
+                self.assertTrue(identity["managed"])
+                thread = threading.Thread(target=shutdown)
+                thread.start()
+                self.assertTrue(shutdown_started.wait(1.0))
+                self.assertFalse(container_stop_entered.wait(0.05))
+                self.assertTrue(manager._managed_active)
+
+            thread.join(timeout=1.0)
+
+        self.assertFalse(thread.is_alive())
+        self.assertTrue(container_stop_entered.is_set())
+        self.assertTrue(shutdown_finished.is_set())
+        self.assertFalse(manager._managed_active)
+
     def test_unmanaged_endpoint_has_no_unverifiable_result_cache_identity(self) -> None:
         manager = LocalGemmaRuntimeManager()
         settings = _DummyGemmaSettingsPage()
 
         with mock.patch.object(manager, "_load_runtime_contract") as load_contract:
             identity = manager.get_translation_cache_identity(settings)
+            instance_identity = manager.get_managed_runtime_instance_identity(settings)
 
         self.assertIsNone(identity)
+        self.assertIsNone(instance_identity)
         load_contract.assert_not_called()
 
     def test_load_contract_rejects_model_paths_before_docker_probe(self) -> None:
