@@ -15,6 +15,8 @@ PNG 인코딩)를 전용 단일 스레드에 숨기기 위해 분리한 모듈�
 from __future__ import annotations
 
 import copy
+import os
+import tempfile
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -529,7 +531,26 @@ def run_render_job(job: RenderJobInput) -> RenderJobResult:
     renderer.add_state_to_image(viewer_state)
     final_rgb = renderer.render_to_image()
     _check_cancelled(job.is_cancelled)
-    final_output_path = write_image_with_format(job.output_path, final_rgb, job.output_format)
+    output_dir = os.path.dirname(job.output_path) or "."
+    os.makedirs(output_dir, exist_ok=True)
+    output_name = os.path.basename(job.output_path)
+    output_extension = os.path.splitext(output_name)[1]
+    descriptor, staged_output_path = tempfile.mkstemp(
+        prefix=".render-",
+        suffix=output_extension,
+        dir=output_dir,
+    )
+    os.close(descriptor)
+    try:
+        write_image_with_format(staged_output_path, final_rgb, job.output_format)
+        _check_cancelled(job.is_cancelled)
+        os.replace(staged_output_path, job.output_path)
+    finally:
+        try:
+            os.unlink(staged_output_path)
+        except FileNotFoundError:
+            pass
+    final_output_path = job.output_path
 
     return RenderJobResult(
         viewer_state=viewer_state,
