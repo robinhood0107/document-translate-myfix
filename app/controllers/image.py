@@ -598,6 +598,7 @@ class ImageStateController:
         self.main.project_file = None
         self.main.project_kind = PROJECT_KIND_SINGLE
         self.main.project_glossary = []
+        self.main.project_tool_selections = None
         set_project_glossary = getattr(
             self.main.settings_page,
             "set_project_glossary_settings",
@@ -612,6 +613,20 @@ class ImageStateController:
         )
         if callable(enable_project_glossary):
             enable_project_glossary(True)
+        set_project_tool_selections = getattr(
+            self.main.settings_page,
+            "set_project_tool_selections",
+            None,
+        )
+        if callable(set_project_tool_selections):
+            set_project_tool_selections(None)
+        enable_project_tool_selection = getattr(
+            self.main.settings_page,
+            "set_project_tool_selection_editor_enabled",
+            None,
+        )
+        if callable(enable_project_tool_selection):
+            enable_project_tool_selection(False)
         self.main.project_output_preferences = default_project_output_preferences()
         self.main.clear_automatic_output_metric_cache()
         try:

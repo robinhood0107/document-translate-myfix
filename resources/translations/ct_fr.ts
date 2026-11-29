@@ -2545,6 +2545,22 @@ This folder is separate from Auto-Recover snapshots.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Project Tool Selections</source>
+        <translation>Sélection des outils du projet</translation>
+    </message>
+    <message>
+        <source>Project OCR and translator overrides are used only for non-webtoon Stage-Batched batch runs. Manual, Legacy, and webtoon runs use global settings.</source>
+        <translation>Les choix OCR et traducteur du projet s&apos;appliquent uniquement aux traitements par lots Stage-Batched hors webtoon. Les modes manuel, Legacy et webtoon utilisent les paramètres globaux.</translation>
+    </message>
+    <message>
+        <source>Text Recognition</source>
+        <translation>Reconnaissance de texte</translation>
+    </message>
+    <message>
+        <source>Translator</source>
+        <translation>Traducteur</translation>
+    </message>
+    <message>
         <source>Project Glossary</source>
         <translation>Glossaire du projet</translation>
     </message>
@@ -2567,6 +2583,18 @@ This folder is separate from Auto-Recover snapshots.</source>
     <message>
         <source>Delete</source>
         <translation>Supprimer</translation>
+    </message>
+    <message>
+        <source>Use global setting: %1</source>
+        <translation>Utiliser le paramètre global : %1</translation>
+    </message>
+    <message>
+        <source>Eligible for non-webtoon Stage-Batched batch runs.</source>
+        <translation>Disponible pour les traitements par lots Stage-Batched hors webtoon.</translation>
+    </message>
+    <message>
+        <source>Inactive: current mode uses global settings.</source>
+        <translation>Inactif : le mode actuel utilise les paramètres globaux.</translation>
     </message>
     <message>
         <source>Open a series item to edit its project glossary.</source>

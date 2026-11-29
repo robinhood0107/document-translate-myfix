@@ -581,6 +581,20 @@ class SettingsPage(QtWidgets.QWidget):
         self._loading_settings = False
         # `load_settings` 밖에서 위젯을 채우는 구간의 깊이. 시작 시퀀스가 대표적이다.
         self._external_load_depth = 0
+        self.ui.project_page.set_tool_selection_options(
+            self.get_project_tool_selection_options()
+        )
+        self._sync_project_tool_global_labels()
+        if self.main_window is not None and not hasattr(
+            self.main_window, "project_tool_selections"
+        ):
+            self.main_window.project_tool_selections = None
+        self.set_project_tool_selections(
+            getattr(self.main_window, "project_tool_selections", None)
+        )
+        self.set_project_tool_selection_editor_enabled(
+            bool(getattr(self.main_window, "project_file", None))
+        )
         self._is_background_check = False
         self._current_language = None
         self._settings_save_timer = QTimer(self)
@@ -629,11 +643,133 @@ class SettingsPage(QtWidgets.QWidget):
         self.ui.project_page.glossary_changed.connect(
             self._on_project_glossary_changed
         )
+        self.ui.project_page.tool_selections_changed.connect(
+            self._on_project_tool_selections_changed
+        )
         self.ui.notifications_page.changed.connect(self._save_settings_if_not_loading)
         self.ui.series_page.changed.connect(self._save_settings_if_not_loading)
         self.ui.notifications_page.test_requested.connect(self.play_test_completion_sound)
         self.ui.notifications_page.test_ntfy_requested.connect(self.play_test_ntfy_notification)
         self._connect_live_save_signals()
+        self.ui.workflow_mode_combo.currentIndexChanged.connect(
+            self._sync_project_tool_selection_status
+        )
+        webtoon_toggle = getattr(self.main_window, "webtoon_toggle", None)
+        webtoon_toggled = getattr(webtoon_toggle, "toggled", None)
+        if webtoon_toggled is not None:
+            webtoon_toggled.connect(self._schedule_project_tool_selection_status)
+        for name in ("manual_radio", "automatic_radio"):
+            radio = getattr(self.main_window, name, None)
+            toggled = getattr(radio, "toggled", None)
+            if toggled is not None:
+                toggled.connect(self._sync_project_tool_selection_status)
+        self._sync_project_tool_selection_status()
+        for tool in ("translator", "ocr"):
+            self._tool_combo(tool).currentIndexChanged.connect(
+                self._sync_project_tool_global_labels
+            )
+
+    def _tool_combo(self, tool_type: str):
+        return {
+            "translator": self.ui.translator_combo,
+            "ocr": self.ui.ocr_combo,
+        }[tool_type]
+
+    def get_project_tool_selection_options(self) -> dict[str, list[tuple[str, str]]]:
+        options = {}
+        for tool in ("translator", "ocr"):
+            combo = self._tool_combo(tool)
+            choices = []
+            seen_values = set()
+            for index in range(combo.count()):
+                label = combo.itemText(index)
+                raw = combo.itemData(index)
+                value = (
+                    self._normalize_ocr_mode_value(raw or label)
+                    if tool == "ocr"
+                    else str(raw or self.ui.value_mappings.get(label, label)).strip()
+                )
+                if value and value not in seen_values:
+                    choices.append((value, label))
+                    seen_values.add(value)
+            options[tool] = choices
+        return options
+
+    def _sync_project_tool_global_labels(self, *_args) -> None:
+        page = self.ui.project_page
+        for tool in ("ocr", "translator"):
+            page.set_global_tool_selection_label(
+                tool,
+                self.get_tool_display_text(tool),
+            )
+
+    def normalize_project_tool_selections(self, selections) -> dict[str, str] | None:
+        if selections is None:
+            return None
+        if not isinstance(selections, dict):
+            raise ValueError("Invalid project tool selections.")
+        allowed = {
+            tool: {value for value, _label in choices}
+            for tool, choices in self.get_project_tool_selection_options().items()
+        }
+        if not set(selections) <= set(allowed) or any(
+            type(value) is not str or value not in allowed[tool]
+            for tool, value in selections.items()
+        ):
+            raise ValueError("Invalid project tool selections.")
+        return dict(selections) or None
+
+    def get_project_tool_selections(self) -> dict[str, str] | None:
+        if self.main_window is None:
+            return None
+        return self.normalize_project_tool_selections(
+            getattr(self.main_window, "project_tool_selections", None)
+        )
+
+    def set_project_tool_selections(self, selections) -> None:
+        normalized = self.normalize_project_tool_selections(selections)
+        self.ui.project_page.set_project_tool_selections(normalized)
+        if self.main_window is not None:
+            self.main_window.project_tool_selections = normalized
+
+    def set_project_tool_selection_editor_enabled(self, enabled: bool) -> None:
+        self.ui.project_page.set_tool_selection_editor_enabled(enabled)
+        self._sync_project_tool_selection_status()
+
+    def _schedule_project_tool_selection_status(self, *_args) -> None:
+        QTimer.singleShot(0, self._sync_project_tool_selection_status)
+
+    def _sync_project_tool_selection_status(self, *_args) -> None:
+        page = self.ui.project_page
+        manual_radio = getattr(self.main_window, "manual_radio", None)
+        manual_mode = bool(
+            callable(getattr(manual_radio, "isChecked", None))
+            and manual_radio.isChecked()
+        )
+        active = not (
+            not page._tool_selection_editor_enabled
+            or self.main_window is None
+            or bool(getattr(self.main_window, "webtoon_mode", False))
+            or manual_mode
+            or self.get_workflow_mode() != STAGE_BATCHED_WORKFLOW_MODE
+        )
+        page.set_tool_selection_status(active)
+
+    def _on_project_tool_selections_changed(self) -> None:
+        if self.main_window is None or not (
+            getattr(self.main_window, "project_file", None)
+            or getattr(self.main_window, "image_files", None)
+        ):
+            return
+        selections = self.normalize_project_tool_selections(
+            self.ui.project_page.project_tool_selections()
+        )
+        if getattr(self.main_window, "project_tool_selections", None) == selections:
+            return
+        self.main_window.project_tool_selections = selections
+        mark_dirty = getattr(self.main_window, "mark_project_dirty", None)
+        if callable(mark_dirty):
+            mark_dirty()
 
     @property
     def _suppress_live_save(self) -> bool:

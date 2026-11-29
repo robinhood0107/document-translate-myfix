@@ -22,8 +22,16 @@ from PySide6 import QtWidgets
 import controller as controller_module
 from controller import ComicTranslate
 from app.controllers.task_runner import TaskRunnerController
+from app.controllers.projects import ProjectController
+from app.projects.project_types import PROJECT_KIND_SERIES
+from app.projects.project_state_v2 import (
+    close_cached_connection,
+    load_state_from_proj_file_v2,
+    save_state_to_proj_file_v2,
+)
 from app.ui.pipeline_status_panel import PipelineStatusPanel
 from modules.ocr.factory import OCRFactory
+from modules.ocr.selection import LEGACY_PAGE_WORKFLOW_MODE, STAGE_BATCHED_WORKFLOW_MODE
 from modules.ocr.local_runtime import LocalOCRRuntimeManager
 from modules.ocr.paddle_crop.engine import PaddleOCRVLEngine
 from modules.rendering.render import TextRenderingSettings
@@ -52,6 +60,7 @@ class _Settings:
             "inpainter": "lama_large_512px",
         }
         self.workflow_mode = "stage_batched_pipeline"
+        self.project_tool_selections = None
         self.use_gpu = False
         self.llm = {"extra_context": "opening context", "image_input_enabled": False}
         self.export = {"export_translated_text": True, "automatic_output_target": "images"}
@@ -78,10 +87,33 @@ class _Settings:
         self.ui = SimpleNamespace(
             tr=lambda text: text,
             value_mappings={},
+            extra_context=SimpleNamespace(setPlainText=mock.Mock()),
         )
 
     def get_tool_selection(self, name):
         return self.tools[name]
+
+    def get_project_tool_selections(self):
+        return self.project_tool_selections
+
+    def normalize_project_tool_selections(self, selections):
+        allowed = {
+            "ocr": {"paddleocr_vl", "hunyuanocr"},
+            "translator": {"Custom Local Server(Gemma)", "GPT-4.1"},
+        }
+        if selections is None:
+            return None
+        if not isinstance(selections, dict) or not set(selections) <= set(allowed):
+            raise ValueError("Invalid project tool selections.")
+        if any(value not in allowed[tool] for tool, value in selections.items()):
+            raise ValueError("Invalid project tool selections.")
+        return dict(selections) or None
+
+    def set_project_tool_selections(self, selections):
+        self.project_tool_selections = self.normalize_project_tool_selections(selections)
+
+    def set_project_tool_selection_editor_enabled(self, _enabled):
+        return None
 
     def get_workflow_mode(self):
         return self.workflow_mode
@@ -797,15 +829,160 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
                 ]
             )
 
+    def test_project_tool_choices_override_only_the_active_batch_snapshot(self):
+        settings = _Settings()
+        main, _states = self._main(settings)
+        main.project_file = "synthetic-project.ctpr"
+        settings.tools["translator"] = "GPT-4.1"
+        settings.project_tool_selections = {
+            "ocr": "hunyuanocr",
+            "translator": "Custom Local Server(Gemma)",
+        }
+        processor = object.__new__(StageBatchedProcessor)
+        processor.main_page = main
+
+        snapshot, token = processor.reserve_execution_settings(["synthetic-page-a"])
+
+        self.assertEqual(snapshot.settings_page.get_tool_selection("ocr"), "hunyuanocr")
+        self.assertEqual(
+            snapshot.settings_page.get_tool_selection("translator"),
+            "Custom Local Server(Gemma)",
+        )
+        self.assertEqual(snapshot.settings_page.get_tool_selection("detector"), "RT-DETR-v2")
+        self.assertEqual(
+            snapshot.settings_page.get_tool_selection("inpainter"),
+            "lama_large_512px",
+        )
+        self.assertEqual(settings.tools["translator"], "GPT-4.1")
+        self.assertEqual(snapshot.report_identity["stage_configuration_sha256"].keys(), {
+            "detect", "ocr", "translate", "inpaint", "render", "output",
+        })
+
+        settings.project_tool_selections = None
+        main.project_file = None
+        self.assertEqual(
+            snapshot.settings_page.get_tool_selection("translator"),
+            "Custom Local Server(Gemma)",
+        )
+        processor.release_execution_reservation(token)
+
+        settings.project_tool_selections = {
+            "ocr": "hunyuanocr",
+            "translator": "GPT-4.1",
+        }
+        main.project_file = "synthetic-legacy-project.ctpr"
+        settings.project_tool_selections = None
+        fallback = processor.capture_execution_settings(["synthetic-page-a"])
+        self.assertEqual(
+            fallback.settings_page.get_tool_selection("translator"),
+            "GPT-4.1",
+        )
+        self.assertNotEqual(
+            snapshot.report_identity["stage_configuration_sha256"]["translate"],
+            fallback.report_identity["stage_configuration_sha256"]["translate"],
+        )
+
+        main.project_kind = PROJECT_KIND_SERIES
+        main.series_ctrl = SimpleNamespace(is_child_project_active=lambda: False)
+        settings.project_tool_selections = {
+            "translator": "Custom Local Server(Gemma)"
+        }
+        board = processor.capture_execution_settings(["synthetic-page-a"])
+        self.assertEqual(
+            board.settings_page.get_tool_selection("translator"),
+            "GPT-4.1",
+        )
+        main.series_ctrl.is_child_project_active = lambda: True
+        child = processor.capture_execution_settings(["synthetic-page-a"])
+        self.assertEqual(
+            child.settings_page.get_tool_selection("translator"),
+            "Custom Local Server(Gemma)",
+        )
+
+    def test_legacy_and_webtoon_batch_ingress_keep_global_tool_choices(self):
+        settings = _Settings()
+        settings.tools["ocr"] = "hunyuanocr"
+        settings.tools["translator"] = "GPT-4.1"
+        settings.workflow_mode = LEGACY_PAGE_WORKFLOW_MODE
+        settings.project_tool_selections = {
+            "ocr": "paddleocr_vl",
+            "translator": "Custom Local Server(Gemma)",
+        }
+        controller, processor, _states, _refresh_active = self._batch_controller_harness()
+        controller.settings_page = settings
+        controller.project_file = "synthetic-project.ctpr"
+        controller.project_tool_selections = dict(settings.project_tool_selections)
+
+        routes = []
+        pipeline = ComicTranslatePipeline.__new__(ComicTranslatePipeline)
+        pipeline.main_page = controller
+        pipeline.stage_batched_processor = processor
+        pipeline.batch_processor = SimpleNamespace(
+            batch_process=lambda paths: routes.append(
+                ("legacy", list(paths), settings.get_tool_selection("ocr"))
+            )
+        )
+        pipeline.webtoon_batch_processor = SimpleNamespace(
+            webtoon_batch_process=lambda paths: routes.append(
+                ("webtoon", list(paths), settings.get_tool_selection("ocr"))
+            )
+        )
+        controller.pipeline = pipeline
+        processor.reserve_execution_settings = mock.Mock(
+            side_effect=AssertionError("inactive routes must not capture project overrides")
+        )
+        controller.run_threaded = lambda process, *_args, **_kwargs: process()
+
+        with mock.patch(
+            "pipeline.main_pipeline.assert_selected_windows_models_installed"
+        ):
+            self.assertTrue(
+                controller._start_batch_process_for_paths(["synthetic-page-a"])
+            )
+            self.assertEqual(
+                routes[-1],
+                ("legacy", ["synthetic-page-a"], "hunyuanocr"),
+            )
+            self.assertIsNotNone(controller._active_batch_callback_token)
+            controller._batch_active = False
+            controller._active_batch_callback_token = None
+
+            controller.webtoon_mode = True
+            settings.workflow_mode = STAGE_BATCHED_WORKFLOW_MODE
+            self.assertTrue(
+                controller._start_batch_process_for_paths(["synthetic-page-a"])
+            )
+            self.assertEqual(
+                routes[-1],
+                ("webtoon", ["synthetic-page-a"], "hunyuanocr"),
+            )
+
+        processor.reserve_execution_settings.assert_not_called()
+        self.assertEqual(
+            settings.project_tool_selections,
+            {
+                "ocr": "paddleocr_vl",
+                "translator": "Custom Local Server(Gemma)",
+            },
+        )
+
     def test_controller_ingress_runs_a_frozen_stage_ocr_trace(self):
         settings = _Settings()
         settings.export["resolved_automatic_output_target"] = "individual_images"
+        settings.tools["ocr"] = "hunyuanocr"
+        settings.tools["translator"] = "GPT-4.1"
+        settings.project_tool_selections = {
+            "ocr": "paddleocr_vl",
+            "translator": "Custom Local Server(Gemma)",
+        }
         controller = ComicTranslate.__new__(ComicTranslate)
         main, states = self._main(settings)
         controller.__dict__.update(vars(main))
+        controller.project_file = "synthetic-project.ctpr"
         with tempfile.TemporaryDirectory() as temp_dir:
             image_path = str(Path(temp_dir) / "synthetic-page-a.png")
             Image.new("RGB", (16, 16), (240, 240, 240)).save(image_path)
+            synthetic_image_path = image_path
             state = {
                 "source_lang": "Japanese",
                 "target_lang": "Korean",
@@ -826,7 +1003,7 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
                 },
             )
             controller.image_ctrl.load_image = lambda _path: np.asarray(
-                Image.open(image_path).convert("RGB")
+                Image.open(synthetic_image_path).convert("RGB")
             )
 
             def reset_summary(path, *, run_type):
@@ -869,10 +1046,57 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
             controller.export_source_by_path = {}
             reports = []
             controller.batch_report_ctrl = SimpleNamespace(
+                export_latest_report_for_project=lambda: None,
+                import_latest_report_from_project=lambda *_args, **_kwargs: None,
                 register_pipeline_run_report=lambda report: reports.append(report) or True,
                 register_batch_telemetry=mock.Mock(return_value=True),
                 register_preflight_warning=mock.Mock(),
                 refresh_action_buttons=mock.Mock(),
+            )
+            controller.curr_img_idx = 0
+            controller.current_history_index = {}
+            controller.displayed_images = {image_path}
+            controller.loaded_images = [image_path]
+            controller.image_data = {}
+            controller.in_memory_history = {}
+            controller.image_history = {}
+            controller.image_patches = {}
+            controller.image_viewer = SimpleNamespace(webtoon_view_state={})
+            controller.webtoon_mode = False
+            controller.project_output_preferences = {}
+            controller.project_tool_selections = {
+                "ocr": "paddleocr_vl",
+                "translator": "Custom Local Server(Gemma)",
+            }
+            project_path = str(Path(temp_dir) / "synthetic-project.ctpr")
+            controller.project_file = project_path
+            controller.project_kind = "single"
+            save_state_to_proj_file_v2(controller, project_path)
+            close_cached_connection(project_path)
+            load_state_from_proj_file_v2(controller, project_path)
+            close_cached_connection(project_path)
+            states = controller.image_states
+            image_path = controller.image_files[0]
+            state = states[image_path]
+            settings.project_tool_selections = None
+            controller.image_ctrl.ensure_page_state = lambda path: states.setdefault(
+                path,
+                {
+                    "source_lang": "Japanese",
+                    "target_lang": "Korean",
+                    "blk_list": [],
+                    "viewer_state": {},
+                },
+            )
+            project_controller = ProjectController.__new__(ProjectController)
+            project_controller.main = controller
+            project_controller.load_state_to_ui("")
+            self.assertEqual(
+                settings.project_tool_selections,
+                {
+                    "ocr": "paddleocr_vl",
+                    "translator": "Custom Local Server(Gemma)",
+                },
             )
             controller.is_current_task_cancelled = lambda: False
             controller.render_settings = lambda: TextRenderingSettings(
@@ -1008,7 +1232,9 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
                 _finished,
                 _discarded_callback=None,
             ):
-                settings.tools["ocr"] = "HunyuanOCR"
+                settings.tools["ocr"] = "PaddleOCR VL Spotting"
+                settings.tools["translator"] = "Gemini-2.5-Pro"
+                settings.project_tool_selections = None
                 settings.tools["detector"] = "late-detector"
                 settings.workflow_mode = "legacy_pipeline"
                 settings.use_gpu = True
@@ -1061,13 +1287,17 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
 
             self.assertEqual(len(captured), 1)
             self.assertEqual(captured[0].page_languages[image_path], ("Japanese", "Korean"))
-            self.assertEqual(installed, [("PaddleOCR VL", "Japanese")])
-            self.assertEqual(detected_with, [("PaddleOCR VL", "RT-DETR-v2", (16, 16, 3))])
+            self.assertEqual(installed, [("paddleocr_vl", "Japanese")])
+            self.assertEqual(detected_with, [("paddleocr_vl", "RT-DETR-v2", (16, 16, 3))])
+            self.assertEqual(
+                captured[0].settings_page.get_tool_selection("translator"),
+                "Custom Local Server(Gemma)",
+            )
             self.assertEqual(
                 requests,
                 [
                     {
-                        "mode": "PaddleOCR VL",
+                        "mode": "paddleocr_vl",
                         "max_new_tokens": 128,
                         "source_code": "ja",
                         "shape": (16, 16, 3),
@@ -1077,8 +1307,9 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
             self.assertEqual(state["source_lang"], "Japanese")
             self.assertEqual(state["target_lang"], "Korean")
             self.assertEqual(state["processing_summary"]["device"], "cpu")
-            self.assertEqual(state["processing_summary"]["ocr_key"], "PaddleOCR VL")
-            self.assertEqual(settings.tools["ocr"], "HunyuanOCR")
+            self.assertEqual(state["processing_summary"]["ocr_key"], "paddleocr_vl")
+            self.assertEqual(settings.tools["ocr"], "PaddleOCR VL Spotting")
+            self.assertIsNone(settings.project_tool_selections)
             self.assertEqual(len(reports), 1)
             report_identity = reports[0]["execution_settings_identity"]
             self.assertEqual(report_identity["identity_sha256"], captured[0].identity_sha256)

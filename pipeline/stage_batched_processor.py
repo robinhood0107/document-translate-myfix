@@ -24,6 +24,7 @@ from PIL import Image, UnidentifiedImageError
 from PySide6.QtCore import QCoreApplication
 
 from app.path_materialization import ensure_path_materialized
+from app.projects.project_types import PROJECT_KIND_SERIES
 from app.projects.stage_checkpoints import (
     apply_translation_checkpoint,
     build_detection_fingerprint,
@@ -793,6 +794,36 @@ class StageBatchedProcessor(BatchProcessor):
             name: settings.get_tool_selection(name)
             for name in ("ocr", "translator", "detector", "inpainter")
         }
+        project_tools_active = bool(
+            getattr(main, "project_file", None)
+            or getattr(main, "image_files", None)
+        )
+        if getattr(main, "project_kind", None) == PROJECT_KIND_SERIES:
+            series_controller = getattr(main, "series_ctrl", None)
+            is_child_active = getattr(
+                series_controller,
+                "is_child_project_active",
+                None,
+            )
+            project_tools_active = bool(
+                callable(is_child_active) and is_child_active()
+            )
+        get_project_tools = getattr(settings, "get_project_tool_selections", None)
+        project_tools = get_project_tools() if project_tools_active and callable(
+            get_project_tools
+        ) else None
+        if project_tools is not None:
+            if not isinstance(project_tools, dict) or not set(project_tools) <= {
+                "ocr",
+                "translator",
+            }:
+                raise ValueError("Invalid project tool selections.")
+            if any(
+                type(value) is not str or not value
+                for value in project_tools.values()
+            ):
+                raise ValueError("Invalid project tool selections.")
+            tools.update(project_tools)
         workflow_mode = settings.get_workflow_mode()
         first_source = next(iter(page_languages.values()))[0] if page_languages else main.s_combo.currentText()
         first_source_english = language_mapping.get(first_source, first_source)
