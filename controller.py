@@ -3732,3 +3732,9 @@ class ComicTranslate(ComicTranslateUI):
                 translation_memory_store.close()
         except Exception:
             pass
+        try:
+            ocr_cache = getattr(self, "paddleocr_persistent_result_cache", None)
+            if ocr_cache is not None:
+                ocr_cache.close()
+        except Exception:
+            pass
