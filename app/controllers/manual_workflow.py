@@ -267,13 +267,42 @@ class ManualWorkflowController:
         do_multiselected = len(selected_paths) > 1 and not single_block
         source_languages = {self.main.s_combo.currentText()}
         if do_multiselected:
-            source_languages = set()
+            current_file = self._current_file_path()
             source_lang_fallback = self.main.s_combo.currentText()
+            webtoon_mode = getattr(self.main, "webtoon_mode", False)
+            source_languages = set()
+            webtoon_paths_with_blocks: set[str] | None = None
+            if webtoon_mode:
+                manager = getattr(self.main.image_viewer, "webtoon_manager", None)
+                scene_item_manager = (
+                    getattr(manager, "scene_item_manager", None)
+                    if manager is not None
+                    else None
+                )
+                if scene_item_manager is not None:
+                    page_paths = manager.image_loader.image_file_paths
+                    webtoon_paths_with_blocks = {
+                        page_paths[page_index]
+                        for page_index in scene_item_manager.get_post_save_text_block_page_indices()
+                        if 0 <= page_index < len(page_paths)
+                    }
             for file_path in selected_paths:
                 state = self.main.image_states.get(file_path, {})
-                if state.get("blk_list", []):
+                if webtoon_paths_with_blocks is not None:
+                    has_blocks = file_path in webtoon_paths_with_blocks
+                    source_lang = state.get("source_lang", source_lang_fallback)
+                elif webtoon_mode:
+                    has_blocks = bool(state.get("blk_list", []))
+                    source_lang = state.get("source_lang", source_lang_fallback)
+                elif file_path == current_file:
+                    has_blocks = bool(self.main.blk_list)
+                    source_lang = source_lang_fallback
+                else:
+                    has_blocks = bool(state.get("blk_list", []))
+                    source_lang = state.get("source_lang", source_lang_fallback)
+                if has_blocks:
                     source_languages.add(
-                        state.get("source_lang", source_lang_fallback)
+                        source_lang
                     )
         try:
             for source_lang in source_languages:

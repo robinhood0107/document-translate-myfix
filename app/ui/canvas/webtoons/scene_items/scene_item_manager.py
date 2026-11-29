@@ -99,6 +99,36 @@ class SceneItemManager:
         self.text_item_manager.unload_text_items(page_idx, page_y, page_bottom, file_path)
         self.brush_stroke_manager.unload_brush_strokes(page_idx, page_y, page_bottom, file_path)
         self.patch_manager.unload_patches(page_idx)
+
+    def _get_unloaded_text_blocks(self):
+        blocks = []
+        for page_idx, file_path in enumerate(self.image_loader.image_file_paths):
+            if not self.image_loader.is_page_loaded(page_idx):
+                blocks.extend(
+                    (blk, page_idx)
+                    for blk in self.main_controller.image_states.get(file_path, {}).get('blk_list', [])
+                )
+        return blocks
+
+    def get_post_save_text_block_page_indices(self):
+        page_indices = {
+            page_idx
+            for blk in self.main_controller.blk_list
+            for page_idx, _ in self.text_block_manager.get_text_block_page_allocations(blk)
+        }
+        processed_blocks = set()
+        for blk, original_page_idx in self._get_unloaded_text_blocks():
+            if id(blk) in processed_blocks:
+                continue
+            processed_blocks.add(id(blk))
+            page_indices.update(
+                page_idx
+                for page_idx, _ in self.text_block_manager.get_text_block_page_allocations(
+                    blk,
+                    original_page_idx,
+                )
+            )
+        return page_indices
     
     def save_all_scene_items_to_states(self):
         """
@@ -123,7 +153,7 @@ class SceneItemManager:
         # Collect all existing items from image_states to be redistributed
         all_existing_rects = []
         all_existing_brush_strokes = []
-        all_existing_blk_list = []
+        all_existing_blk_list = self._get_unloaded_text_blocks()
         existing_text_items_by_page = {}
         
         for page_idx in range(len(self.image_loader.image_file_paths)):
@@ -139,7 +169,6 @@ class SceneItemManager:
             if not self.image_loader.is_page_loaded(page_idx):   
                 for rect in viewer_state.get('rectangles', []): all_existing_rects.append((rect, page_idx))
                 for stroke in state.get('brush_strokes', []): all_existing_brush_strokes.append((stroke, page_idx))
-                for blk in state.get('blk_list', []): all_existing_blk_list.append((blk, page_idx))
                 existing_text_items_by_page[page_idx] = viewer_state.get('text_items_state', [])
             
             # Clear existing items, they will be repopulated after clipping and redistribution
