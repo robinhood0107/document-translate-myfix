@@ -6,7 +6,6 @@ from typing import Any
 import cv2
 import imkit as imk
 import numpy as np
-from PySide6.QtGui import QColor
 
 from modules.masking import (
     CTDRefiner,
@@ -24,6 +23,7 @@ from modules.utils.mask_inpaint_mode import (
     normalize_mask_inpaint_mode,
 )
 from modules.utils.mask_roi import resolve_block_ctd_roi, resolve_inpaint_text_xyxy
+from modules.utils.render_style_policy import get_smart_text_color as get_smart_text_color
 
 MASK_POLICY_VERSION = "ctd_lama_mask_policy_v3"
 MASK_DECISION_ACCEPTED = "accepted"
@@ -44,18 +44,6 @@ def rgba2hex(rgba_list):
 def encode_image_array(img_array: np.ndarray):
     img_bytes = imk.encode_image(img_array, ".png")
     return base64.b64encode(img_bytes).decode("utf-8")
-
-
-def get_smart_text_color(detected_rgb: tuple, setting_color: QColor) -> QColor:
-    if not detected_rgb:
-        return setting_color
-    try:
-        detected_color = QColor(*detected_rgb)
-        if not detected_color.isValid():
-            return setting_color
-        return detected_color
-    except Exception:
-        return setting_color
 
 
 def _legacy_details(
