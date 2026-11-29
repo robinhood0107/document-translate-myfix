@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -9,11 +10,19 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtTest, QtWidgets
 
 from app.ui.settings.settings_page import SettingsPage
-from modules.ocr.selection import LEGACY_PAGE_WORKFLOW_MODE, STAGE_BATCHED_WORKFLOW_MODE
+from modules.ocr.selection import (
+    LEGACY_PAGE_WORKFLOW_MODE,
+    OCR_MODE_PADDLE_VL,
+    OCR_MODE_PADDLE_VL_SPOTTING,
+    STAGE_BATCHED_WORKFLOW_MODE,
+)
 from modules.translation.translation_memory import TranslationMemoryStore
+from modules.utils import windows_installation
+from modules.utils.download import application_model_profile
+from scripts.windows_install_state import CORE_MANAGED_RUNTIMES, FULL_MANAGED_RUNTIMES
 
 
 class _Signal:
@@ -222,6 +231,125 @@ class SettingsToolsRuntimeTests(unittest.TestCase):
             translator_combo.itemText(0),
             "Use global setting: GPT-4.1",
         )
+
+    def test_spotting_selection_requires_its_windows_install_seal(self) -> None:
+        spotting = OCR_MODE_PADDLE_VL_SPOTTING
+        crop = OCR_MODE_PADDLE_VL
+        spotting_runtime = "PaddleOCR-VL-Spotting-llama.cpp"
+        root = Path(self._temp_dir.name)
+        state_dir = root / ".comic-bootstrap"
+        state_dir.mkdir()
+        settings = QtCore.QSettings(str(root / "spotting.ini"), QtCore.QSettings.Format.IniFormat)
+        store = mock.Mock()
+        store.list_tm_entries.return_value = []
+        store.stats.return_value = {"disabled": True, "disabled_reason": "synthetic"}
+        cases = (
+            ("core", "cuda12", "core", "setup_full.bat"),
+            ("missing_runtime", "cuda13", "full", "setup_full_cuda13.bat"),
+            ("missing_core_model", "cuda13", "full", "setup_full_cuda13.bat"),
+            ("ready", "cuda13", "full", None),
+            ("unmanaged", "", "core", None),
+        )
+        for name, runtime, tier, setup_bat in cases:
+            with self.subTest(state=name):
+                models = sorted(model.value for model in application_model_profile(tier))
+                if name == "missing_core_model":
+                    models.remove(min(windows_installation.CORE_APPLICATION_MODEL_IDS))
+                runtimes = set(FULL_MANAGED_RUNTIMES if tier == "full" else CORE_MANAGED_RUNTIMES)
+                if name == "missing_runtime":
+                    runtimes.remove(spotting_runtime)
+                state = {
+                    "provisioned_tier": tier,
+                    "application_models": [
+                        {"id": model, "files": [{"path": "synthetic-record"}]} for model in models
+                    ],
+                    "managed_runtimes": [
+                        {"runtime_name": value, "name": "synthetic-volume"}
+                        for value in sorted(runtimes)
+                    ],
+                }
+                (state_dir / f"install-state-{runtime}.json").write_text(
+                    json.dumps(state), encoding="utf-8"
+                )
+                settings.clear()
+                main = QtWidgets.QWidget()
+                self.addCleanup(main.deleteLater)
+                main.project_file = "synthetic-project.ctpr"
+                main.mark_project_dirty = mock.Mock()
+                with (
+                    mock.patch.dict(os.environ, {"COMIC_WINDOWS_RUNTIME": runtime}),
+                    mock.patch.object(windows_installation, "get_repo_root", return_value=str(root)),
+                    mock.patch("app.ui.settings.settings_page.QSettings", return_value=settings),
+                    mock.patch("app.ui.settings.settings_page.is_gpu_available", return_value=False),
+                    mock.patch("app.ui.settings.tools_page.is_gpu_available", return_value=False),
+                    mock.patch.object(self, "_make_translation_memory_store", return_value=store),
+                ):
+                    page = self._make_page(main)
+                    page.load_settings()
+                    self.assertEqual(page.get_tool_selection("ocr"), crop)
+                    self.assertIsNone(page.get_project_tool_selections())
+
+                    settings.setValue("tools/ocr", spotting)
+                    page.load_settings()
+                    project = page.ui.project_page
+                    project_combo = project.project_tool_selection_combos["ocr"]
+                    self.assertIsNone(project_combo.currentData())
+                    self.assertTrue(project_combo.currentText().endswith(page.get_ocr_mode_label(spotting)))
+                    page.set_project_tool_selections({"ocr": spotting})
+                    self.assertEqual(page.get_tool_selection("ocr"), spotting)
+                    self.assertEqual(page.get_project_tool_selections(), {"ocr": spotting})
+                    self.assertFalse(page.has_pending_save())
+                    main.mark_project_dirty.assert_not_called()
+
+                    assert_seal = windows_installation.assert_selected_windows_models_installed
+                    if setup_bat:
+                        with self.assertRaisesRegex(RuntimeError, "setup_full"):
+                            assert_seal(page, "Japanese", ocr_only=True)
+                    else:
+                        assert_seal(page, "Japanese", ocr_only=True)
+
+                    QtWidgets.QVBoxLayout(main).addWidget(page)
+                    main.resize(760, 720)
+                    main.show()
+                    for section, combo in ((page.ui.tools_page, page.ui.ocr_combo), (project, project_combo)):
+                        with self.subTest(control=type(section).__name__):
+                            page.ui.stacked_widget.setCurrentWidget(section)
+                            page.ui.content_scroll.ensureWidgetVisible(combo)
+                            self._app.processEvents()
+                            index = combo.findData(spotting)
+                            self.assertGreaterEqual(index, 0)
+                            self.assertEqual(combo.currentData(), spotting)
+                            self.assertEqual(combo.currentText(), combo.itemText(index))
+                            self.assertEqual(combo.model().item(index).isEnabled(), setup_bat is None)
+                            self.assertEqual(section.spotting_setup_note.isHidden(), setup_bat is None)
+                            if setup_bat:
+                                self.assertIn(setup_bat, section.spotting_setup_note.text())
+
+                            QtTest.QTest.keyClick(combo, QtCore.Qt.Key.Key_Up)
+                            self.assertEqual(combo.currentData(), crop)
+                            if combo is project_combo:
+                                self.assertEqual(page.get_project_tool_selections(), {"ocr": crop})
+                                main.mark_project_dirty.assert_called_once_with()
+                            else:
+                                page.flush_pending_save()
+                                self.assertEqual(settings.value("tools/ocr"), crop)
+
+                            combo.showPopup()
+                            view = combo.view()
+                            target = combo.model().index(index, combo.modelColumn())
+                            view.scrollTo(target)
+                            self._app.processEvents()
+                            pos = view.visualRect(target).center()
+                            self.assertEqual(view.indexAt(pos), target)
+                            QtTest.QTest.mouseClick(view.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=pos)
+                            combo.hidePopup()
+                            self.assertEqual(combo.currentData(), crop if setup_bat else spotting)
+                            if setup_bat is None:
+                                QtTest.QTest.keyClick(combo, QtCore.Qt.Key.Key_Up)
+                            QtTest.QTest.keyClick(combo, QtCore.Qt.Key.Key_Down)
+                            self.assertEqual(combo.currentData() == spotting, setup_bat is None)
+                    page.flush_pending_save()
+                    main.hide()
 
     def test_project_checkpoint_preview_setting_round_trip(self) -> None:
         settings = QtCore.QSettings("ComicLabs", "ComicTranslate")

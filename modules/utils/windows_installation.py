@@ -23,6 +23,7 @@ DEFAULT_OCR_APPLICATION_MODEL_IDS = frozenset(
     for model in OPTIONAL_APPLICATION_MODELS
     if model not in {ModelID.AOT_TORCH, ModelID.AOT_ONNX}
 )
+_PADDLE_VL_SPOTTING_RUNTIME = "PaddleOCR-VL-Spotting-llama.cpp"
 
 
 def active_windows_runtime() -> str:
@@ -42,8 +43,9 @@ def active_windows_install_state() -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def active_windows_install_tier() -> str:
-    value = str(active_windows_install_state().get("provisioned_tier") or "").lower()
+def active_windows_install_tier(state: dict | None = None) -> str:
+    payload = state if isinstance(state, dict) else active_windows_install_state()
+    value = str(payload.get("provisioned_tier") or "").lower()
     return value if value in {"core", "full"} else ""
 
 
@@ -71,6 +73,30 @@ def active_windows_managed_runtime_names(state: dict | None = None) -> frozenset
         for record in records
         if isinstance(record, dict) and str(record.get("name") or "")
     )
+
+
+def _missing_windows_install_seal(
+    state: dict,
+    required_models: set[str] | frozenset[str],
+    required_runtimes: set[str],
+) -> tuple[list[str], list[str]]:
+    return (
+        sorted(required_models.difference(active_windows_prepared_model_ids(state))),
+        sorted(required_runtimes.difference(active_windows_managed_runtime_names(state))),
+    )
+
+
+def required_paddle_vl_spotting_setup_bat() -> str | None:
+    runtime = active_windows_runtime()
+    if not runtime:
+        return None
+    state = active_windows_install_state()
+    missing_models, missing_runtimes = _missing_windows_install_seal(
+        state, CORE_APPLICATION_MODEL_IDS, {_PADDLE_VL_SPOTTING_RUNTIME}
+    )
+    if active_windows_install_tier(state) == "full" and not (missing_models or missing_runtimes):
+        return None
+    return "setup_full_cuda13.bat" if runtime == "cuda13" else "setup_full.bat"
 
 
 def _selected_mit48_application_model_ids(ocr_engine: str) -> set[str]:
@@ -145,8 +171,6 @@ def assert_selected_windows_models_installed(
     from modules.utils.inpainting_runtime import normalize_inpainter_key
 
     state = active_windows_install_state()
-    sealed_models = active_windows_prepared_model_ids(state)
-    sealed_runtimes = active_windows_managed_runtime_names(state)
     ocr_engine = resolve_ocr_engine(
         settings_page.get_tool_selection("ocr"),
         source_lang_english,
@@ -163,7 +187,7 @@ def assert_selected_windows_models_installed(
     elif ocr_engine == "PaddleOCR VL":
         required_runtimes.add("PaddleOCR-VL-llama.cpp")
     elif ocr_engine == "PaddleOCR VL Spotting":
-        required_runtimes.add("PaddleOCR-VL-Spotting-llama.cpp")
+        required_runtimes.add(_PADDLE_VL_SPOTTING_RUNTIME)
         optional_required = True
     elif ocr_engine == "MangaLMM":
         required_runtimes.add("MangaLMM-llama.cpp")
@@ -182,8 +206,9 @@ def assert_selected_windows_models_installed(
         if translator in {"Custom Local Server(Gemma)", "Custom Local Server", "gemma_local"}:
             required_runtimes.add("Gemma")
 
-    missing_models = sorted(required_models.difference(sealed_models))
-    missing_runtimes = sorted(required_runtimes.difference(sealed_runtimes))
+    missing_models, missing_runtimes = _missing_windows_install_seal(
+        state, required_models, required_runtimes
+    )
     if not missing_models and not missing_runtimes:
         if selected_mit48_models:
             _assert_selected_mit48_seal(state, selected_mit48_models)
