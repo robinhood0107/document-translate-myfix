@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import tempfile
 import unittest
@@ -311,6 +312,113 @@ class RenderWorkerPurityTests(unittest.TestCase):
                 os.path.exists(job.output_path), "cancelled render published its output"
             )
             self.assertTrue(raised_cancelled, "cancelled render completed without raising")
+
+    def test_cancellation_during_encode_preserves_existing_output(self) -> None:
+        cancelled = {"value": False}
+
+        def encode_and_cancel(path: str, *_args, **_kwargs) -> None:
+            with open(path, "wb") as output:
+                output.write(b"partial synthetic image")
+            cancelled["value"] = True
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            job = _job(tmp_dir)
+            previous_output = b"previous valid output"
+            with open(job.output_path, "wb") as output:
+                output.write(previous_output)
+
+            with mock.patch(
+                "modules.utils.automatic_output.Image.Image.save",
+                side_effect=encode_and_cancel,
+            ):
+                with self.assertRaises(OperationCancelledError):
+                    run_render_job(_job(tmp_dir, is_cancelled=lambda: cancelled["value"]))
+
+            with open(job.output_path, "rb") as output:
+                self.assertEqual(output.read(), previous_output)
+            self.assertEqual(os.listdir(tmp_dir), [os.path.basename(job.output_path)])
+
+    def test_partial_encode_failure_preserves_existing_output(self) -> None:
+        def write_partial_then_fail(path: str, *_args, **_kwargs) -> None:
+            with open(path, "wb") as output:
+                output.write(b"partial synthetic image")
+            raise OSError(errno.ENOSPC, "synthetic disk full")
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            job = _job(tmp_dir)
+            previous_output = b"previous valid output"
+            with open(job.output_path, "wb") as output:
+                output.write(previous_output)
+
+            with mock.patch(
+                "modules.utils.automatic_output.Image.Image.save",
+                side_effect=write_partial_then_fail,
+            ):
+                with self.assertRaises(OSError) as raised:
+                    run_render_job(job)
+
+            self.assertEqual(raised.exception.errno, errno.ENOSPC)
+            with open(job.output_path, "rb") as output:
+                self.assertEqual(output.read(), previous_output)
+            self.assertEqual(os.listdir(tmp_dir), [os.path.basename(job.output_path)])
+
+    def test_cancellation_racing_with_publication_observes_replace_boundary(self) -> None:
+        cancelled = {"value": False}
+        replace = os.replace
+
+        def cancel_during_replace(source: str, destination: str) -> None:
+            cancelled["value"] = True
+            replace(source, destination)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            job = _job(tmp_dir, is_cancelled=lambda: cancelled["value"])
+            with mock.patch("pipeline.render_worker.os.replace", side_effect=cancel_during_replace):
+                result = run_render_job(job)
+
+            self.assertTrue(cancelled["value"])
+            self.assertEqual(result.final_output_path, job.output_path)
+            self.assertTrue(os.path.isfile(job.output_path))
+            self.assertEqual(os.listdir(tmp_dir), [os.path.basename(job.output_path)])
+
+    def test_long_output_name_uses_bounded_staging_name(self) -> None:
+        output_name = f"{'r' * 244}.png"
+        staged_paths = []
+        staged_formats = []
+        published = []
+
+        def write_stage(path: str, _image: np.ndarray, output_format: str) -> str:
+            staged_paths.append(path)
+            staged_formats.append(output_format)
+            with open(path, "wb") as output:
+                output.write(b"synthetic encoded image")
+            return path
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            output_path = os.path.join(tmp_dir, output_name)
+            job = _job(tmp_dir, output_path=output_path)
+            with (
+                mock.patch(
+                    "pipeline.render_worker.write_image_with_format",
+                    side_effect=write_stage,
+                ),
+                mock.patch(
+                    "pipeline.render_worker.os.replace",
+                    side_effect=lambda source, destination: published.append(
+                        (source, destination)
+                    ),
+                ),
+            ):
+                result = run_render_job(job)
+
+            self.assertEqual(result.final_output_path, output_path)
+            self.assertEqual(staged_formats, ["png"])
+            self.assertEqual(published, [(staged_paths[0], output_path)])
+            staged_name = os.path.basename(staged_paths[0])
+            self.assertTrue(staged_name.startswith(".render-"))
+            self.assertTrue(staged_name.endswith(".png"))
+            self.assertLess(len(staged_name), 64)
+            self.assertFalse(os.path.exists(staged_paths[0]))
+            self.assertEqual(os.listdir(tmp_dir), [])
 
 
 if __name__ == "__main__":
