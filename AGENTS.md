@@ -19,18 +19,22 @@ source; Codex relies on this `AGENTS.md` entrypoint.
   rely on `.venv` as the repository workflow environment.
 - Keep setup and launch as separate Windows entrypoints. `setup.bat` /
   `setup_cuda13.bat` provision the core tier (HunyuanOCR, PaddleOCR VL crop,
-  PaddleOCR VL Spotting geometry, Gemma) and `setup_full.bat` /
-  `setup_full_cuda13.bat` add MangaLMM and the full-only MIT 48px AR/CTC OCR
-  assets; all four are backed by the shared
+  Gemma). The crop route uses detector and text-block geometry.
+  `setup_full.bat` / `setup_full_cuda13.bat` add MangaLMM, the separate
+  full-page PaddleOCR VL Spotting runtime, and the full-only MIT 48px AR/CTC OCR
+  assets. All four use the shared
   Windows PowerShell bootstrap, which owns venv reconciliation, the complete
   default application-model seal, and managed model volumes and never launches
   the application. `run_comic.bat` and `run_comic_cuda13.bat` stay separate
   CUDA12/CUDA13 launch entrypoints and must never create a venv, install a
   package, download a model, pull an image, create a volume, or run a
-  `prepare_*` script. The application is read-only with respect to installation;
-  missing core state requires setup, while MangaLMM or selected MIT 48px state
-  requires setup_full before page work starts. MIT 48px assets stay out of the
-  core/default OCR profile, and the app never downloads or substitutes them.
+  `prepare_*` script. The application is read-only with respect to installation.
+  Missing or invalid core seals require the matching `setup.bat` or
+  `setup_cuda13.bat` before the app starts. If the selected MangaLMM,
+  PaddleOCR VL Spotting, or MIT 48px AR/CTC OCR lacks the required installation
+  state, run the matching `setup_full.bat` or `setup_full_cuda13.bat` before
+  page work starts. MIT 48px assets stay out of the core/default OCR profile,
+  and the app never downloads or substitutes them.
   Python 3.12 x64 (the pinned `mahotas` wheel has
   no Windows build above cp312), WSL2, Docker Desktop, and an NVIDIA driver are
   prerequisites.
