@@ -1426,7 +1426,7 @@ class ProjectStageCheckpointTests(unittest.TestCase):
             is_gpu_enabled=lambda: False,
         )
         with mock.patch(
-            "app.projects.stage_checkpoints.get_providers",
+            "modules.utils.device.get_providers",
             return_value=["CPUExecutionProvider"],
         ):
             japanese = build_detection_identity(

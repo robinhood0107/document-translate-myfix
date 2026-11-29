@@ -16,7 +16,6 @@ import zlib
 
 import msgpack
 import numpy as np
-import onnxruntime as ort
 
 from app.projects.checkpoint_store import (
     ProjectCheckpointError,
@@ -39,7 +38,6 @@ from modules.utils.ocr_debug import (
     OCR_EMPTY_REASON_HUNYUAN_TRUNCATED,
     PADDLE_SPOTTING_OCR_RESPONSE_CONTRACT_VERSION,
 )
-from modules.utils.device import get_providers, resolve_device
 from modules.utils.download import ModelDownloader, ModelID
 from modules.utils.decoded_image import decoded_image_sha256
 from modules.utils.textblock import TextBlock
@@ -401,6 +399,11 @@ def build_detection_identity(
     )
     if detector != "RT-DETR-v2":
         return None
+
+    import onnxruntime as ort
+
+    from modules.utils.device import get_providers, resolve_device
+
     device = resolve_device(settings_page.is_gpu_enabled(), backend="onnx")
     return {
         "schema_version": PROJECT_DETECTION_CHECKPOINT_SCHEMA_VERSION,
