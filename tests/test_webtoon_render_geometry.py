@@ -286,6 +286,170 @@ def test_seam_semantic_merge_invalidates_inherited_render_geometry() -> None:
     assert owner.bubble_panel_extra_xyxy is None
 
 
+def test_rrfc003_strip_seam_covers_rows_owns_one_ocr_and_splits_mask() -> None:
+    import tempfile
+    from pathlib import Path
+
+    from PIL import Image
+
+    class SyntheticProcessor(FlowMixin, ChunkMixin):
+        def _emit_benchmark_event(self, *_args, **_kwargs) -> None:
+            pass
+
+    rows = np.repeat(
+        np.arange(21, dtype=np.uint8)[:, None, None],
+        12,
+        axis=1,
+    )
+    rows = np.repeat(rows, 3, axis=2)
+    top = _block(xyxy=(3, 4, 7, 7), bubble_xyxy=(2, 3, 8, 7))
+    bottom = _block(xyxy=(3, 0, 7, 3), bubble_xyxy=(2, 0, 8, 4))
+    top.block_id = "source-top"
+    bottom.block_id = "source-bottom"
+
+    class FakeOCR:
+        last_engine_name = "synthetic"
+
+        def __init__(self) -> None:
+            self.calls = []
+
+        def initialize(self, *_args) -> None:
+            pass
+
+        def process(self, image, blocks) -> None:
+            self.calls.append(
+                (
+                    image.copy(),
+                    [block.block_id for block in blocks],
+                    [
+                        block.merge_split_diagnostics["source_units"]
+                        for block in blocks
+                    ],
+                )
+            )
+            for block in blocks:
+                block.text = "synthetic text"
+
+    fake_ocr = FakeOCR()
+    finalized = []
+    translated_geometry = []
+    with tempfile.TemporaryDirectory(prefix="rrfc003-strip-seam-") as temporary:
+        path = str(Path(temporary) / "example_synthetic_rows.png")
+        Image.fromarray(rows).save(path)
+        main_page = SimpleNamespace(
+            image_files=[path],
+            image_states={
+                path: {
+                    "skip": False,
+                    "source_lang": "English",
+                    "target_lang": "Korean",
+                }
+            },
+            file_handler=SimpleNamespace(),
+            image_viewer=SimpleNamespace(
+                webtoon_manager=SimpleNamespace(image_positions=[0])
+            ),
+            lang_mapping={},
+            s_combo=SimpleNamespace(currentText=lambda: "English"),
+            t_combo=SimpleNamespace(currentText=lambda: "Korean"),
+            settings_page=SimpleNamespace(
+                get_ocr_result_dictionary_rules=lambda: []
+            ),
+            progress_update=SimpleNamespace(emit=lambda *_args: None),
+        )
+        processor = SyntheticProcessor()
+        processor.main_page = main_page
+        processor.ocr_handler = SimpleNamespace(ocr=fake_ocr)
+        processor.min_virtual_chunk_height = 7
+        processor.max_virtual_chunk_height = 7
+        processor.target_virtual_chunk_height = 7
+        processor.edge_threshold = 10
+        processor.seam_crop_pad_x = 0
+        processor.seam_crop_pad_y = 0
+        processor.final_patches_for_save = {}
+        processor._record_webtoon_source_unit_outcomes = lambda *_args, **_kwargs: None
+
+        def finalize(page_info, page_accum, **_kwargs):
+            finalized.append(page_accum[page_info["path"]])
+
+        processor._finalize_physical_page = finalize
+
+        def detect(image):
+            row = int(image[0, 0, 0])
+            return [top] if row == 7 else [bottom] if row == 14 else []
+
+        def inpaint(image, blocks, **_kwargs):
+            if not blocks:
+                return None, None, None, {}, [], []
+            return (
+                None,
+                np.full(image.shape[:2], 255, dtype=np.uint8),
+                image.copy(),
+                {},
+                [],
+                [],
+            )
+
+        processor._detect_blocks_for_page = detect
+        processor._inpaint_image_with_blocks = inpaint
+
+        def translate(*, blocks, **_kwargs):
+            translated_geometry.extend(
+                (block.block_id, _as_ints(block.xyxy)) for block in blocks
+            )
+            return {
+                block.block_id: {"status": "translated", "reason_code": None}
+                for block in blocks
+            }
+
+        processor._run_translation_on_blocks = translate
+
+        vpages = processor._create_virtual_pages_for_physical(
+            physical_page_index=0,
+            physical_page_path=path,
+            physical_width=12,
+            physical_height=21,
+        )
+        assert [(page.crop_top, page.crop_bottom) for page in vpages] == [
+            (0, 7),
+            (7, 14),
+            (14, 21),
+        ]
+        assert [
+            int(value)
+            for page in vpages
+            for value in processor._read_virtual_image(page)[:, 0, 0]
+        ] == list(range(21))
+
+        FlowMixin.webtoon_batch_process(processor, [path])
+
+    assert len(fake_ocr.calls) == 1
+    ocr_image, ocr_block_ids, source_units = fake_ocr.calls[0]
+    assert ocr_block_ids == ["source-top"]
+    assert ocr_image[:, 0, 0].tolist() == list(range(7, 18))
+    assert source_units == [
+        [
+            {"block_id": "source-top", "image_path": path},
+            {"block_id": "source-bottom", "image_path": path},
+        ]
+    ]
+    assert translated_geometry == [("source-top", [3, 4, 7, 10])]
+    assert len(finalized) == 1
+    assert [
+        (block.block_id, _as_ints(block.xyxy)) for block in finalized[0]["blocks"]
+    ] == [("source-top", [3, 11, 7, 17])]
+    patches = finalized[0]["patches"]
+    assert [patch["bbox"] for patch in patches] == [
+        [3, 11, 4, 3],
+        [3, 14, 4, 3],
+    ]
+    np.testing.assert_array_equal(
+        np.vstack([patch["image"] for patch in patches]),
+        rows[11:17, 3:7],
+    )
+    assert patches[0]["file_path"] == patches[1]["file_path"]
+
+
 def test_clipped_ui_merge_keeps_parent_block_ids() -> None:
     top = TextBlock(
         text_bbox=np.asarray([0, 80, 20, 100]),
