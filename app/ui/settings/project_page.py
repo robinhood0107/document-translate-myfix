@@ -131,6 +131,9 @@ class ProjectPage(QtWidgets.QWidget):
         self.project_tool_selection_status_label.setWordWrap(True)
         tool_selections_form = QtWidgets.QFormLayout()
         self.project_tool_selection_combos = {}
+        self.spotting_setup_note = MLabel("").secondary()
+        self.spotting_setup_note.setWordWrap(True)
+        self.spotting_setup_note.hide()
         tool_labels = {
             "ocr": self.tr("Text Recognition"),
             "translator": self.tr("Translator"),
@@ -143,6 +146,8 @@ class ProjectPage(QtWidgets.QWidget):
             )
             self.project_tool_selection_combos[tool] = combo
             tool_selections_form.addRow(label, combo)
+            if tool == "ocr":
+                tool_selections_form.addRow(self.spotting_setup_note)
 
         glossary_label = MLabel(self.tr("Project Glossary")).h4()
         glossary_note = MLabel(

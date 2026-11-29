@@ -38,6 +38,10 @@ class ToolsPage(QtWidgets.QWidget):
         ocr_widget, self.ocr_combo = create_title_and_combo(self.tr("Text Recognition"), self.ocr_engines, h4=True)
         set_combo_box_width(self.ocr_combo, self.ocr_engines)
         self.ocr_combo.setCurrentText(self.tr("PaddleOCR VL"))
+        self.spotting_setup_note = MLabel("").secondary()
+        self.spotting_setup_note.setWordWrap(True)
+        self.spotting_setup_note.hide()
+        ocr_widget.layout().addWidget(self.spotting_setup_note)
 
         workflow_modes = [self.tr(label) for _key, label in WORKFLOW_MODE_OPTIONS]
         workflow_widget, self.workflow_mode_combo = create_title_and_combo(self.tr("Workflow Mode"), workflow_modes, h4=True)

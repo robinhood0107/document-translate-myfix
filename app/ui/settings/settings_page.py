@@ -6,7 +6,7 @@ from dataclasses import asdict, is_dataclass
 from typing import Mapping
 
 from PySide6 import QtWidgets
-from PySide6.QtCore import QSettings, QTimer, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QSettings, QTimer, Qt, Signal
 from PySide6.QtGui import QFont, QFontDatabase
 
 from app.projects.project_types import PROJECT_KIND_SERIES
@@ -59,6 +59,7 @@ from app.shortcuts import get_default_shortcuts
 from modules.utils.device import is_gpu_available
 from modules.utils.paths import get_default_project_autosave_dir, get_user_data_dir
 from modules.utils.pdf_pages import normalize_pdf_import_format
+from modules.utils.windows_installation import required_paddle_vl_spotting_setup_bat
 from app.projects.series_state_v1 import normalize_series_settings
 from modules.utils.notification_sound import (
     SYSTEM_SOUND_MODE,
@@ -598,6 +599,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.ui.project_page.set_tool_selection_options(
             self.get_project_tool_selection_options()
         )
+        self._apply_spotting_installation_readiness()
         self._sync_project_tool_global_labels()
         if self.main_window is not None and not hasattr(
             self.main_window, "project_tool_selections"
@@ -689,6 +691,28 @@ class SettingsPage(QtWidgets.QWidget):
             "translator": self.ui.translator_combo,
             "ocr": self.ui.ocr_combo,
         }[tool_type]
+
+    def _apply_spotting_installation_readiness(self) -> None:
+        setup_bat = required_paddle_vl_spotting_setup_bat()
+        if setup_bat is None:
+            return
+        reason = QCoreApplication.translate(
+            "Messages",
+            "The selected OCR runtime is not installed. Run the matching setup_full BAT before starting this job.",
+        )
+        project_page = self.ui.project_page
+        for combo, note in (
+            (self.ui.ocr_combo, self.ui.tools_page.spotting_setup_note),
+            (project_page.project_tool_selection_combos["ocr"], project_page.spotting_setup_note),
+        ):
+            index = combo.findData(OCR_MODE_PADDLE_VL_SPOTTING)
+            if index < 0:
+                continue
+            combo.model().item(index).setEnabled(False)
+            text = f"{combo.itemText(index)}\n{reason} ({setup_bat})"
+            combo.setAccessibleDescription(text)
+            note.setText(text)
+            note.show()
 
     def get_project_tool_selection_options(self) -> dict[str, list[tuple[str, str]]]:
         options = {}
