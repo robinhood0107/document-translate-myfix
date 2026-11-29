@@ -26,7 +26,10 @@ from modules.utils.ocr_quality import summarize_ocr_quality
 from modules.utils.pipeline_config import validate_ocr, validate_translator
 from modules.utils.textblock import sort_blk_list
 from modules.utils.translator_utils import is_there_text, format_translations, set_upper_case
-from modules.utils.windows_installation import assert_selected_mit48_assets_installed
+from modules.utils.windows_installation import (
+    assert_selected_mit48_assets_installed,
+    assert_selected_windows_models_installed,
+)
 from pipeline.webtoon_utils import get_visible_text_items, get_first_visible_block
 
 if TYPE_CHECKING:
@@ -261,7 +264,57 @@ class ManualWorkflowController:
         if not validate_ocr(self.main):
             return
         selected_paths = self._selected_page_paths()
-        if len(selected_paths) > 1 and not single_block:
+        do_multiselected = len(selected_paths) > 1 and not single_block
+        source_languages = {self.main.s_combo.currentText()}
+        if do_multiselected:
+            current_file = self._current_file_path()
+            source_lang_fallback = self.main.s_combo.currentText()
+            webtoon_mode = getattr(self.main, "webtoon_mode", False)
+            source_languages = set()
+            webtoon_paths_with_blocks: set[str] | None = None
+            if webtoon_mode:
+                manager = getattr(self.main.image_viewer, "webtoon_manager", None)
+                scene_item_manager = (
+                    getattr(manager, "scene_item_manager", None)
+                    if manager is not None
+                    else None
+                )
+                if scene_item_manager is not None:
+                    page_paths = manager.image_loader.image_file_paths
+                    webtoon_paths_with_blocks = {
+                        page_paths[page_index]
+                        for page_index in scene_item_manager.get_post_save_text_block_page_indices()
+                        if 0 <= page_index < len(page_paths)
+                    }
+            for file_path in selected_paths:
+                state = self.main.image_states.get(file_path, {})
+                if webtoon_paths_with_blocks is not None:
+                    has_blocks = file_path in webtoon_paths_with_blocks
+                    source_lang = state.get("source_lang", source_lang_fallback)
+                elif webtoon_mode:
+                    has_blocks = bool(state.get("blk_list", []))
+                    source_lang = state.get("source_lang", source_lang_fallback)
+                elif file_path == current_file:
+                    has_blocks = bool(self.main.blk_list)
+                    source_lang = source_lang_fallback
+                else:
+                    has_blocks = bool(state.get("blk_list", []))
+                    source_lang = state.get("source_lang", source_lang_fallback)
+                if has_blocks:
+                    source_languages.add(
+                        source_lang
+                    )
+        try:
+            for source_lang in source_languages:
+                assert_selected_windows_models_installed(
+                    self.main.settings_page,
+                    self.main.lang_mapping.get(source_lang, source_lang),
+                    ocr_only=True,
+                )
+        except RuntimeError as error:
+            Messages.show_error(self.main, str(error), duration=None, closable=True)
+            return
+        if do_multiselected:
             self.main.loading.setVisible(True)
             self.main.disable_hbutton_group()
             busy_dialog = self._show_manual_busy(self.main.tr("Preparing OCR..."))

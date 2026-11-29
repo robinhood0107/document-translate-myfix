@@ -2281,6 +2281,10 @@ def test_manual_ocr_ignores_unused_aot_and_gemma_seals(
             path: {"blk_list": blocks[path], "source_lang": "English"}
             for path in paths
         },
+        blk_list=blocks[paths[0]],
+        curr_img_idx=0,
+        image_files=paths,
+        webtoon_mode=False,
         pipeline=SimpleNamespace(cache_manager=cache_manager),
         loading=SimpleNamespace(setVisible=mock.Mock()),
         disable_hbutton_group=mock.Mock(),
@@ -2405,6 +2409,7 @@ def test_ocr_cache_gate_handles_malformed_install_state(
 
 def test_manual_batch_preflights_mit48_before_loading_pages(monkeypatch) -> None:
     from app.controllers import manual_workflow
+    from controller import ComicTranslate
 
     _patch_core_mit48_windows_state(monkeypatch)
     paths = ["example_page_a", "example_page_b"]
@@ -2419,10 +2424,14 @@ def test_manual_batch_preflights_mit48_before_loading_pages(monkeypatch) -> None
         s_combo=SimpleNamespace(currentText=lambda: "English"),
         lang_mapping={"English": "English"},
         image_states={path: {"blk_list": [block], "source_lang": "English"} for path in paths},
+        blk_list=[block],
+        curr_img_idx=0,
+        image_files=paths,
+        webtoon_mode=False,
         pipeline=SimpleNamespace(cache_manager=object()),
         loading=SimpleNamespace(setVisible=mock.Mock()),
         disable_hbutton_group=mock.Mock(),
-        run_threaded=lambda work, *_callbacks: work(),
+        run_threaded=mock.Mock(),
     )
     workflow = object.__new__(manual_workflow.ManualWorkflowController)
     workflow.main = main
@@ -2433,13 +2442,594 @@ def test_manual_batch_preflights_mit48_before_loading_pages(monkeypatch) -> None
     workflow._show_manual_busy = mock.Mock(return_value=object())
     workflow._load_page_image = mock.Mock(side_effect=AssertionError("page load ran"))
     monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+    show_error = mock.Mock()
+    monkeypatch.setattr(manual_workflow.Messages, "show_error", show_error)
+    main.manual_workflow_ctrl = workflow
 
-    with pytest.raises(RuntimeError, match="setup_full"):
-        workflow.ocr()
+    ComicTranslate.ocr(main)
 
+    show_error.assert_called_once()
+    assert "setup_full" in show_error.call_args.args[1]
+    main.run_threaded.assert_not_called()
+    workflow._prepare_multi_page_context.assert_not_called()
     workflow._load_page_image.assert_not_called()
 
 
+def test_manual_ocr_preflights_full_runtime_seal_before_loading_pages(monkeypatch) -> None:
+    from app.controllers import manual_workflow
+    from controller import ComicTranslate
+
+    state = _patch_core_mit48_windows_state(monkeypatch)
+    state["provisioned_tier"] = "full"
+    state["managed_runtimes"] = [
+        {"name": "HunyuanOCR", "runtime_name": "HunyuanOCR-llama.cpp"},
+        {"name": "PaddleOCR VL", "runtime_name": "PaddleOCR-VL-llama.cpp"},
+        {"name": "Gemma", "runtime_name": "Gemma"},
+    ]
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL Spotting",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_page_a", "example_page_b"]
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "English"),
+        lang_mapping={"English": "English"},
+        image_states={path: {"blk_list": [object()], "source_lang": "English"} for path in paths},
+        blk_list=[object()],
+        curr_img_idx=0,
+        image_files=paths,
+        webtoon_mode=False,
+        pipeline=SimpleNamespace(cache_manager=object()),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+    )
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths)
+    workflow._prepare_multi_page_context = mock.Mock(
+        return_value={"current_file": paths[0], "current_page_unloaded": False}
+    )
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    workflow._load_page_image = mock.Mock(
+        return_value=np.zeros((8, 8, 3), dtype=np.uint8)
+    )
+    ocr_processor = mock.Mock()
+    ocr_processor.initialize.side_effect = RuntimeError("OCR runtime initialization reached")
+    ocr_factory = mock.Mock(return_value=ocr_processor)
+    monkeypatch.setattr(manual_workflow, "OCRProcessor", ocr_factory)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+    show_error = mock.Mock()
+    monkeypatch.setattr(manual_workflow.Messages, "show_error", show_error)
+    main.manual_workflow_ctrl = workflow
+
+    ComicTranslate.ocr(main)
+
+    show_error.assert_called_once()
+    assert "setup_full" in show_error.call_args.args[1]
+    main.run_threaded.assert_not_called()
+    main.loading.setVisible.assert_not_called()
+    main.disable_hbutton_group.assert_not_called()
+    workflow._load_page_image.assert_not_called()
+    workflow._prepare_multi_page_context.assert_not_called()
+    ocr_factory.assert_not_called()
+    ocr_processor.initialize.assert_not_called()
+
+
+def test_manual_ocr_preflights_only_languages_used_by_multiselected_pages(
+    monkeypatch,
+) -> None:
+    from app.controllers import manual_workflow
+
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL Spotting",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_page_a", "example_page_b", "example_page_c", "example_page_d"]
+    current_path = "example_current_page"
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "CurrentLanguage"),
+        lang_mapping={"CurrentLanguage": "Chinese", "PageLanguage": "Japanese"},
+        curr_img_idx=0,
+        image_files=[current_path, *paths],
+        blk_list=[],
+        webtoon_mode=False,
+        image_states={
+            paths[0]: {"blk_list": [object()], "source_lang": "PageLanguage"},
+            paths[1]: {"blk_list": [], "source_lang": "UnusedLanguage"},
+            paths[2]: {"blk_list": [object()]},
+        },
+        pipeline=SimpleNamespace(cache_manager=object()),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+    )
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths)
+    workflow._prepare_multi_page_context = mock.Mock(
+        return_value={"current_file": paths[0], "current_page_unloaded": False}
+    )
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    preflight = mock.Mock()
+    monkeypatch.setattr(manual_workflow, "assert_selected_windows_models_installed", preflight)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+
+    workflow.ocr()
+
+    assert {
+        call.args[1] for call in preflight.call_args_list
+    } == {"Chinese", "Japanese"}
+    assert all(call.kwargs == {"ocr_only": True} for call in preflight.call_args_list)
+    main.run_threaded.assert_called_once()
+
+
+def test_manual_ocr_single_block_preflights_current_source_language(monkeypatch) -> None:
+    from app.controllers import manual_workflow
+
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_page_a", "example_page_b"]
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "CurrentLanguage"),
+        lang_mapping={"CurrentLanguage": "Chinese"},
+        image_states={
+            paths[0]: {"blk_list": [object()], "source_lang": "Japanese"},
+            paths[1]: {"blk_list": [object()], "source_lang": "Korean"},
+        },
+        pipeline=SimpleNamespace(
+            cache_manager=object(),
+            OCR_image=mock.Mock(),
+        ),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+        webtoon_mode=False,
+    )
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths)
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    preflight = mock.Mock()
+    monkeypatch.setattr(manual_workflow, "assert_selected_windows_models_installed", preflight)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+
+    workflow.ocr(single_block=True)
+
+    preflight.assert_called_once_with(settings, "Chinese", ocr_only=True)
+    main.run_threaded.assert_called_once()
+
+
+def test_manual_ocr_preflights_live_current_page_language_before_saving_state(
+    monkeypatch,
+) -> None:
+    from app.controllers import manual_workflow
+
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL Spotting",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_page_a", "example_page_b"]
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "CurrentLanguage"),
+        lang_mapping={"CurrentLanguage": "Chinese", "StaleLanguage": "Japanese"},
+        image_states={
+            paths[0]: {"blk_list": [], "source_lang": "StaleLanguage"},
+            paths[1]: {"blk_list": [], "source_lang": "UnusedLanguage"},
+        },
+        blk_list=[object()],
+        curr_img_idx=0,
+        image_files=paths,
+        pipeline=SimpleNamespace(cache_manager=object()),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+    )
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths)
+    workflow._prepare_multi_page_context = mock.Mock()
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    preflight = mock.Mock(side_effect=RuntimeError("setup_full required"))
+    show_error = mock.Mock()
+    monkeypatch.setattr(manual_workflow, "assert_selected_windows_models_installed", preflight)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+    monkeypatch.setattr(manual_workflow.Messages, "show_error", show_error)
+
+    workflow.ocr()
+
+    preflight.assert_called_once_with(settings, "Chinese", ocr_only=True)
+    show_error.assert_called_once()
+    assert "setup_full" in show_error.call_args.args[1]
+    workflow._prepare_multi_page_context.assert_not_called()
+    main.loading.setVisible.assert_not_called()
+    main.disable_hbutton_group.assert_not_called()
+    main.run_threaded.assert_not_called()
+    assert main.image_states[paths[0]]["blk_list"] == []
+
+
+def test_manual_ocr_does_not_preflight_stale_empty_current_page(monkeypatch) -> None:
+    from app.controllers import manual_workflow
+
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL Spotting",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_page_a", "example_page_b"]
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "CurrentLanguage"),
+        lang_mapping={"CurrentLanguage": "Chinese", "StaleLanguage": "Japanese"},
+        image_states={
+            paths[0]: {"blk_list": [object()], "source_lang": "StaleLanguage"},
+            paths[1]: {"blk_list": [object()], "source_lang": "PageLanguage"},
+        },
+        blk_list=[],
+        curr_img_idx=0,
+        image_files=paths,
+        pipeline=SimpleNamespace(cache_manager=object()),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+    )
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths)
+    workflow._prepare_multi_page_context = mock.Mock(
+        return_value={"current_file": paths[0], "current_page_unloaded": False}
+    )
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    preflight = mock.Mock()
+    monkeypatch.setattr(manual_workflow, "assert_selected_windows_models_installed", preflight)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+
+    workflow.ocr()
+
+    assert [call.args[1] for call in preflight.call_args_list] == ["PageLanguage"]
+    main.run_threaded.assert_called_once()
+
+
+def test_manual_webtoon_ocr_preflights_live_scene_page_language_before_saving_state(
+    monkeypatch,
+) -> None:
+    from app.controllers import manual_workflow
+
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL Spotting",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_page_a", "example_page_b"]
+    block = TextBlock(
+        text_bbox=np.asarray([1, 1, 8, 8], dtype=np.int32),
+        text="neutral",
+        block_id="webtoon-live-block",
+    )
+    scene_item_manager = SimpleNamespace(
+        get_post_save_text_block_page_indices=mock.Mock(return_value={0}),
+        save_all_scene_items_to_states=mock.Mock(),
+    )
+    manager = SimpleNamespace(
+        image_loader=SimpleNamespace(image_file_paths=paths),
+        layout_manager=SimpleNamespace(
+            get_pages_for_scene_bounds=mock.Mock(return_value={0})
+        ),
+        coordinate_converter=SimpleNamespace(
+            clip_textblock_to_page=mock.Mock(return_value=(1, 1, 7, 7))
+        ),
+        scene_item_manager=scene_item_manager,
+        loaded_pages={0},
+    )
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "CurrentLanguage"),
+        lang_mapping={"CurrentLanguage": "Chinese", "StaleLanguage": "Japanese"},
+        image_states={
+            paths[0]: {"blk_list": [], "source_lang": "StaleLanguage"},
+            paths[1]: {"blk_list": [], "source_lang": "UnusedLanguage"},
+        },
+        blk_list=[block],
+        curr_img_idx=0,
+        image_files=paths,
+        image_viewer=SimpleNamespace(webtoon_manager=manager),
+        webtoon_mode=True,
+        pipeline=SimpleNamespace(cache_manager=object()),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+    )
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths)
+    workflow._prepare_multi_page_context = mock.Mock()
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    preflight = mock.Mock(side_effect=RuntimeError("setup_full required"))
+    show_error = mock.Mock()
+    monkeypatch.setattr(manual_workflow, "assert_selected_windows_models_installed", preflight)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+    monkeypatch.setattr(manual_workflow.Messages, "show_error", show_error)
+
+    workflow.ocr()
+
+    preflight.assert_called_once_with(settings, "Japanese", ocr_only=True)
+    scene_item_manager.get_post_save_text_block_page_indices.assert_called_once_with()
+    show_error.assert_called_once()
+    assert "setup_full" in show_error.call_args.args[1]
+    workflow._prepare_multi_page_context.assert_not_called()
+    scene_item_manager.save_all_scene_items_to_states.assert_not_called()
+    main.loading.setVisible.assert_not_called()
+    main.disable_hbutton_group.assert_not_called()
+    main.run_threaded.assert_not_called()
+    assert main.image_states[paths[0]]["blk_list"] == []
+
+
+def test_manual_webtoon_ocr_preflights_saved_blocks_redistributed_into_selected_pages(
+    monkeypatch,
+) -> None:
+    from app.controllers import manual_workflow
+    from app.ui.canvas.webtoons.coordinate_converter import CoordinateConverter
+    from app.ui.canvas.webtoons.scene_items.scene_item_manager import SceneItemManager
+    from app.ui.canvas.webtoons.scene_items.text_block_manager import TextBlockManager
+    from app.ui.canvas.webtoons.webtoon_layout_manager import WebtoonLayoutManager
+
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL Spotting",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_source_page", "example_selected_page", "example_blank_page"]
+    block = TextBlock(
+        text_bbox=np.asarray([10, 90, 20, 110], dtype=np.int32),
+        text="neutral",
+        block_id="webtoon-saved-cross-page-block",
+    )
+    original_bbox = block.xyxy.copy()
+    layout = object.__new__(WebtoonLayoutManager)
+    layout.image_positions = [0, 100, 200]
+    layout.image_heights = [100, 100, 100]
+    layout.page_bottoms = [100, 200, 300]
+    layout.webtoon_width = 100
+    image_loader = SimpleNamespace(
+        image_data={},
+        image_file_paths=paths,
+        is_page_loaded=lambda _page_idx: False,
+    )
+    coordinate_converter = CoordinateConverter(layout, image_loader)
+    text_block_manager = object.__new__(TextBlockManager)
+    text_block_manager.layout_manager = layout
+    text_block_manager.coordinate_converter = coordinate_converter
+    text_block_manager.image_loader = image_loader
+    candidate_items = {index: {"text_blocks": []} for index in range(len(paths))}
+    text_block_manager.redistribute_existing_text_blocks([(block, 0)], candidate_items)
+    assert candidate_items[1]["text_blocks"]
+
+    scene_item_manager = object.__new__(SceneItemManager)
+    scene_item_manager.image_loader = image_loader
+    scene_item_manager.text_block_manager = text_block_manager
+    manager = SimpleNamespace(
+        image_loader=image_loader,
+        layout_manager=layout,
+        coordinate_converter=coordinate_converter,
+        loaded_pages=set(),
+        scene_item_manager=scene_item_manager,
+    )
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "CurrentLanguage"),
+        lang_mapping={"CurrentLanguage": "Chinese", "PageLanguage": "Japanese"},
+        image_states={
+            paths[0]: {"blk_list": [block], "source_lang": "English"},
+            paths[1]: {"blk_list": [], "source_lang": "PageLanguage"},
+            paths[2]: {"blk_list": [], "source_lang": "UnusedLanguage"},
+        },
+        blk_list=[],
+        curr_img_idx=2,
+        image_files=paths,
+        image_viewer=SimpleNamespace(webtoon_manager=manager),
+        webtoon_mode=True,
+        pipeline=SimpleNamespace(cache_manager=object()),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+    )
+    scene_item_manager.main_controller = main
+    scene_item_manager.save_all_scene_items_to_states = mock.Mock()
+    assert scene_item_manager.get_post_save_text_block_page_indices() == {0, 1}
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths[1:])
+    workflow._prepare_multi_page_context = mock.Mock()
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    preflight = mock.Mock(side_effect=RuntimeError("setup_full required"))
+    show_error = mock.Mock()
+    monkeypatch.setattr(manual_workflow, "assert_selected_windows_models_installed", preflight)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+    monkeypatch.setattr(manual_workflow.Messages, "show_error", show_error)
+
+    workflow.ocr()
+
+    assert main.image_states[paths[0]]["blk_list"] == [block]
+    assert main.image_states[paths[1]]["blk_list"] == []
+    assert main.image_states[paths[2]]["blk_list"] == []
+    preflight.assert_called_once_with(settings, "Japanese", ocr_only=True)
+    show_error.assert_called_once()
+    workflow._prepare_multi_page_context.assert_not_called()
+    scene_item_manager.save_all_scene_items_to_states.assert_not_called()
+    main.loading.setVisible.assert_not_called()
+    main.disable_hbutton_group.assert_not_called()
+    main.run_threaded.assert_not_called()
+    assert np.array_equal(block.xyxy, original_bbox)
+
+    preflight.reset_mock()
+    preflight.side_effect = None
+    show_error.reset_mock()
+    workflow._prepare_multi_page_context.reset_mock()
+    moving_block = TextBlock(
+        text_bbox=np.asarray([10, 110, 20, 130], dtype=np.int32),
+        text="neutral",
+        block_id="webtoon-selected-block-moving-out",
+    )
+    main.image_states[paths[0]]["blk_list"] = []
+    main.image_states[paths[1]]["blk_list"] = [moving_block]
+    main.image_states[paths[1]]["source_lang"] = "StalePageLanguage"
+    main.image_states[paths[2]]["source_lang"] = "PageLanguage"
+    main.lang_mapping["StalePageLanguage"] = "Korean"
+    assert scene_item_manager.get_post_save_text_block_page_indices() == {2}
+
+    workflow.ocr()
+
+    preflight.assert_called_once_with(settings, "Japanese", ocr_only=True)
+    show_error.assert_not_called()
+    workflow._prepare_multi_page_context.assert_called_once_with(paths[1:])
+    main.run_threaded.assert_called_once()
+    assert main.image_states[paths[1]]["blk_list"] == [moving_block]
+    assert main.image_states[paths[2]]["blk_list"] == []
+
+
+def test_webtoon_text_block_preflight_preserves_unloaded_dedup_and_invalid_allocations() -> None:
+    from app.ui.canvas.webtoons.coordinate_converter import CoordinateConverter
+    from app.ui.canvas.webtoons.scene_items.scene_item_manager import SceneItemManager
+    from app.ui.canvas.webtoons.scene_items.text_block_manager import TextBlockManager
+    from app.ui.canvas.webtoons.webtoon_layout_manager import WebtoonLayoutManager
+
+    paths = ["example_page_a", "example_page_b", "example_page_c"]
+    invalid_block = TextBlock(text="neutral", block_id="webtoon-invalid-block")
+    spanning_block = TextBlock(
+        text_bbox=np.asarray([10, 90, 20, 110], dtype=np.int32),
+        text="neutral",
+        block_id="webtoon-duplicate-block",
+    )
+    loaded_block = TextBlock(
+        text_bbox=np.asarray([10, 10, 20, 20], dtype=np.int32),
+        text="neutral",
+        block_id="webtoon-loaded-block",
+    )
+    original_bbox = spanning_block.xyxy.copy()
+    loaded_pages = {2}
+    layout = object.__new__(WebtoonLayoutManager)
+    layout.image_positions = [0, 100, 200]
+    layout.image_heights = [100, 100, 100]
+    layout.page_bottoms = [100, 200, 300]
+    layout.webtoon_width = 100
+    image_loader = SimpleNamespace(
+        image_data={},
+        image_file_paths=paths,
+        is_page_loaded=lambda page_idx: page_idx in loaded_pages,
+    )
+    coordinate_converter = CoordinateConverter(layout, image_loader)
+    text_block_manager = object.__new__(TextBlockManager)
+    text_block_manager.layout_manager = layout
+    text_block_manager.coordinate_converter = coordinate_converter
+    text_block_manager.image_loader = image_loader
+    main = SimpleNamespace(
+        blk_list=[],
+        image_states={
+            paths[0]: {"blk_list": [invalid_block, spanning_block]},
+            paths[1]: {"blk_list": [spanning_block]},
+            paths[2]: {"blk_list": [loaded_block]},
+        },
+    )
+    scene_item_manager = object.__new__(SceneItemManager)
+    scene_item_manager.image_loader = image_loader
+    scene_item_manager.text_block_manager = text_block_manager
+    scene_item_manager.main_controller = main
+
+    predicted_pages = scene_item_manager.get_post_save_text_block_page_indices()
+    redistributed_items = {index: {"text_blocks": []} for index in range(len(paths))}
+    text_block_manager.redistribute_existing_text_blocks(
+        [(invalid_block, 0), (spanning_block, 0), (spanning_block, 1)],
+        redistributed_items,
+    )
+    redistributed_pages = {
+        index for index, items in redistributed_items.items() if items["text_blocks"]
+    }
+
+    assert predicted_pages == redistributed_pages == {0, 1}
+    assert redistributed_items[0]["text_blocks"][0] is invalid_block
+    assert np.array_equal(spanning_block.xyxy, original_bbox)
+    assert main.image_states[paths[0]]["blk_list"] == [invalid_block, spanning_block]
+    assert main.image_states[paths[1]]["blk_list"] == [spanning_block]
+    assert main.image_states[paths[2]]["blk_list"] == [loaded_block]
+
+
+def test_webtoon_float32_preflight_matches_saved_pages_without_mutation() -> None:
+    from app.ui.canvas.webtoons.coordinate_converter import CoordinateConverter
+    from app.ui.canvas.webtoons.scene_items.text_block_manager import TextBlockManager
+    from app.ui.canvas.webtoons.webtoon_layout_manager import WebtoonLayoutManager
+
+    paths = ["example_page_a", "example_page_b", "example_page_c"]
+    source_page_y = 131072
+    layout = object.__new__(WebtoonLayoutManager)
+    layout.image_positions = [0, source_page_y, source_page_y + 100]
+    layout.image_heights = [source_page_y, 100, 100]
+    layout.page_bottoms = [source_page_y, source_page_y + 100, source_page_y + 200]
+    layout.webtoon_width = 100
+    image_loader = SimpleNamespace(image_data={}, image_file_paths=paths)
+    coordinate_converter = CoordinateConverter(layout, image_loader)
+    text_block_manager = object.__new__(TextBlockManager)
+    text_block_manager.layout_manager = layout
+    text_block_manager.coordinate_converter = coordinate_converter
+    text_block_manager.image_loader = image_loader
+    block = TextBlock(
+        text_bbox=np.asarray([10, 90, 20, 100.001], dtype=np.float32),
+        text="neutral",
+        block_id="webtoon-float32-boundary-block",
+    )
+    original_bbox = block.xyxy.copy()
+
+    predicted_pages = {
+        page_idx
+        for page_idx, _ in text_block_manager.get_text_block_page_allocations(block, 1)
+    }
+    saved_items = {index: {"text_blocks": []} for index in range(len(paths))}
+    text_block_manager.redistribute_existing_text_blocks([(block, 1)], saved_items)
+    saved_pages = {
+        page_idx for page_idx, items in saved_items.items() if items["text_blocks"]
+    }
+
+    assert predicted_pages == saved_pages == {1}
+    assert float(saved_items[1]["text_blocks"][0].xyxy[3]) == 100.0
+    assert block.xyxy.dtype == np.float32
+    assert np.array_equal(block.xyxy, original_bbox)
 
 
 def _write_core_setup_seal(monkeypatch, tmp_path, old_state: str | bytes) -> dict:

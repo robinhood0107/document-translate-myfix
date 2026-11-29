@@ -5,6 +5,7 @@ Handles TextBlock objects management with state storage for webtoon mode.
 Manages loading/unloading of blk_list and coordinate conversion.
 """
 
+import copy
 from typing import List, Dict
 from PySide6.QtCore import QPointF, QRectF
 from modules.utils.block_geometry import (
@@ -89,6 +90,11 @@ class TextBlockManager:
         if blk.inpaint_bboxes is not None and len(blk.inpaint_bboxes) > 0:
             for bbox in blk.inpaint_bboxes:
                 self._convert_bbox_coordinates(bbox, page_idx, to_scene)
+
+    def _copy_textblock_to_scene(self, blk: TextBlock, page_idx: int) -> TextBlock:
+        scene_blk = blk.deep_copy() if hasattr(blk, 'deep_copy') else copy.deepcopy(blk)
+        self._convert_textblock_coordinates(scene_blk, page_idx, to_scene=True)
+        return scene_blk
     
     def _create_clipped_textblock(self, original_blk: TextBlock, clipped_xyxy: tuple, page_idx: int) -> TextBlock:
         """
@@ -240,27 +246,41 @@ class TextBlockManager:
         to their appropriate pages during bulk save operations.
         """
         for blk in self.main_controller.blk_list:
-            # Find all pages this text block intersects with
+            for page_idx, clipped_xyxy in self.get_text_block_page_allocations(blk):
+                clipped_blk = self._create_clipped_textblock(blk, clipped_xyxy, page_idx)
+                scene_items_by_page[page_idx]['text_blocks'].append(clipped_blk)
+
+    def get_text_block_page_allocations(
+        self,
+        blk: TextBlock,
+        original_page_idx: int | None = None,
+    ) -> list[tuple[int, tuple | None]]:
+        if original_page_idx is None:
             if blk.xyxy is None or len(blk.xyxy) < 4:
-                continue
-                
-            # Create scene bounds for the text block
-            blk_scene_bounds = QRectF(
-                blk.xyxy[0], 
-                blk.xyxy[1],
-                blk.xyxy[2] - blk.xyxy[0],  # width
-                blk.xyxy[3] - blk.xyxy[1]   # height
-            )
-            intersecting_pages = self.layout_manager.get_pages_for_scene_bounds(blk_scene_bounds)
-            
-            # Add clipped version to each intersecting page
-            for page_idx in intersecting_pages:
-                if 0 <= page_idx < len(self.image_loader.image_file_paths):
-                    clipped_xyxy = self.coordinate_converter.clip_textblock_to_page(blk, page_idx)
-                    if clipped_xyxy and clipped_xyxy[2] > clipped_xyxy[0] and clipped_xyxy[3] > clipped_xyxy[1]:
-                        # Create a clipped copy of the text block for this page
-                        clipped_blk = self._create_clipped_textblock(blk, clipped_xyxy, page_idx)
-                        scene_items_by_page[page_idx]['text_blocks'].append(clipped_blk)
+                return []
+        elif not (hasattr(blk, 'xyxy') and blk.xyxy is not None and len(blk.xyxy) >= 4):
+            return [(original_page_idx, None)]
+
+        scene_blk = blk
+        if original_page_idx is not None:
+            scene_blk = self._copy_textblock_to_scene(blk, original_page_idx)
+
+        scene_bounds = QRectF(
+            scene_blk.xyxy[0],
+            scene_blk.xyxy[1],
+            scene_blk.xyxy[2] - scene_blk.xyxy[0],
+            scene_blk.xyxy[3] - scene_blk.xyxy[1],
+        )
+        allocations = []
+        for page_idx in self.layout_manager.get_pages_for_scene_bounds(scene_bounds):
+            if 0 <= page_idx < len(self.image_loader.image_file_paths):
+                clipped_xyxy = self.coordinate_converter.clip_textblock_to_page(
+                    scene_blk,
+                    page_idx,
+                )
+                if clipped_xyxy and clipped_xyxy[2] > clipped_xyxy[0] and clipped_xyxy[3] > clipped_xyxy[1]:
+                    allocations.append((page_idx, clipped_xyxy))
+        return allocations
     
     def clear(self):
         """Clear all text block management state."""
@@ -281,35 +301,14 @@ class TextBlockManager:
                 scene_items_by_page[original_page_idx]['text_blocks'].append(blk)
                 continue
                 
-            # Convert from page-local to scene coordinates
-            local_top_left = QPointF(blk.xyxy[0], blk.xyxy[1])
-            scene_top_left = self.coordinate_converter.page_local_to_scene_position(local_top_left, original_page_idx)
-
-            # Create scene bounds for the text block (following save_text_blocks_to_states pattern)
-            blk_scene_bounds = QRectF(
-                scene_top_left.x(), 
-                scene_top_left.y(),
-                blk.xyxy[2] - blk.xyxy[0],  # width
-                blk.xyxy[3] - blk.xyxy[1]   # height
-            )
-            intersecting_pages = self.layout_manager.get_pages_for_scene_bounds(blk_scene_bounds)
-            
             # Create a temporary text block with scene coordinates
-            temp_blk = blk.deep_copy() if hasattr(blk, 'deep_copy') else blk
-            self._convert_textblock_coordinates(
-                temp_blk,
-                original_page_idx,
-                to_scene=True,
-            )
+            temp_blk = self._copy_textblock_to_scene(blk, original_page_idx)
             
             # Add clipped version to each intersecting page (following save_text_blocks_to_states pattern)
-            for page_idx in intersecting_pages:
-                if 0 <= page_idx < len(self.image_loader.image_file_paths):
-                    clipped_xyxy = self.coordinate_converter.clip_textblock_to_page(temp_blk, page_idx)
-                    if clipped_xyxy and clipped_xyxy[2] > clipped_xyxy[0] and clipped_xyxy[3] > clipped_xyxy[1]:
-                        # Create a clipped copy of the text block for this page
-                        clipped_blk = self._create_clipped_textblock(temp_blk, clipped_xyxy, page_idx)
-                        scene_items_by_page[page_idx]['text_blocks'].append(clipped_blk)
+            for page_idx, clipped_xyxy in self.get_text_block_page_allocations(temp_blk):
+                # Create a clipped copy of the text block for this page
+                clipped_blk = self._create_clipped_textblock(temp_blk, clipped_xyxy, page_idx)
+                scene_items_by_page[page_idx]['text_blocks'].append(clipped_blk)
 
     def is_duplicate_text_block(self, new_blk, existing_blks, margin=5):
         """Check if a text block is a duplicate of any existing text block within margin."""

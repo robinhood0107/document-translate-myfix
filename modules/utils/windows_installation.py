@@ -131,7 +131,12 @@ def assert_selected_mit48_assets_installed(
         _assert_selected_mit48_seal(active_windows_install_state(), model_ids)
 
 
-def assert_selected_windows_models_installed(settings_page, source_lang_english: str) -> None:
+def assert_selected_windows_models_installed(
+    settings_page,
+    source_lang_english: str,
+    *,
+    ocr_only: bool = False,
+) -> None:
     """Require exact setup-sealed records before any page is decoded."""
 
     if not active_windows_runtime():
@@ -167,14 +172,15 @@ def assert_selected_windows_models_installed(settings_page, source_lang_english:
         required_models.update(selected_mit48_models)
         optional_required = True
 
-    inpainter = normalize_inpainter_key(settings_page.get_tool_selection("inpainter"))
-    if inpainter == "AOT":
-        required_models.update(AOT_APPLICATION_MODEL_IDS)
-        optional_required = True
+    if not ocr_only:
+        inpainter = normalize_inpainter_key(settings_page.get_tool_selection("inpainter"))
+        if inpainter == "AOT":
+            required_models.update(AOT_APPLICATION_MODEL_IDS)
+            optional_required = True
 
-    translator = str(settings_page.get_tool_selection("translator") or "").strip()
-    if translator in {"Custom Local Server(Gemma)", "Custom Local Server", "gemma_local"}:
-        required_runtimes.add("Gemma")
+        translator = str(settings_page.get_tool_selection("translator") or "").strip()
+        if translator in {"Custom Local Server(Gemma)", "Custom Local Server", "gemma_local"}:
+            required_runtimes.add("Gemma")
 
     missing_models = sorted(required_models.difference(sealed_models))
     missing_runtimes = sorted(required_runtimes.difference(sealed_runtimes))
