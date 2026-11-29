@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 import hashlib
+import os
 import tempfile
 import tracemalloc
 import unittest
@@ -58,6 +59,7 @@ from modules.utils.ocr_debug import (
     PADDLE_SPOTTING_OCR_RESPONSE_CONTRACT_VERSION,
 )
 from modules.utils.download import ModelDownloader, ModelID, ModelSpec
+from modules.utils.exceptions import OperationCancelledError
 from modules.utils.textblock import TextBlock
 
 
@@ -1310,6 +1312,42 @@ class ProjectStageCheckpointTests(unittest.TestCase):
 
             self.assertFalse(output_root.exists())
             self.assertFalse(output_path.exists())
+
+    def test_render_materialization_propagates_cancel_after_fsync(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            output_root = Path(tmp)
+            output_path = output_root / "page.png"
+            payload = b"synthetic checkpoint output"
+            result = RenderCheckpointResult(
+                str(output_path), str(output_root), hashlib.sha256(payload).hexdigest(),
+                payload, False,
+            )
+            cancelled = OperationCancelledError("example cancellation")
+            synced = False
+            fsync = os.fsync
+
+            def fsync_then_cancel(fd):
+                nonlocal synced
+                fsync(fd)
+                synced = True
+
+            def check_cancelled():
+                if synced:
+                    raise cancelled
+
+            with mock.patch.object(os, "fsync", new=fsync_then_cancel):
+                with self.assertRaises(OperationCancelledError) as raised:
+                    materialize_render_checkpoint_output(result, check_cancelled=check_cancelled)
+
+            self.assertIs(raised.exception, cancelled)
+            self.assertTrue(synced)
+            self.assertEqual(list(output_root.iterdir()), [])
+
+            self.assertEqual(materialize_render_checkpoint_output(result), str(output_path))
+            with self.assertRaises(FileExistsError):
+                materialize_render_checkpoint_output(result)
+            self.assertEqual(output_path.read_bytes(), payload)
+            self.assertEqual(list(output_root.iterdir()), [output_path])
 
     def test_skipped_stage_fingerprint_is_stage_specific(self) -> None:
         common = {
