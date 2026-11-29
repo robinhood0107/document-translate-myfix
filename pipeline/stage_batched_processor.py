@@ -5927,7 +5927,9 @@ class StageBatchedProcessor(BatchProcessor):
             )
             if render_hit is not None:
                 try:
-                    final_output_path = materialize_render_checkpoint_output(render_hit)
+                    final_output_path = materialize_render_checkpoint_output(
+                        render_hit, check_cancelled=self._raise_if_cancelled
+                    )
                 except (OSError, ValueError):
                     logger.warning(
                         "Render checkpoint output materialization failed "
@@ -5938,6 +5940,7 @@ class StageBatchedProcessor(BatchProcessor):
                     ctx.project_render_checkpoint_status = "miss"
                     render_hit = None
                 if render_hit is not None:
+                    self._raise_if_cancelled()
                     self._restore_render_project_state(ctx)
                     self._finish_render_checkpoint_hit(
                         ctx,
@@ -5987,6 +5990,9 @@ class StageBatchedProcessor(BatchProcessor):
                 1,
                 VERTICAL_ALIGNMENT_CENTER,
             )
+            # 렌더 워커는 제출 시점의 소유 워커와 실행별 이벤트만 확인한다.
+            owner = getattr(self.main_page, "current_worker", None)
+            render_cancel_event = self._render_cancel_event
             job = RenderJobInput(
                 image_path=ctx.image_path,
                 image=ctx.image,
@@ -6004,7 +6010,10 @@ class StageBatchedProcessor(BatchProcessor):
                 viewer_state=dict(page_state.get("viewer_state", {})),
                 output_path=output_path,
                 output_format=output_format,
-                is_cancelled=self._render_cancel_event.is_set,
+                is_cancelled=lambda: (
+                    render_cancel_event.is_set()
+                    or bool(getattr(owner, "is_cancelled", False))
+                ),
                 submitted_monotonic=time.monotonic(),
             )
             self._raise_if_cancelled()

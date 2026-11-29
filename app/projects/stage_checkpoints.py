@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import copy
 import hashlib
 import json
@@ -2262,7 +2262,11 @@ def lookup_render_checkpoint(
 
 def materialize_render_checkpoint_output(
     result: RenderCheckpointResult,
+    *,
+    check_cancelled: Callable[[], None] | None = None,
 ) -> str:
+    if check_cancelled is not None:
+        check_cancelled()
     if result.output_exists:
         return result.output_path
     if result.output_bytes is None:
@@ -2298,6 +2302,8 @@ def materialize_render_checkpoint_output(
             handle.write(result.output_bytes)
             handle.flush()
             os.fsync(handle.fileno())
+        if check_cancelled is not None:
+            check_cancelled()
         os.replace(temporary, path)
     finally:
         try:

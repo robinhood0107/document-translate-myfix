@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-from contextlib import nullcontext
+import hashlib
 import os
 import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -39,7 +40,7 @@ from modules.utils.ocr_debug import all_empty_blocks_are_rejected
 from modules.utils.correction_dictionary import apply_ocr_result_dictionary
 from modules.utils.ocr_quality import summarize_ocr_quality
 from modules.utils.textblock import TextBlock, ensure_text_block_id
-from pipeline import render_worker
+from pipeline import render_worker, stage_batched_processor
 from pipeline.runtime_resource_arbiter import RuntimeLeaseConflictError
 from pipeline.stage_batched_processor import StageBatchedProcessor, StagePageContext
 from modules.utils.exceptions import OperationCancelledError
@@ -3124,7 +3125,9 @@ class StageBatchedCancellationTests(unittest.TestCase):
                 page, index=0, total_images=1, export_settings={}
             )
 
-        materialize.assert_called_once_with(result)
+        materialize.assert_called_once_with(
+            result, check_cancelled=processor._raise_if_cancelled
+        )
         processor._restore_render_project_state.assert_called_once_with(page)
         # 체크포인트가 적중했으므로 전용 렌더 워커에 제출할 필요가 없다.
         processor._reserve_render_output_path.assert_not_called()
@@ -3202,6 +3205,166 @@ class StageBatchedCancellationTests(unittest.TestCase):
         self.assertEqual(len(processor._pending_render_jobs), 1)
         submitted_job = fake_executor.submit.call_args.args[1]
         self.assertEqual(submitted_job.output_path, "fresh.png")
+
+    def test_app_cancel_after_queued_render_encoding(self) -> None:
+        self._assert_app_cancel_at_render_boundary("encode")
+
+    def test_app_cancel_after_checkpoint_fsync(self) -> None:
+        self._assert_app_cancel_at_render_boundary("fsync")
+
+    def test_app_cancel_after_existing_checkpoint_hit(self) -> None:
+        self._assert_app_cancel_at_render_boundary("existing_hit")
+
+    def _assert_app_cancel_at_render_boundary(self, boundary: str) -> None:
+        from PySide6 import QtCore, QtTest, QtWidgets
+
+        from app.controllers.task_runner import TaskRunnerController
+        from app.thread_worker import GenericWorker
+        from controller import ComicTranslate
+        from tests.test_render_backpressure import _page, _processor
+        from tests.test_render_worker import _render_settings
+
+        class BatchHost(QtCore.QObject):
+            cancel_current_task = ComicTranslate.cancel_current_task
+            is_current_task_cancelled = ComicTranslate.is_current_task_cancelled
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        processor, _ = _processor()
+        del processor._ensure_render_executor
+        processor._render_executor = None
+        processor._lazy_render_context = lambda _ctx: (_render_settings(), "ko")
+        processor._persist_stage_rates = mock.Mock()
+        processor._shutdown_page_cache_executor = mock.Mock()
+        processor._write_run_report = mock.Mock()
+        processor._shutdown_render_executor = mock.Mock(wraps=processor._shutdown_render_executor)
+        page = _page(1)
+        page.no_text_detected = True
+        state = {"viewer_state": {}}
+        processor._ensure_page_state = lambda _path: state
+
+        host = BatchHost()
+        for name, value in vars(processor.main_page).items():
+            if name != "is_current_task_cancelled":
+                setattr(host, name, value)
+        host.current_worker = None
+        host._batch_active = True
+        host._batch_pause_requested = host._batch_cancel_requested = False
+        host._active_batch_callback_token = object()
+        host.threadpool = QtCore.QThreadPool()
+        host.task_runner_ctrl = TaskRunnerController(host)
+        processor.main_page = host
+        queued = boundary == "encode"
+        existing = boundary == "existing_hit"
+        at_boundary = threading.Event()
+        resume_publish = threading.Event()
+        submitted = threading.Event()
+        resume_owner = threading.Event()
+        finished, errors = mock.Mock(), mock.Mock()
+
+        def run_stage() -> None:
+            failure = None
+            try:
+                processor._submit_or_inline_render(page, index=0, total_images=1, export_settings={})
+                if queued:
+                    submitted.set()
+                    self.assertTrue(resume_owner.wait(8))
+                    processor._raise_if_cancelled()
+            except Exception as exc:
+                failure = exc
+                raise
+            finally:
+                processor._finalize_batch_run(
+                    pages=[page],
+                    policy={},
+                    batch_completed=failure is None,
+                    processing_status=(
+                        "cancelled" if isinstance(failure, OperationCancelledError) else "running"
+                    ),
+                    processing_error=failure,
+                    output_summary={},
+                    autosave_deferral_started=False,
+                    runtime_cleanup_needed=False,
+                )
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            destination = root / "translated.png"
+            processor._reserve_render_output_path = mock.Mock(
+                return_value=(str(destination), str(root), "png")
+            )
+            if not queued:
+                payload = b"synthetic checkpoint output"
+                if existing:
+                    destination.write_bytes(payload)
+                hit = RenderCheckpointResult(
+                    str(destination), str(root), hashlib.sha256(payload).hexdigest(),
+                    None if existing else payload, existing,
+                )
+                processor._prepare_render_checkpoint.return_value = (hit, str(root))
+
+            target, name = {
+                "encode": (render_worker, "write_image_with_format"),
+                "fsync": (os, "fsync"),
+                "existing_hit": (stage_batched_processor, "materialize_render_checkpoint_output"),
+            }[boundary]
+            real_action = getattr(target, name)
+
+            def wait_after_action(*args, **kwargs):
+                result = real_action(*args, **kwargs)
+                at_boundary.set()
+                self.assertTrue(resume_publish.wait(8))
+                return result
+
+            host._active_batch_operation_callback = run_stage
+            with mock.patch.object(target, name, new=wait_after_action):
+                host.task_runner_ctrl.run_threaded(run_stage, None, errors, finished)
+                try:
+                    self.assertTrue(at_boundary.wait(8), f"{boundary} 경계에 도달하지 못함")
+                    self.assertEqual(len(list(root.iterdir())), 1)
+                    self.assertEqual(destination.exists(), existing)
+                    if queued:
+                        self.assertTrue(submitted.wait(8))
+                    owner = host.current_worker
+                    self.assertIsInstance(owner, GenericWorker)
+                    host.cancel_current_task()
+                    self.assertTrue(owner.is_cancelled)
+                    self.assertTrue(host.is_current_task_cancelled())
+                    self.assertFalse(processor._render_cancel_event.is_set())
+                    if queued:
+                        # 후속 실행의 상태로 바뀌어도 제출 시점 소유자의 취소를 봐야 한다.
+                        with (
+                            mock.patch.object(host, "current_worker", GenericWorker(int)),
+                            mock.patch.object(host, "_batch_cancel_requested", False),
+                            mock.patch.object(processor, "_render_cancel_event", threading.Event()),
+                        ):
+                            resume_publish.set()
+                            with self.assertRaises(OperationCancelledError):
+                                processor._pending_render_jobs[0].future.result(timeout=8)
+                finally:
+                    resume_publish.set()
+                    resume_owner.set()
+                    self.assertTrue(host.threadpool.waitForDone(8000))
+                    QtTest.QTest.qWait(20)
+                    app.processEvents()
+
+            self.assertEqual(list(root.iterdir()), [destination] if existing else [])
+            if existing:
+                self.assertEqual(destination.read_bytes(), payload)
+            self.assertEqual(host.render_state_ready.emit.call_count, 0, "취소 후 완료 신호")
+            self.assertEqual(state, {"viewer_state": {}})
+            host.image_ctrl.mark_processing_stage.assert_not_called()
+            processor._mark_page_failed.assert_not_called()
+            errors.assert_called_once()
+            self.assertIs(errors.call_args.args[0][0], OperationCancelledError)
+            finished.assert_called_once_with()
+            processor._write_run_report.assert_called_once()
+            report = processor._write_run_report.call_args.kwargs
+            self.assertEqual(report["processing_status"], "cancelled")
+            self.assertEqual(report["cleanup_status"], "completed")
+            processor._shutdown_render_executor.assert_called_once_with(raise_on_failure=True)
+            self.assertIsNone(processor._render_executor)
+            self.assertEqual(processor._pending_render_jobs, [])
+            self.assertIsNone(page.image)
 
     def test_cache_state_change_cannot_bypass_unobserved_vram_release_gate(self) -> None:
         # 이 테스트들은 미확인 해제를 실패로 처리하는 계약 자체가 대상이다. 그
