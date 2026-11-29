@@ -2124,9 +2124,9 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
                 self.lease_count = 0
 
             @contextmanager
-            def router_inference_lease(self, _settings):
+            def router_inference_lease(self, _settings, **_kwargs):
                 self.lease_count += 1
-                yield
+                yield dict(identity)
 
             def get_translation_cache_identity(self, _settings):
                 return dict(identity)
@@ -2164,7 +2164,10 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
                 )
             self.assertNotIn("translate", snapshot.runtime_identity_sha256)
             self.assertIsNone(engine.hooks["runtime_identity_provider"]())
-            with engine.hooks["inference_lease_factory"]():
+            with engine.hooks["inference_lease_factory"](
+                identity["api_base_url"],
+                identity["model_name"],
+            ):
                 pass
             self.assertEqual(manager.lease_count, 1)
             self.assertEqual(
@@ -2202,7 +2205,10 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
             )
             identity["router_model_generation"] = 2
             with self.assertRaisesRegex(RuntimeError, "runtime identity changed"):
-                with engine.hooks["inference_lease_factory"]():
+                with engine.hooks["inference_lease_factory"](
+                    identity["api_base_url"],
+                    identity["model_name"],
+                ):
                     pass
             main.translation_memory_store.close()
 

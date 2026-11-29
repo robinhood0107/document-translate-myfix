@@ -4,6 +4,7 @@ import json
 import threading
 import tempfile
 import unittest
+from contextlib import contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
@@ -20,7 +21,7 @@ from modules.translation.llm.custom_local_gemma import (
     GemmaLocalServerContextCapacityError,
     GemmaLocalServerResponseError,
 )
-from modules.utils.exceptions import LocalServiceConnectionError
+from modules.utils.exceptions import LocalServiceConnectionError, OperationCancelledError
 from modules.utils.textblock import TextBlock
 from modules.utils.correction_dictionary import apply_translation_result_dictionary
 from modules.utils.project_glossary import project_glossary_sha256
@@ -105,6 +106,32 @@ class CustomLocalGemmaRepetitionGuardTests(unittest.TestCase):
         engine.max_tokens = 512
         engine.timeout = 1
         return engine
+
+    def _configure_managed_route(
+        self,
+        engine: CustomLocalGemmaTranslation,
+        *,
+        identity: dict | None = None,
+    ) -> dict:
+        route_identity = identity or {
+            "managed": True,
+            "api_base_url": engine.api_base_url,
+            "model_name": engine.model,
+            "model_sha256": "a" * 64,
+            "runtime_fingerprint": "runtime-a",
+            "runtime_image_id": "sha256:" + "b" * 64,
+        }
+        engine.configure_runtime_hooks(
+            ensure_runtime=None,
+            runtime_identity_provider=lambda: route_identity,
+            inference_lease_factory=lambda api_base_url, model_name: nullcontext(
+                route_identity
+                if route_identity.get("api_base_url") == api_base_url
+                and route_identity.get("model_name") == model_name
+                else None
+            ),
+        )
+        return route_identity
 
     @staticmethod
     def _blocks(*texts: str) -> list[TextBlock]:
@@ -313,6 +340,65 @@ class CustomLocalGemmaRepetitionGuardTests(unittest.TestCase):
         self.assertNotIn("merged_context", prompts[2])
         self.assertEqual(blocks[0].translation, "하지만 자지가 나를 정복했어.")
         self.assertEqual(engine.last_benchmark_stats["gemma_contextual_merge_fallback_count"], 1)
+
+    def test_managed_contextual_fallback_counts_each_exact_payload(self) -> None:
+        engine = self._engine()
+        engine.source_lang = "English"
+        self._configure_managed_route(engine)
+        blocks = self._blocks("sample")
+        requests_seen: list[tuple[str, dict]] = []
+        responses = [
+            _response({"merged_context": "bad shape"}),
+            _response({"merged_context": "bad shape"}),
+            _response({"block_0": "번역"}),
+        ]
+
+        def fake_get(_url: str, **_kwargs):
+            return _FakeGemmaHTTPResponse(
+                {
+                    "model_alias": engine.model,
+                    "default_generation_settings": {"n_ctx": 1000},
+                }
+            )
+
+        def fake_post(url: str, **kwargs):
+            payload = kwargs["json"]
+            requests_seen.append((url, payload))
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse(
+                    {"prompt": json.dumps(payload["messages"], ensure_ascii=False)}
+                )
+            if url.endswith("/tokenize"):
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            return _FakeGemmaHTTPResponse(responses.pop(0))
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=fake_get,
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ),
+        ):
+            engine.translate(blocks, np.zeros((1, 1, 3), dtype=np.uint8), "")
+
+        applied = [
+            payload for url, payload in requests_seen if url.endswith("/apply-template")
+        ]
+        generated = [
+            payload for url, payload in requests_seen if url.endswith("/chat/completions")
+        ]
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(applied, generated)
+        self.assertEqual(len(generated), 3)
+        self.assertEqual(len({json.dumps(payload, sort_keys=True) for payload in generated}), 3)
+        self.assertEqual(engine.last_benchmark_stats["gemma_http_attempt_count"], 12)
+        self.assertEqual(engine.last_benchmark_stats["gemma_contextual_merge_fallback_count"], 1)
+        self.assertEqual(blocks[0].translation, "번역")
 
     def test_retired_grouped_attribute_cannot_dispatch_grouped(self) -> None:
         engine = self._engine()
@@ -639,7 +725,7 @@ class CustomLocalGemmaRepetitionGuardTests(unittest.TestCase):
         )
         self._assert_grouped_telemetry_zero(engine)
 
-    def test_context_capacity_http_400_is_split_retryable_without_transport_retry(self) -> None:
+    def test_context_capacity_http_400_stops_without_transport_retry(self) -> None:
         engine = self._engine()
         response = _FakeGemmaHTTPResponse(
             {"error": {"message": "prompt exceeds the context window limit"}},
@@ -661,6 +747,733 @@ class CustomLocalGemmaRepetitionGuardTests(unittest.TestCase):
         self.assertEqual(post.call_count, 1)
         self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 1)
         self.assertEqual(engine._current_benchmark_stats["gemma_request_retry_count"], 0)
+        self.assertFalse(engine._current_benchmark_stats["gemma_context_capacity_split_count"])
+
+    def test_unmanaged_context_capacity_uses_contextual_fallback(self) -> None:
+        engine = self._engine()
+        blocks = self._blocks("first", "second")
+        chat_requests: list[dict] = []
+
+        def fake_post(url: str, **kwargs):
+            self.assertTrue(url.endswith("/chat/completions"), url)
+            chat_requests.append(kwargs["json"])
+            if len(chat_requests) == 1:
+                return _FakeGemmaHTTPResponse(
+                    {"error": {"message": "prompt exceeds the context window limit"}},
+                    status_code=400,
+                )
+            return _FakeGemmaHTTPResponse(_response({"block_0": "번역"}))
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get"
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ) as post,
+        ):
+            result = engine.translate(
+                blocks,
+                np.zeros((1, 1, 3), dtype=np.uint8),
+                "",
+            )
+
+        self.assertIs(result, blocks)
+        self.assertEqual([block.translation for block in result], ["번역", "번역"])
+        get.assert_not_called()
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(len(chat_requests), 3)
+        self.assertEqual(engine.last_benchmark_stats["gemma_http_attempt_count"], 3)
+        self.assertEqual(
+            engine.last_benchmark_stats["gemma_contextual_merge_fallback_count"],
+            1,
+        )
+
+    def test_managed_context_capacity_fallback_rechecks_each_payload(self) -> None:
+        engine = self._engine()
+        self._configure_managed_route(engine)
+        blocks = self._blocks("first", "second")
+        requests_seen: list[tuple[str, dict]] = []
+        chat_count = 0
+
+        def fake_get(_url: str, **_kwargs):
+            return _FakeGemmaHTTPResponse(
+                {
+                    "model_alias": engine.model,
+                    "default_generation_settings": {"n_ctx": 1000},
+                }
+            )
+
+        def fake_post(url: str, **kwargs):
+            nonlocal chat_count
+            payload = kwargs["json"]
+            requests_seen.append((url, payload))
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse({"prompt": json.dumps(payload)})
+            if url.endswith("/tokenize"):
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            chat_count += 1
+            if chat_count == 1:
+                return _FakeGemmaHTTPResponse(
+                    {"error": {"message": "prompt exceeds the context window limit"}},
+                    status_code=400,
+                )
+            return _FakeGemmaHTTPResponse(_response({"block_0": "번역"}))
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=fake_get,
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ) as post,
+        ):
+            result = engine.translate(
+                blocks,
+                np.zeros((1, 1, 3), dtype=np.uint8),
+                "",
+            )
+
+        applied = [payload for url, payload in requests_seen if url.endswith("/apply-template")]
+        generated = [payload for url, payload in requests_seen if url.endswith("/chat/completions")]
+        self.assertIs(result, blocks)
+        self.assertEqual([block.translation for block in result], ["번역", "번역"])
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(post.call_count, 9)
+        self.assertEqual(applied, generated)
+        self.assertEqual(len(generated), 3)
+        self.assertEqual(engine.last_benchmark_stats["gemma_http_attempt_count"], 12)
+        self.assertEqual(
+            engine.last_benchmark_stats["gemma_contextual_merge_fallback_count"],
+            1,
+        )
+
+    def test_managed_probe_transport_error_uses_request_retry(self) -> None:
+        engine = self._engine()
+        engine.request_retry_total_attempts = 2
+        engine.request_retry_backoff_seconds = (0.0,)
+        identity = self._configure_managed_route(engine)
+        requests_seen: list[str] = []
+        get_calls = 0
+
+        def fake_get(_url: str, **_kwargs):
+            nonlocal get_calls
+            get_calls += 1
+            if get_calls == 1:
+                raise requests.ConnectionError("temporary probe outage")
+            return _FakeGemmaHTTPResponse(
+                {
+                    "model_alias": engine.model,
+                    "default_generation_settings": {"n_ctx": 1000},
+                }
+            )
+
+        def fake_post(url: str, **kwargs):
+            requests_seen.append(url)
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse({"prompt": "rendered prompt"})
+            if url.endswith("/tokenize"):
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            return _FakeGemmaHTTPResponse(_response({"translation": "번역"}))
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=fake_get,
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ) as post,
+            mock.patch.object(engine, "_sleep_before_request_retry"),
+        ):
+            response = engine._request_translation("system", "user")
+
+        self.assertEqual(response["choices"][0]["message"]["content"], '{"translation": "번역"}')
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(
+            requests_seen,
+            [
+                f"{engine.api_base_url[:-3]}/apply-template",
+                f"{engine.api_base_url[:-3]}/tokenize",
+                f"{engine.api_base_url}/chat/completions",
+            ],
+        )
+        self.assertEqual(post.call_count, 3)
+        self.assertEqual(engine._current_benchmark_stats["gemma_request_retry_count"], 1)
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_retry_count"], 1)
+        self.assertTrue(identity["managed"])
+
+    def test_managed_request_retry_rechecks_context_budget(self) -> None:
+        engine = self._engine()
+        engine.request_retry_total_attempts = 2
+        engine.request_retry_backoff_seconds = (0.0,)
+        identity = self._configure_managed_route(engine)
+        instance_identities = iter(
+            [
+                ("container-a", "started-a"),
+                ("container-a", "started-a"),
+                ("container-b", "started-b"),
+                ("container-b", "started-b"),
+            ]
+        )
+        engine.configure_runtime_hooks(
+            ensure_runtime=None,
+            runtime_identity_provider=lambda: identity,
+            runtime_instance_provider=lambda: next(instance_identities),
+            inference_lease_factory=lambda _api_url, _model: nullcontext(identity),
+        )
+        changed_instance_error = GemmaLocalServerContextCapacityError(
+            "The replacement runtime has a smaller context window."
+        )
+
+        with (
+            mock.patch.object(
+                engine,
+                "_check_managed_context_budget",
+                side_effect=[None, changed_instance_error],
+            ) as check_budget,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=requests.ConnectionError("temporary chat failure"),
+            ) as post,
+            mock.patch.object(engine, "_sleep_before_request_retry"),
+        ):
+            with self.assertRaises(GemmaLocalServerContextCapacityError):
+                engine._request_translation("system", "user")
+
+        self.assertEqual(check_budget.call_count, 2)
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 1)
+
+    def test_managed_cancel_after_probe_stops_remaining_requests(self) -> None:
+        engine = self._engine()
+        identity = self._configure_managed_route(engine)
+        cancelled = False
+
+        def fake_get(_url: str, **_kwargs):
+            nonlocal cancelled
+            cancelled = True
+            return _FakeGemmaHTTPResponse(
+                {
+                    "model_alias": engine.model,
+                    "default_generation_settings": {"n_ctx": 1000},
+                }
+            )
+
+        engine.configure_runtime_hooks(
+            ensure_runtime=None,
+            runtime_identity_provider=lambda: identity,
+            inference_lease_factory=lambda _api_url, _model: nullcontext(identity),
+            cancel_checker=lambda: cancelled,
+        )
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=fake_get,
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post"
+            ) as post,
+        ):
+            with self.assertRaises(OperationCancelledError):
+                engine._request_translation("system", "user")
+
+        self.assertEqual(get.call_count, 1)
+        post.assert_not_called()
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 1)
+
+    def test_managed_cancel_after_tokenize_stops_chat(self) -> None:
+        engine = self._engine()
+        identity = self._configure_managed_route(engine)
+        cancelled = False
+        requests_seen: list[str] = []
+
+        def fake_post(url: str, **_kwargs):
+            nonlocal cancelled
+            requests_seen.append(url)
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse({"prompt": "rendered prompt"})
+            if url.endswith("/tokenize"):
+                cancelled = True
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            raise AssertionError("chat must not run after cancellation")
+
+        engine.configure_runtime_hooks(
+            ensure_runtime=None,
+            runtime_identity_provider=lambda: identity,
+            inference_lease_factory=lambda _api_url, _model: nullcontext(identity),
+            cancel_checker=lambda: cancelled,
+        )
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                return_value=_FakeGemmaHTTPResponse(
+                    {
+                        "model_alias": engine.model,
+                        "default_generation_settings": {"n_ctx": 1000},
+                    }
+                ),
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ) as post,
+        ):
+            with self.assertRaises(OperationCancelledError):
+                engine._request_translation("system", "user")
+
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(
+            requests_seen,
+            [
+                f"{engine.api_base_url[:-3]}/apply-template",
+                f"{engine.api_base_url[:-3]}/tokenize",
+            ],
+        )
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 3)
+
+    def test_standalone_identity_change_after_probe_blocks_chat(self) -> None:
+        engine = self._engine()
+        identity = self._configure_managed_route(engine)
+        changed_identity = {**identity, "runtime_fingerprint": "runtime-b"}
+        current_identity = [identity]
+        requests_seen: list[str] = []
+
+        def fake_post(url: str, **_kwargs):
+            requests_seen.append(url)
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse({"prompt": "rendered prompt"})
+            if url.endswith("/tokenize"):
+                current_identity[0] = changed_identity
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            raise AssertionError("chat must not use a proof from another runtime identity")
+
+        engine.configure_runtime_hooks(
+            ensure_runtime=None,
+            runtime_identity_provider=lambda: current_identity[0],
+            inference_lease_factory=lambda _api_url, _model: nullcontext(identity),
+        )
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                return_value=_FakeGemmaHTTPResponse(
+                    {
+                        "model_alias": engine.model,
+                        "default_generation_settings": {"n_ctx": 1000},
+                    }
+                ),
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ) as post,
+        ):
+            with self.assertRaises(GemmaLocalServerContextCapacityError):
+                engine._request_translation("system", "user")
+
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(
+            requests_seen,
+            [
+                f"{engine.api_base_url[:-3]}/apply-template",
+                f"{engine.api_base_url[:-3]}/tokenize",
+            ],
+        )
+        self.assertEqual(post.call_count, 2)
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 3)
+
+    def test_router_lease_covers_budget_probes_and_chat(self) -> None:
+        engine = self._engine()
+        identity = {
+            "managed": True,
+            "router": True,
+            "api_base_url": engine.api_base_url,
+            "model_name": engine.model,
+            "router_fingerprint": "router-a",
+        }
+        lease_active = False
+
+        @contextmanager
+        def inference_lease(_api_url: str, _model: str):
+            nonlocal lease_active
+            lease_active = True
+            try:
+                yield identity
+            finally:
+                lease_active = False
+
+        engine.configure_runtime_hooks(
+            ensure_runtime=None,
+            runtime_identity_provider=lambda: identity,
+            inference_lease_factory=inference_lease,
+        )
+
+        def fake_get(_url: str, **_kwargs):
+            self.assertTrue(lease_active)
+            return _FakeGemmaHTTPResponse(
+                {
+                    "model_alias": engine.model,
+                    "default_generation_settings": {"n_ctx": 1000},
+                }
+            )
+
+        def fake_post(url: str, **_kwargs):
+            self.assertTrue(lease_active)
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse({"prompt": "rendered prompt"})
+            if url.endswith("/tokenize"):
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            return _FakeGemmaHTTPResponse(_response({"translation": "번역"}))
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=fake_get,
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ) as post,
+        ):
+            engine._request_translation("system", "user")
+
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(post.call_count, 3)
+        self.assertFalse(lease_active)
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 4)
+
+    def test_managed_probe_invalid_json_fails_closed_before_chat(self) -> None:
+        engine = self._engine()
+        self._configure_managed_route(engine)
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                return_value=_FakeGemmaHTTPResponse(ValueError("invalid JSON")),
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post"
+            ) as post,
+        ):
+            with self.assertRaises(GemmaLocalServerContextCapacityError):
+                engine._request_translation("system", "user")
+
+        self.assertEqual(get.call_count, 1)
+        post.assert_not_called()
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 1)
+
+    def test_managed_probe_http_error_keeps_connection_error_contract(self) -> None:
+        engine = self._engine()
+        self._configure_managed_route(engine)
+        error = requests.HTTPError("probe request was rejected")
+        error.response = _FakeGemmaHTTPResponse({}, status_code=400)
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=error,
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post"
+            ) as post,
+        ):
+            with self.assertRaises(LocalServiceConnectionError):
+                engine._request_translation("system", "user")
+
+        self.assertEqual(get.call_count, 1)
+        post.assert_not_called()
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 1)
+
+    def test_managed_over_budget_request_stops_before_chat_and_preserves_translation(self) -> None:
+        engine = self._engine()
+        engine.max_tokens = 4
+        self._configure_managed_route(engine)
+        blocks = self._blocks("一")
+        blocks[0].translation = "기존 번역"
+        requests_seen: list[tuple[str, dict | None]] = []
+        props_response = _FakeGemmaHTTPResponse(
+            {
+                "model_alias": engine.model,
+                "default_generation_settings": {"n_ctx": 6},
+            }
+        )
+
+        def fake_get(_url: str, **_kwargs):
+            return props_response
+
+        def fake_post(url: str, **kwargs):
+            requests_seen.append((url, kwargs.get("json")))
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse({"prompt": "rendered prompt"})
+            if url.endswith("/tokenize"):
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            return _FakeGemmaHTTPResponse(_response({"translation": "새 번역"}))
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=fake_get,
+            ),
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ),
+        ):
+            with self.assertRaises(GemmaLocalServerContextCapacityError):
+                engine.translate(blocks, np.zeros((1, 1, 3), dtype=np.uint8), "")
+
+        self.assertEqual([url for url, _payload in requests_seen], [
+            f"{engine.api_base_url[:-3]}/apply-template",
+            f"{engine.api_base_url[:-3]}/tokenize",
+        ])
+        self.assertEqual(blocks[0].translation, "기존 번역")
+        self.assertEqual(engine.last_benchmark_stats["gemma_http_attempt_count"], 3)
+        self.assertEqual(engine.last_benchmark_stats["gemma_logical_request_count"], 1)
+        self.assertEqual(engine.last_benchmark_stats["gemma_strict_single_retry_count"], 0)
+        self.assertEqual(engine.last_benchmark_stats["gemma_contextual_merge_fallback_count"], 0)
+
+    def test_managed_budget_rejects_multimodal_payload_without_text_token_count(self) -> None:
+        engine = self._engine()
+        identity = self._configure_managed_route(engine)
+        payload = {
+            "model": engine.model,
+            "max_completion_tokens": engine.max_tokens,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": "data:image/png;base64,AA=="},
+                        }
+                    ],
+                }
+            ],
+        }
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get"
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post"
+            ) as post,
+        ):
+            with self.assertRaises(GemmaLocalServerContextCapacityError):
+                engine._check_managed_context_budget(payload, identity)
+
+        get.assert_not_called()
+        post.assert_not_called()
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 0)
+
+    def test_managed_budget_counts_exact_chat_payload_and_output_boundary(self) -> None:
+        engine = self._engine()
+        engine.max_tokens = 4
+        self._configure_managed_route(engine)
+        blocks = self._blocks("一")
+        requests_seen: list[tuple[str, dict]] = []
+
+        def fake_get(_url: str, **_kwargs):
+            return _FakeGemmaHTTPResponse(
+                {
+                    "model_alias": engine.model,
+                    "default_generation_settings": {"n_ctx": 7},
+                }
+            )
+
+        def fake_post(url: str, **kwargs):
+            payload = kwargs["json"]
+            requests_seen.append((url, payload))
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse({"prompt": "rendered <|special|> prompt"})
+            if url.endswith("/tokenize"):
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            return _FakeGemmaHTTPResponse(_response({"translation": "하나"}))
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=fake_get,
+            ),
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ),
+        ):
+            engine.translate(blocks, np.zeros((1, 1, 3), dtype=np.uint8), "")
+
+        applied_payload = next(
+            payload for url, payload in requests_seen if url.endswith("/apply-template")
+        )
+        token_payload = next(
+            payload for url, payload in requests_seen if url.endswith("/tokenize")
+        )
+        chat_payload = next(
+            payload for url, payload in requests_seen if url.endswith("/chat/completions")
+        )
+        self.assertEqual(applied_payload, chat_payload)
+        self.assertEqual(
+            token_payload,
+            {
+                "model": engine.model,
+                "content": "rendered <|special|> prompt",
+                "add_special": True,
+                "parse_special": True,
+            },
+        )
+        self.assertEqual(chat_payload["max_completion_tokens"], 4)
+        self.assertEqual(
+            chat_payload["messages"][0]["content"][0]["type"],
+            "text",
+        )
+        self.assertEqual(blocks[0].translation, "하나")
+        self.assertEqual(engine.last_benchmark_stats["gemma_http_attempt_count"], 4)
+
+    def test_managed_http_retry_reuses_precheck_for_same_payload_and_identity(self) -> None:
+        engine = self._engine()
+        engine.max_tokens = 4
+        engine.request_retry_total_attempts = 2
+        engine.request_retry_backoff_seconds = (0.0,)
+        identity = self._configure_managed_route(engine)
+        blocks = self._blocks("一")
+        requests_seen: list[tuple[str, dict]] = []
+        lease_requests: list[tuple[str, str]] = []
+        unavailable = _FakeGemmaHTTPResponse(
+            {"error": {"message": "temporarily unavailable"}},
+            status_code=503,
+        )
+
+        def lease_factory(api_base_url: str, model_name: str):
+            lease_requests.append((api_base_url, model_name))
+            return nullcontext(identity)
+
+        engine.configure_runtime_hooks(
+            ensure_runtime=None,
+            runtime_identity_provider=lambda: identity,
+            inference_lease_factory=lease_factory,
+        )
+
+        def fake_get(_url: str, **_kwargs):
+            return _FakeGemmaHTTPResponse(
+                {
+                    "model_alias": engine.model,
+                    "default_generation_settings": {"n_ctx": 7},
+                }
+            )
+
+        def fake_post(url: str, **kwargs):
+            payload = kwargs["json"]
+            requests_seen.append((url, payload))
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse({"prompt": "rendered prompt"})
+            if url.endswith("/tokenize"):
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            if sum(url.endswith("/chat/completions") for url, _ in requests_seen) == 1:
+                return unavailable
+            return _FakeGemmaHTTPResponse(_response({"translation": "하나"}))
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=fake_get,
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ),
+            mock.patch.object(engine, "_sleep_before_request_retry"),
+        ):
+            engine.translate(blocks, np.zeros((1, 1, 3), dtype=np.uint8), "")
+
+        generated = [
+            payload for url, payload in requests_seen if url.endswith("/chat/completions")
+        ]
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(len(generated), 2)
+        self.assertEqual(generated[0], generated[1])
+        self.assertEqual(lease_requests, [(engine.api_base_url, engine.model)] * 2)
+        self.assertEqual(engine.last_benchmark_stats["gemma_http_attempt_count"], 5)
+        self.assertEqual(engine.last_benchmark_stats["gemma_http_retry_count"], 1)
+        self.assertEqual(blocks[0].translation, "하나")
+
+    def test_managed_strict_retry_rechecks_its_different_payload(self) -> None:
+        engine = self._engine()
+        engine.max_tokens = 4
+        self._configure_managed_route(engine)
+        blocks = self._blocks("一")
+        requests_seen: list[tuple[str, dict]] = []
+        responses = [
+            _response({"unexpected": "value"}),
+            _response({"translation": "하나"}),
+        ]
+
+        def fake_get(_url: str, **_kwargs):
+            return _FakeGemmaHTTPResponse(
+                {
+                    "model_alias": engine.model,
+                    "default_generation_settings": {"n_ctx": 1000},
+                }
+            )
+
+        def fake_post(url: str, **kwargs):
+            payload = kwargs["json"]
+            requests_seen.append((url, payload))
+            if url.endswith("/apply-template"):
+                return _FakeGemmaHTTPResponse(
+                    {"prompt": str(payload["messages"][0]["content"][0]["text"])}
+                )
+            if url.endswith("/tokenize"):
+                return _FakeGemmaHTTPResponse(
+                    {"model": engine.model, "tokens": [1, 2, 3]}
+                )
+            return _FakeGemmaHTTPResponse(responses.pop(0))
+
+        with (
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.get",
+                side_effect=fake_get,
+            ) as get,
+            mock.patch(
+                "modules.translation.llm.custom_local_gemma.requests.post",
+                side_effect=fake_post,
+            ),
+        ):
+            engine.translate(blocks, np.zeros((1, 1, 3), dtype=np.uint8), "")
+
+        applied = [
+            payload for url, payload in requests_seen if url.endswith("/apply-template")
+        ]
+        generated = [
+            payload for url, payload in requests_seen if url.endswith("/chat/completions")
+        ]
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(len(applied), 2)
+        self.assertEqual(applied, generated)
+        self.assertNotEqual(generated[0], generated[1])
+        self.assertEqual(engine.last_benchmark_stats["gemma_http_attempt_count"], 8)
+        self.assertEqual(engine.last_benchmark_stats["gemma_strict_single_retry_count"], 1)
+        self.assertEqual(blocks[0].translation, "하나")
 
     def test_general_http_400_fails_immediately(self) -> None:
         engine = self._engine()
@@ -1717,6 +2530,29 @@ class CustomLocalGemmaRepetitionGuardTests(unittest.TestCase):
                     0,
                 )
 
+
+    def test_context_capacity_http_400_is_split_retryable_without_transport_retry(self) -> None:
+        engine = self._engine()
+        response = _FakeGemmaHTTPResponse(
+            {"error": {"message": "prompt exceeds the context window limit"}},
+            status_code=400,
+        )
+
+        with mock.patch(
+            "modules.translation.llm.custom_local_gemma.requests.post",
+            return_value=response,
+        ) as post:
+            with self.assertRaises(GemmaLocalServerContextCapacityError):
+                engine._request_translation(
+                    "system",
+                    "user",
+                    expected_keys=["translation"],
+                    request_mode=GEMMA_REQUEST_MODE_CONTEXTUAL_SINGLE,
+                )
+
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 1)
+        self.assertEqual(engine._current_benchmark_stats["gemma_request_retry_count"], 0)
 
 if __name__ == "__main__":
     unittest.main()
