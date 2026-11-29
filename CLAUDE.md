@@ -36,17 +36,23 @@ follow-up absence is observed twice, at least 300 seconds apart, once per chain
 start; each job still re-checks ownership, containers, and GPU state without
 that wait.
 
-Setup and launch are separate Windows entrypoints. `setup*.bat` (core tier,
-including PaddleOCR VL Spotting geometry support) and `setup_full*.bat` (adds
-MangaLMM plus the full-only MIT 48px AR/CTC OCR assets) run the shared PowerShell bootstrap, which owns the isolated venvs,
+Setup and launch are separate Windows entrypoints. `setup.bat` and
+`setup_cuda13.bat` provision the core tier (HunyuanOCR, PaddleOCR VL crop, Gemma).
+The crop route uses detector and text-block geometry. `setup_full.bat` and
+`setup_full_cuda13.bat` add MangaLMM, the separate full-page PaddleOCR VL Spotting
+runtime, and the full-only MIT 48px AR/CTC OCR assets. All four use the shared
+PowerShell bootstrap, which owns the isolated venvs,
 complete default application-model seal, and managed model volumes and never
 launches the application. `run_comic.bat` and `run_comic_cuda13.bat`
 remain dedicated CUDA12/CUDA13 launch entrypoints and must never create a venv,
 install packages, download models, pull images, create volumes, or invoke a
-`prepare_*` script. The application never repairs installation state; missing
-core seals fail before page work with `setup*.bat`; MangaLMM and selected MIT
-48px assets require `setup_full*.bat`. MIT 48px assets stay out of the
-core/default OCR profile, and the app does not download or substitute them.
+`prepare_*` script. The application never repairs installation state.
+Missing or invalid core seals require the matching `setup.bat` or
+`setup_cuda13.bat` before the app starts. If the selected MangaLMM,
+PaddleOCR VL Spotting, or MIT 48px AR/CTC OCR lacks the required installation
+state, run the matching `setup_full.bat` or `setup_full_cuda13.bat` before page
+work starts. MIT 48px assets stay out of the core/default OCR profile, and the
+app does not download or substitute them.
 Treat Python 3.12 x64, WSL2,
 Docker Desktop, and the NVIDIA driver as prerequisites. Keep CI fast and source-contract-only; do not add a clean
 Windows package/model bootstrap job, but enforce release dependency closure.
