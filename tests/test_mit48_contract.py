@@ -2405,6 +2405,7 @@ def test_ocr_cache_gate_handles_malformed_install_state(
 
 def test_manual_batch_preflights_mit48_before_loading_pages(monkeypatch) -> None:
     from app.controllers import manual_workflow
+    from controller import ComicTranslate
 
     _patch_core_mit48_windows_state(monkeypatch)
     paths = ["example_page_a", "example_page_b"]
@@ -2422,7 +2423,7 @@ def test_manual_batch_preflights_mit48_before_loading_pages(monkeypatch) -> None
         pipeline=SimpleNamespace(cache_manager=object()),
         loading=SimpleNamespace(setVisible=mock.Mock()),
         disable_hbutton_group=mock.Mock(),
-        run_threaded=lambda work, *_callbacks: work(),
+        run_threaded=mock.Mock(),
     )
     workflow = object.__new__(manual_workflow.ManualWorkflowController)
     workflow.main = main
@@ -2433,11 +2434,173 @@ def test_manual_batch_preflights_mit48_before_loading_pages(monkeypatch) -> None
     workflow._show_manual_busy = mock.Mock(return_value=object())
     workflow._load_page_image = mock.Mock(side_effect=AssertionError("page load ran"))
     monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+    show_error = mock.Mock()
+    monkeypatch.setattr(manual_workflow.Messages, "show_error", show_error)
+    main.manual_workflow_ctrl = workflow
 
-    with pytest.raises(RuntimeError, match="setup_full"):
-        workflow.ocr()
+    ComicTranslate.ocr(main)
 
+    show_error.assert_called_once()
+    assert "setup_full" in show_error.call_args.args[1]
+    main.run_threaded.assert_not_called()
+    workflow._prepare_multi_page_context.assert_not_called()
     workflow._load_page_image.assert_not_called()
+
+
+def test_manual_ocr_preflights_full_runtime_seal_before_loading_pages(monkeypatch) -> None:
+    from app.controllers import manual_workflow
+    from controller import ComicTranslate
+
+    state = _patch_core_mit48_windows_state(monkeypatch)
+    state["provisioned_tier"] = "full"
+    state["managed_runtimes"] = [
+        {"name": "HunyuanOCR", "runtime_name": "HunyuanOCR-llama.cpp"},
+        {"name": "PaddleOCR VL", "runtime_name": "PaddleOCR-VL-llama.cpp"},
+        {"name": "Gemma", "runtime_name": "Gemma"},
+    ]
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL Spotting",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_page_a", "example_page_b"]
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "English"),
+        lang_mapping={"English": "English"},
+        image_states={path: {"blk_list": [object()], "source_lang": "English"} for path in paths},
+        pipeline=SimpleNamespace(cache_manager=object()),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+    )
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths)
+    workflow._prepare_multi_page_context = mock.Mock(
+        return_value={"current_file": paths[0], "current_page_unloaded": False}
+    )
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    workflow._load_page_image = mock.Mock(
+        return_value=np.zeros((8, 8, 3), dtype=np.uint8)
+    )
+    ocr_processor = mock.Mock()
+    ocr_processor.initialize.side_effect = RuntimeError("OCR runtime initialization reached")
+    ocr_factory = mock.Mock(return_value=ocr_processor)
+    monkeypatch.setattr(manual_workflow, "OCRProcessor", ocr_factory)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+    show_error = mock.Mock()
+    monkeypatch.setattr(manual_workflow.Messages, "show_error", show_error)
+    main.manual_workflow_ctrl = workflow
+
+    ComicTranslate.ocr(main)
+
+    show_error.assert_called_once()
+    assert "setup_full" in show_error.call_args.args[1]
+    main.run_threaded.assert_not_called()
+    main.loading.setVisible.assert_not_called()
+    main.disable_hbutton_group.assert_not_called()
+    workflow._load_page_image.assert_not_called()
+    workflow._prepare_multi_page_context.assert_not_called()
+    ocr_factory.assert_not_called()
+    ocr_processor.initialize.assert_not_called()
+
+
+def test_manual_ocr_preflights_only_languages_used_by_multiselected_pages(
+    monkeypatch,
+) -> None:
+    from app.controllers import manual_workflow
+
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL Spotting",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_page_a", "example_page_b", "example_page_c", "example_page_d"]
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "CurrentLanguage"),
+        lang_mapping={"CurrentLanguage": "Chinese", "PageLanguage": "Japanese"},
+        image_states={
+            paths[0]: {"blk_list": [object()], "source_lang": "PageLanguage"},
+            paths[1]: {"blk_list": [], "source_lang": "UnusedLanguage"},
+            paths[2]: {"blk_list": [object()]},
+        },
+        pipeline=SimpleNamespace(cache_manager=object()),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+    )
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths)
+    workflow._prepare_multi_page_context = mock.Mock(
+        return_value={"current_file": paths[0], "current_page_unloaded": False}
+    )
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    preflight = mock.Mock()
+    monkeypatch.setattr(manual_workflow, "assert_selected_windows_models_installed", preflight)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+
+    workflow.ocr()
+
+    assert {
+        call.args[1] for call in preflight.call_args_list
+    } == {"Chinese", "Japanese"}
+    assert all(call.kwargs == {"ocr_only": True} for call in preflight.call_args_list)
+    main.run_threaded.assert_called_once()
+
+
+def test_manual_ocr_single_block_preflights_current_source_language(monkeypatch) -> None:
+    from app.controllers import manual_workflow
+
+    settings = SimpleNamespace(
+        get_tool_selection=lambda key: {
+            "ocr": "PaddleOCR VL",
+            "inpainter": "LaMa",
+            "translator": "",
+        }.get(key, ""),
+        is_gpu_enabled=lambda: False,
+    )
+    paths = ["example_page_a", "example_page_b"]
+    main = SimpleNamespace(
+        tr=lambda text: text,
+        settings_page=settings,
+        s_combo=SimpleNamespace(currentText=lambda: "CurrentLanguage"),
+        lang_mapping={"CurrentLanguage": "Chinese"},
+        image_states={
+            paths[0]: {"blk_list": [object()], "source_lang": "Japanese"},
+            paths[1]: {"blk_list": [object()], "source_lang": "Korean"},
+        },
+        pipeline=SimpleNamespace(
+            cache_manager=object(),
+            OCR_image=mock.Mock(),
+        ),
+        loading=SimpleNamespace(setVisible=mock.Mock()),
+        disable_hbutton_group=mock.Mock(),
+        run_threaded=mock.Mock(),
+        webtoon_mode=False,
+    )
+    workflow = object.__new__(manual_workflow.ManualWorkflowController)
+    workflow.main = main
+    workflow._selected_page_paths = mock.Mock(return_value=paths)
+    workflow._show_manual_busy = mock.Mock(return_value=object())
+    preflight = mock.Mock()
+    monkeypatch.setattr(manual_workflow, "assert_selected_windows_models_installed", preflight)
+    monkeypatch.setattr(manual_workflow, "validate_ocr", lambda _main: True)
+
+    workflow.ocr(single_block=True)
+
+    preflight.assert_called_once_with(settings, "Chinese", ocr_only=True)
+    main.run_threaded.assert_called_once()
 
 
 

@@ -26,7 +26,10 @@ from modules.utils.ocr_quality import summarize_ocr_quality
 from modules.utils.pipeline_config import validate_ocr, validate_translator
 from modules.utils.textblock import sort_blk_list
 from modules.utils.translator_utils import is_there_text, format_translations, set_upper_case
-from modules.utils.windows_installation import assert_selected_mit48_assets_installed
+from modules.utils.windows_installation import (
+    assert_selected_mit48_assets_installed,
+    assert_selected_windows_models_installed,
+)
 from pipeline.webtoon_utils import get_visible_text_items, get_first_visible_block
 
 if TYPE_CHECKING:
@@ -261,7 +264,28 @@ class ManualWorkflowController:
         if not validate_ocr(self.main):
             return
         selected_paths = self._selected_page_paths()
-        if len(selected_paths) > 1 and not single_block:
+        do_multiselected = len(selected_paths) > 1 and not single_block
+        source_languages = {self.main.s_combo.currentText()}
+        if do_multiselected:
+            source_languages = set()
+            source_lang_fallback = self.main.s_combo.currentText()
+            for file_path in selected_paths:
+                state = self.main.image_states.get(file_path, {})
+                if state.get("blk_list", []):
+                    source_languages.add(
+                        state.get("source_lang", source_lang_fallback)
+                    )
+        try:
+            for source_lang in source_languages:
+                assert_selected_windows_models_installed(
+                    self.main.settings_page,
+                    self.main.lang_mapping.get(source_lang, source_lang),
+                    ocr_only=True,
+                )
+        except RuntimeError as error:
+            Messages.show_error(self.main, str(error), duration=None, closable=True)
+            return
+        if do_multiselected:
             self.main.loading.setVisible(True)
             self.main.disable_hbutton_group()
             busy_dialog = self._show_manual_busy(self.main.tr("Preparing OCR..."))
