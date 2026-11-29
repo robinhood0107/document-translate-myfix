@@ -9,9 +9,11 @@ import logging
 import os
 import re
 import time
+from urllib.parse import urlencode
 
 import numpy as np
 import requests
+from PySide6.QtCore import QCoreApplication
 
 from .base import BaseLLMTranslation
 from ...utils.textblock import TextBlock
@@ -21,7 +23,7 @@ from ...utils.project_glossary import (
     normalize_project_glossary,
     project_glossary_sha256,
 )
-from ...utils.exceptions import LocalServiceConnectionError
+from ...utils.exceptions import LocalServiceConnectionError, OperationCancelledError
 from ...utils.debug_artifacts import append_active_raw_response
 from ...utils.repetition_guard import guard_severe_repetition
 from ...utils.text_normalization import strip_unsafe_text_control_chars
@@ -182,8 +184,12 @@ class GemmaLocalServerTruncatedError(GemmaLocalServerResponseError):
 class GemmaLocalServerContextCapacityError(GemmaLocalServerResponseError):
     """Raised when llama.cpp rejects a request that exceeds its context capacity."""
 
-    def __init__(self, message: str):
-        super().__init__(message, strict_retryable=False, split_retryable=True)
+    def __init__(self, message: str, *, split_retryable: bool = False):
+        super().__init__(
+            message,
+            strict_retryable=False,
+            split_retryable=split_retryable,
+        )
 
 
 class CustomLocalGemmaTranslation(BaseLLMTranslation):
@@ -208,7 +214,9 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
         self.request_retry_backoff_seconds = DEFAULT_GEMMA_REQUEST_RETRY_BACKOFF_SECONDS
         self._runtime_ensure_callback: Callable[[], None] | None = None
         self._runtime_identity_provider: Callable[[], dict[str, Any] | None] | None = None
-        self._runtime_inference_lease_factory: Callable[[], Any] | None = None
+        self._runtime_instance_provider: Callable[[], Any] | None = None
+        self._runtime_inference_lease_factory: Callable[[str, str], Any] | None = None
+        self._runtime_cancel_checker: Callable[[], bool] | None = None
         self._runtime_identity_snapshot: dict[str, Any] | None = None
         self._runtime_identity_snapshot_at = 0.0
         self._translation_memory_store: TranslationMemoryStore | None = None
@@ -283,15 +291,23 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
         *,
         ensure_runtime: Callable[[], None] | None,
         runtime_identity_provider: Callable[[], dict[str, Any] | None] | None,
-        inference_lease_factory: Callable[[], Any] | None = None,
+        runtime_instance_provider: Callable[[], Any] | None = None,
+        inference_lease_factory: Callable[[str, str], Any] | None = None,
+        cancel_checker: Callable[[], bool] | None = None,
     ) -> None:
         self._runtime_ensure_callback = ensure_runtime
         self._runtime_identity_provider = runtime_identity_provider
+        self._runtime_instance_provider = runtime_instance_provider
         self._runtime_inference_lease_factory = inference_lease_factory
+        self._runtime_cancel_checker = cancel_checker
 
-    def _runtime_inference_lease(self) -> Any:
+    def _runtime_inference_lease(self, api_base_url: str, model_name: str) -> Any:
         factory = self._runtime_inference_lease_factory
-        return factory() if callable(factory) else nullcontext()
+        return (
+            factory(api_base_url, model_name)
+            if callable(factory)
+            else nullcontext()
+        )
 
     def configure_translation_memory(
         self,
@@ -1081,6 +1097,8 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
         try:
             return _translate_with_profile(self.prompt_profile)
         except GemmaLocalServerResponseError as exc:
+            if isinstance(exc, GemmaLocalServerContextCapacityError) and not exc.split_retryable:
+                raise
             if exc.strict_retryable and self.prompt_profile != STRICT_GEMMA_PROMPT_PROFILE:
                 logger.warning(
                     "gemma local server chunk failed for %d block(s); retrying once with prompt_profile=%s. reason=%s",
@@ -1092,6 +1110,8 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
                     return _translate_with_profile(STRICT_GEMMA_PROMPT_PROFILE)
                 except GemmaLocalServerResponseError as strict_exc:
                     exc = strict_exc
+                    if isinstance(exc, GemmaLocalServerContextCapacityError) and not exc.split_retryable:
+                        raise
 
             if self.contextual_merge_input:
                 self._current_benchmark_stats["gemma_contextual_merge_fallback_count"] += 1
@@ -1109,6 +1129,8 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
                     )
                 except GemmaLocalServerResponseError as fallback_exc:
                     exc = fallback_exc
+                    if isinstance(exc, GemmaLocalServerContextCapacityError) and not exc.split_retryable:
+                        raise
 
             if len(blk_list) <= 1:
                 raise
@@ -1755,24 +1777,86 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
         if mode_stat_prefix:
             self._current_benchmark_stats[f"{mode_stat_prefix}_request_count"] += 1
         logical_started = time.perf_counter()
+        budget_identity: dict[str, Any] | None = None
+        budget_identity_set = False
+        budget_instance_identity: Any = None
 
         try:
             for attempt_index in range(max(1, int(self.request_retry_total_attempts))):
-                self._current_benchmark_stats["gemma_http_attempt_count"] += 1
                 try:
-                    with self._runtime_inference_lease():
+                    with self._runtime_inference_lease(
+                        self.api_base_url,
+                        str(payload["model"]),
+                    ) as runtime_identity:
+                        managed_route = self._is_current_managed_route(
+                            payload,
+                            runtime_identity,
+                        )
+                        request_budget_identity = (
+                            dict(runtime_identity)
+                            if managed_route and runtime_identity is not None
+                            else None
+                        )
+                        request_budget_instance = (
+                            self._runtime_instance_provider()
+                            if managed_route
+                            and callable(self._runtime_instance_provider)
+                            else None
+                        )
+                        if managed_route and (
+                            not budget_identity_set
+                            or request_budget_identity != budget_identity
+                            or request_budget_instance != budget_instance_identity
+                        ):
+                            self._check_managed_context_budget(
+                                payload,
+                                runtime_identity,
+                            )
+                            current_identity = (
+                                self._runtime_identity_provider()
+                                if callable(self._runtime_identity_provider)
+                                else None
+                            )
+                            if current_identity != request_budget_identity:
+                                raise GemmaLocalServerContextCapacityError(
+                                    QCoreApplication.translate(
+                                        "CustomLocalGemmaTranslation",
+                                        "Managed Gemma request cannot proceed because its context budget could not be verified. Check the managed runtime and retry.",
+                                    )
+                                )
+                        budget_identity = request_budget_identity
+                        budget_instance_identity = request_budget_instance
+                        budget_identity_set = True
+                        if (
+                            managed_route
+                            and callable(self._runtime_instance_provider)
+                            and self._runtime_instance_provider()
+                            != request_budget_instance
+                        ):
+                            raise GemmaLocalServerContextCapacityError(
+                                QCoreApplication.translate(
+                                    "CustomLocalGemmaTranslation",
+                                    "Managed Gemma request cannot proceed because its context budget could not be verified. Check the managed runtime and retry.",
+                                )
+                            )
+                        if self._runtime_cancel_checker and self._runtime_cancel_checker():
+                            raise OperationCancelledError(
+                                "Cancelled while translating with managed Gemma."
+                            )
+                        self._current_benchmark_stats["gemma_http_attempt_count"] += 1
                         response = requests.post(
                             f"{self.api_base_url}/chat/completions",
                             headers=headers,
                             json=payload,
                             timeout=self.timeout,
                         )
-                    if self._is_context_capacity_response(response):
-                        raise GemmaLocalServerContextCapacityError(
-                            "Gemma local server rejected the request because it exceeded "
-                            "the available context capacity."
-                        )
-                    response.raise_for_status()
+                        if self._is_context_capacity_response(response):
+                            raise GemmaLocalServerContextCapacityError(
+                                "Gemma local server rejected the request because it exceeded "
+                                "the available context capacity.",
+                                split_retryable=True,
+                            )
+                        response.raise_for_status()
                 except GemmaLocalServerContextCapacityError:
                     raise
                 except requests.exceptions.RequestException as exc:
@@ -1825,6 +1909,162 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
             self._current_benchmark_stats["gemma_request_wall_ms"] += elapsed_ms
             if mode_stat_prefix:
                 self._current_benchmark_stats[f"{mode_stat_prefix}_wall_ms"] += elapsed_ms
+
+    def _is_current_managed_route(
+        self,
+        payload: Mapping[str, Any],
+        runtime_identity: Mapping[str, Any] | None,
+    ) -> bool:
+        return bool(
+            runtime_identity
+            and runtime_identity.get("managed") is True
+            and runtime_identity.get("api_base_url") == self.api_base_url
+            and runtime_identity.get("model_name") == payload.get("model")
+            and (
+                runtime_identity.get("runtime_fingerprint")
+                or runtime_identity.get("router_fingerprint")
+            )
+        )
+
+    def _check_managed_context_budget(
+        self,
+        payload: Mapping[str, Any],
+        runtime_identity: Mapping[str, Any],
+    ) -> None:
+        unverified_message = QCoreApplication.translate(
+            "CustomLocalGemmaTranslation",
+            "Managed Gemma request cannot proceed because its context budget could not be verified. Check the managed runtime and retry.",
+        )
+        completion_allowance = payload.get("max_completion_tokens")
+        if (
+            isinstance(completion_allowance, bool)
+            or not isinstance(completion_allowance, int)
+            or completion_allowance < 0
+        ):
+            raise GemmaLocalServerContextCapacityError(unverified_message)
+        messages = payload.get("messages")
+        if not isinstance(messages, list) or not messages or any(
+            not isinstance(message, Mapping)
+            or not isinstance(message.get("content"), list)
+            or not message["content"]
+            or any(
+                not isinstance(part, Mapping)
+                or part.get("type") != "text"
+                or not isinstance(part.get("text"), str)
+                for part in message["content"]
+            )
+            for message in messages
+        ):
+            raise GemmaLocalServerContextCapacityError(unverified_message)
+
+        server_url = (
+            self.api_base_url[:-3]
+            if self.api_base_url.endswith("/v1")
+            else self.api_base_url.rstrip("/")
+        )
+        model_name = str(payload["model"])
+        props_url = f"{server_url}/props?{urlencode({'model': model_name})}"
+        if self._runtime_cancel_checker and self._runtime_cancel_checker():
+            raise OperationCancelledError(
+                "Cancelled while verifying managed Gemma context budget."
+            )
+        self._current_benchmark_stats["gemma_http_attempt_count"] += 1
+        try:
+            props_response = requests.get(props_url, timeout=self.timeout)
+            props_response.raise_for_status()
+            props = props_response.json()
+        except ValueError as exc:
+            raise GemmaLocalServerContextCapacityError(unverified_message) from exc
+
+        generation_settings = (
+            props.get("default_generation_settings")
+            if isinstance(props, dict)
+            else None
+        )
+        slot_context = (
+            generation_settings.get("n_ctx")
+            if isinstance(generation_settings, dict)
+            else None
+        )
+        if (
+            not isinstance(props, dict)
+            or props.get("model_alias") != model_name
+            or isinstance(slot_context, bool)
+            or not isinstance(slot_context, int)
+            or slot_context <= 0
+        ):
+            raise GemmaLocalServerContextCapacityError(unverified_message)
+
+        headers = {"Content-Type": "application/json"}
+        if self._runtime_cancel_checker and self._runtime_cancel_checker():
+            raise OperationCancelledError(
+                "Cancelled while verifying managed Gemma context budget."
+            )
+        self._current_benchmark_stats["gemma_http_attempt_count"] += 1
+        try:
+            template_response = requests.post(
+                f"{server_url}/apply-template",
+                headers=headers,
+                json=dict(payload),
+                timeout=self.timeout,
+            )
+            template_response.raise_for_status()
+            template_data = template_response.json()
+            prompt = (
+                template_data.get("prompt")
+                if isinstance(template_data, dict)
+                else None
+            )
+        except ValueError as exc:
+            raise GemmaLocalServerContextCapacityError(unverified_message) from exc
+        if not isinstance(prompt, str) or not prompt:
+            raise GemmaLocalServerContextCapacityError(unverified_message)
+
+        if self._runtime_cancel_checker and self._runtime_cancel_checker():
+            raise OperationCancelledError(
+                "Cancelled while verifying managed Gemma context budget."
+            )
+        self._current_benchmark_stats["gemma_http_attempt_count"] += 1
+        try:
+            tokenize_response = requests.post(
+                f"{server_url}/tokenize",
+                headers=headers,
+                json={
+                    "model": model_name,
+                    "content": prompt,
+                    "add_special": True,
+                    "parse_special": True,
+                },
+                timeout=self.timeout,
+            )
+            tokenize_response.raise_for_status()
+            token_data = tokenize_response.json()
+            tokens = token_data.get("tokens") if isinstance(token_data, dict) else None
+        except ValueError as exc:
+            raise GemmaLocalServerContextCapacityError(unverified_message) from exc
+        if (
+            not isinstance(tokens, list)
+            or not tokens
+            or any(
+                isinstance(token, bool)
+                or not isinstance(token, int)
+                or token < 0
+                for token in tokens
+            )
+        ):
+            raise GemmaLocalServerContextCapacityError(unverified_message)
+
+        prompt_tokens = len(tokens)
+        if prompt_tokens + completion_allowance > slot_context:
+            message = QCoreApplication.translate(
+                "CustomLocalGemmaTranslation",
+                "Managed Gemma request exceeds its context window: {prompt_tokens} prompt tokens plus {completion_tokens} requested output tokens exceed {context_tokens}. Reduce the current chunk or supplied context/glossary, or increase LLAMA_CTX_SIZE.",
+            ).format(
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_allowance,
+                context_tokens=slot_context,
+            )
+            raise GemmaLocalServerContextCapacityError(message)
 
     @staticmethod
     def _request_mode_stat_prefix(request_mode: str) -> str:
