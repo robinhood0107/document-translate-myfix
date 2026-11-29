@@ -4,8 +4,6 @@ from typing import Iterable
 
 from PySide6.QtGui import QColor
 
-from modules.utils.image_utils import get_smart_text_color
-
 VERTICAL_ALIGNMENT_TOP = "top"
 VERTICAL_ALIGNMENT_CENTER = "center"
 VERTICAL_ALIGNMENT_BOTTOM = "bottom"
@@ -32,6 +30,18 @@ def should_force_smart_value(
     force_specific: bool = False, force_all: bool = False
 ) -> bool:
     return bool(force_specific or force_all)
+
+
+def get_smart_text_color(detected_rgb: tuple, setting_color: QColor) -> QColor:
+    if not detected_rgb:
+        return setting_color
+    try:
+        detected_color = QColor(*detected_rgb)
+        if not detected_color.isValid():
+            return setting_color
+        return detected_color
+    except Exception:
+        return setting_color
 
 
 def resolve_render_text_color(
