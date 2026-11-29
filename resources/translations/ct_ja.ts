@@ -3367,6 +3367,22 @@ Restart now?</source>
         <translation>チェック中...</translation>
     </message>
     <message>
+        <source>Secure credential storage did not finish. Check the operating-system credential store and try again.</source>
+        <translation>認証情報を安全に保存できませんでした。オペレーティングシステムの認証情報ストアを確認して、もう一度お試しください。</translation>
+    </message>
+    <message>
+        <source>Turn off Save Keys?</source>
+        <translation>キーの保存をオフにしますか？</translation>
+    </message>
+    <message>
+        <source>Saved credentials in the operating-system credential store and compatible legacy settings will be deleted from this device. Continue?</source>
+        <translation>このデバイスのオペレーティングシステムの資格情報ストアと互換性のある旧設定に保存された資格情報を削除します。続行しますか？</translation>
+    </message>
+    <message>
+        <source>Some saved credential values may have changed. The application could not confirm that all saved credentials were cleared. Review your saved credentials before continuing.</source>
+        <translation>保存済みの資格情報が一部変更された可能性があります。保存済みの資格情報がすべて削除されたことを確認できませんでした。続行する前に保存済みの資格情報を確認してください。</translation>
+    </message>
+    <message>
         <source>Enter an ntfy topic before sending a test notification.</source>
         <translation>
         テスト通知を送信する前に ntfy トピックを入力してください。</translation>

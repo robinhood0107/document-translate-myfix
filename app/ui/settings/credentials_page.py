@@ -73,9 +73,11 @@ class CredentialsPage(QtWidgets.QWidget):
         if placeholder:
             line_input.setPlaceholderText(placeholder)
         prefix = MLabel(label_text).border()
+        prefix.setBuddy(line_input)
         set_label_width(prefix)
         prefix.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         line_input.set_prefix_widget(prefix)
+        line_input.setAccessibleName(label_text)
         self.credential_widgets[widget_key] = line_input
         return line_input
 

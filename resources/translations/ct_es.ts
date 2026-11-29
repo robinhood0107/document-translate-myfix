@@ -3367,6 +3367,22 @@ Restart now?</source>
         <translation>Comprobando...</translation>
     </message>
     <message>
+        <source>Secure credential storage did not finish. Check the operating-system credential store and try again.</source>
+        <translation>No se pudo completar el almacenamiento seguro de las credenciales. Compruebe el almacén de credenciales del sistema operativo y vuelva a intentarlo.</translation>
+    </message>
+    <message>
+        <source>Turn off Save Keys?</source>
+        <translation>¿Desactivar el guardado de claves?</translation>
+    </message>
+    <message>
+        <source>Saved credentials in the operating-system credential store and compatible legacy settings will be deleted from this device. Continue?</source>
+        <translation>Las credenciales guardadas en el almacén del sistema operativo y en la configuración heredada compatible se eliminarán de este dispositivo. ¿Continuar?</translation>
+    </message>
+    <message>
+        <source>Some saved credential values may have changed. The application could not confirm that all saved credentials were cleared. Review your saved credentials before continuing.</source>
+        <translation>Es posible que hayan cambiado algunas credenciales guardadas. La aplicación no pudo confirmar que se hayan eliminado todas. Revise sus credenciales guardadas antes de continuar.</translation>
+    </message>
+    <message>
         <source>Enter an ntfy topic before sending a test notification.</source>
         <translation>
         Introduce un tema de ntfy antes de enviar una notificación de prueba.</translation>

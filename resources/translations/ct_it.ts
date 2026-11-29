@@ -3367,6 +3367,22 @@ Riavviare ora?</translation>
         <translation>Verifica in corso...</translation>
     </message>
     <message>
+        <source>Secure credential storage did not finish. Check the operating-system credential store and try again.</source>
+        <translation>Non è stato possibile completare il salvataggio sicuro delle credenziali. Verificare l&apos;archivio credenziali del sistema operativo e riprovare.</translation>
+    </message>
+    <message>
+        <source>Turn off Save Keys?</source>
+        <translation>Disattivare il salvataggio delle chiavi?</translation>
+    </message>
+    <message>
+        <source>Saved credentials in the operating-system credential store and compatible legacy settings will be deleted from this device. Continue?</source>
+        <translation>Le credenziali salvate nell&apos;archivio del sistema operativo e nelle impostazioni legacy compatibili verranno eliminate da questo dispositivo. Continuare?</translation>
+    </message>
+    <message>
+        <source>Some saved credential values may have changed. The application could not confirm that all saved credentials were cleared. Review your saved credentials before continuing.</source>
+        <translation>Alcune credenziali salvate potrebbero essere state modificate. L&apos;applicazione non ha potuto confermare che siano state eliminate tutte. Controlla le credenziali salvate prima di continuare.</translation>
+    </message>
+    <message>
         <source>Enter an ntfy topic before sending a test notification.</source>
         <translation>
         Inserisci un argomento ntfy prima di inviare una notifica di test.</translation>
