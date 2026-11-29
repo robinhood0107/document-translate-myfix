@@ -42,6 +42,12 @@ from modules.translation.llm.custom_local_gemma import (
     RETIRED_GEMMA_REQUEST_MODE_CONTEXTUAL_GROUPED,
 )
 from .settings_ui import SettingsPageUI
+from .credential_vault import (
+    CredentialVaultUnavailable,
+    delete_secret,
+    read_secret,
+    write_secret,
+)
 from .gemma_local_server_page import GemmaLocalServerPage
 from .hunyuan_ocr_page import HunyuanOCRPage
 from .mangalmm_ocr_page import MangaLMMOCRPage
@@ -568,6 +574,10 @@ class SettingsPage(QtWidgets.QWidget):
         "Deepseek": ("api_key",),
         "DeepL": ("api_key",),
     }
+    CREDENTIAL_VAULT_SERVICE = "ComicTranslate"
+    CREDENTIAL_VAULT_FIELDS = frozenset(
+        {"api_key", "api_key_ocr", "api_key_translator", "api_url", "endpoint"}
+    )
 
     def __init__(self, parent=None):
         super(SettingsPage, self).__init__(parent)
@@ -579,6 +589,10 @@ class SettingsPage(QtWidgets.QWidget):
             self.main_window.project_glossary = []
         self.ui = SettingsPageUI(self)
         self._loading_settings = False
+        self._credential_vault_unavailable: set[str] = set()
+        self._credential_edited_fields: set[str] = set()
+        self._credential_opt_out_confirmation_active = False
+        self._save_requested_during_credential_confirmation = False
         # `load_settings` 밖에서 위젯을 채우는 구간의 깊이. 시작 시퀀스가 대표적이다.
         self._external_load_depth = 0
         self.ui.project_page.set_tool_selection_options(
@@ -650,6 +664,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.ui.series_page.changed.connect(self._save_settings_if_not_loading)
         self.ui.notifications_page.test_requested.connect(self.play_test_completion_sound)
         self.ui.notifications_page.test_ntfy_requested.connect(self.play_test_ntfy_notification)
+        self.ui.save_keys_checkbox.clicked.connect(self._on_save_keys_clicked)
         self._connect_live_save_signals()
         self.ui.workflow_mode_combo.currentIndexChanged.connect(
             self._sync_project_tool_selection_status
@@ -816,9 +831,53 @@ class SettingsPage(QtWidgets.QWidget):
         return self._settings_save_timer.isActive()
 
     def _save_settings_if_not_loading(self, *_args):
+        if self._credential_opt_out_confirmation_active:
+            self._save_requested_during_credential_confirmation = True
+            return
         if self._suppress_live_save:
             return
         self._settings_save_timer.start()
+
+    def _set_save_keys_checked(self, checked: bool) -> None:
+        checkbox = self.ui.save_keys_checkbox
+        old_block = checkbox.blockSignals(True)
+        checkbox.setChecked(checked)
+        checkbox.blockSignals(old_block)
+
+    def _on_save_keys_clicked(self, checked: bool) -> None:
+        if self._loading_settings or self._credential_opt_out_confirmation_active:
+            return
+
+        if checked:
+            self._settings_save_timer.stop()
+            self.save_settings()
+            return
+
+        self._save_requested_during_credential_confirmation = (
+            self._settings_save_timer.isActive()
+        )
+        self._settings_save_timer.stop()
+        self._credential_opt_out_confirmation_active = True
+        try:
+            confirmed = self._ask_yes_no(
+                self.tr("Turn off Save Keys?"),
+                self.tr(
+                    "Saved credentials in the operating-system credential store and compatible legacy settings will be deleted from this device. Continue?"
+                ),
+                default_yes=False,
+            )
+        finally:
+            self._credential_opt_out_confirmation_active = False
+
+        save_requested = self._save_requested_during_credential_confirmation
+        self._save_requested_during_credential_confirmation = False
+        if not confirmed:
+            self._set_save_keys_checked(True)
+            if save_requested:
+                self._settings_save_timer.start()
+            return
+
+        self.save_settings(confirm_credential_opt_out=True)
 
     def _flush_scheduled_settings_save(self):
         if self._suppress_live_save:
@@ -862,7 +921,6 @@ class SettingsPage(QtWidgets.QWidget):
             self.ui.image_checkbox,
             self.ui.uppercase_checkbox,
             self.ui.auto_max_font_checkbox,
-            self.ui.save_keys_checkbox,
             self.ui.paddleocr_vl_prettify_checkbox,
             self.ui.paddleocr_vl_visualize_checkbox,
             self.ui.paddleocr_vl_persistent_cache_checkbox,
@@ -906,10 +964,15 @@ class SettingsPage(QtWidgets.QWidget):
         for widget in spin_widgets:
             widget.valueChanged.connect(self._save_settings_if_not_loading)
 
-        for widget in self.ui.credential_widgets.values():
+        for widget_key, widget in self.ui.credential_widgets.items():
             signal = getattr(widget, "textChanged", None)
             if signal is not None:
                 signal.connect(self._save_settings_if_not_loading)
+            edited_signal = getattr(widget, "textEdited", None)
+            if edited_signal is not None:
+                edited_signal.connect(
+                    lambda _text, key=widget_key: self._credential_edited_fields.add(key)
+                )
 
     def _sync_extra_context_limit(self, translator: str | None = None):
         raw_service = translator if translator is not None else self.ui.translator_combo.currentText()
@@ -1325,6 +1388,18 @@ class SettingsPage(QtWidgets.QWidget):
 
     def _resolve_legacy_custom_translator(self) -> str:
         settings = QSettings("ComicLabs", "ComicTranslate")
+        if settings.value("credentials/save_keys", False, type=bool):
+            try:
+                legacy_api_key = read_secret(
+                    self.CREDENTIAL_VAULT_SERVICE,
+                    "Custom Service/api_key",
+                )
+            except CredentialVaultUnavailable:
+                self._credential_vault_unavailable.add("Custom Service_api_key")
+                legacy_api_key = None
+            if legacy_api_key:
+                return "Custom Service"
+
         legacy_api_key = settings.value("credentials/Custom Service_api_key", "", type=str).strip()
         if not legacy_api_key:
             legacy_api_key = settings.value("credentials/Custom_api_key", "", type=str).strip()
@@ -1346,25 +1421,287 @@ class SettingsPage(QtWidgets.QWidget):
             if not save_keys:
                 return default_value
 
-            value = settings.value(f"{service_name}_{field}", "", type=str)
-            if value:
-                return value
-
-            legacy_value = settings.value(f"Custom Local Server_{field}", "", type=str)
-            if legacy_value:
-                return legacy_value
-            return settings.value(f"Custom_{field}", default_value, type=str)
-
         if not save_keys:
             return ""
 
-        value = settings.value(f"{service_name}_{field}", "", type=str)
-        if value:
-            return value
+        service_name = self._normalize_service_name(service_name)
+        widget_key = f"{service_name}_{field}"
+        if field in self.CREDENTIAL_VAULT_FIELDS:
+            try:
+                value = read_secret(
+                    self.CREDENTIAL_VAULT_SERVICE,
+                    f"{service_name}/{field}",
+                )
+            except CredentialVaultUnavailable:
+                self._credential_vault_unavailable.add(widget_key)
+            else:
+                if value is not None:
+                    return value
 
-        if service_name == "Custom Service" and field in ("api_key", "api_url", "model"):
-            return settings.value(f"Custom_{field}", "", type=str)
+        for key in self._legacy_credential_keys(service_name, field):
+            value = settings.value(key, "", type=str)
+            if value:
+                return value
+        if service_name == "Custom Local Server(Gemma)" and field in ("api_url", "model"):
+            return default_value
         return ""
+
+    @staticmethod
+    def _legacy_credential_keys(service_name: str, field: str) -> tuple[str, ...]:
+        keys = [f"{service_name}_{field}"]
+        if service_name == "Custom Service" and field in ("api_key", "api_url", "model"):
+            keys.append(f"Custom_{field}")
+        elif service_name == "Custom Local Server(Gemma)" and field in ("api_url", "model"):
+            keys.extend((f"Custom Local Server_{field}", f"Custom_{field}"))
+        return tuple(keys)
+
+    def _credential_vault_targets(self) -> set[tuple[str, str]]:
+        return {
+            (self._normalize_service_name(service), field)
+            for service, fields in self.CREDENTIAL_FIELDS.items()
+            for field in fields
+            if field in self.CREDENTIAL_VAULT_FIELDS
+        }
+
+    def _clear_credential_vault(self) -> bool:
+        targets = self._credential_vault_targets()
+        saved = {}
+        try:
+            for service, field in sorted(targets):
+                value = read_secret(
+                    self.CREDENTIAL_VAULT_SERVICE,
+                    f"{service}/{field}",
+                )
+                if value is not None:
+                    saved[(service, field)] = value
+        except CredentialVaultUnavailable:
+            return False
+
+        deleted = []
+        for service, field in sorted(targets):
+            try:
+                delete_secret(
+                    self.CREDENTIAL_VAULT_SERVICE,
+                    f"{service}/{field}",
+                )
+                deleted.append((service, field))
+            except CredentialVaultUnavailable:
+                for restored_service, restored_field in (*deleted, (service, field)):
+                    value = saved.get((restored_service, restored_field))
+                    if value is not None:
+                        try:
+                            write_secret(
+                                self.CREDENTIAL_VAULT_SERVICE,
+                                f"{restored_service}/{restored_field}",
+                                value,
+                            )
+                        except CredentialVaultUnavailable:
+                            pass
+                return False
+        return True
+
+    def _remove_legacy_credential_values(
+        self,
+        settings,
+        service: str,
+        field: str,
+        preserve_shared_api_url: bool = False,
+    ) -> None:
+        keys = self._legacy_credential_keys(service, field)
+        if (
+            preserve_shared_api_url
+            and field == "api_url"
+            and service in ("Custom Service", "Custom Local Server(Gemma)")
+        ):
+            keys = tuple(key for key in keys if key != "Custom_api_url")
+        try:
+            changed = False
+            for key in keys:
+                if settings.contains(key):
+                    settings.remove(key)
+                    changed = True
+            if changed:
+                settings.sync()
+            if any(settings.contains(key) for key in keys) or (
+                preserve_shared_api_url
+                and not settings.contains("Custom_api_url")
+            ):
+                raise CredentialVaultUnavailable
+        except Exception:
+            raise CredentialVaultUnavailable from None
+
+    def _save_credentials(
+        self,
+        settings,
+        credentials,
+        save_keys: bool,
+        *,
+        allow_opt_out: bool = False,
+    ) -> bool:
+        if not save_keys:
+            was_saving_keys = settings.value("save_keys", False, type=bool)
+            if not was_saving_keys:
+                settings.setValue("save_keys", False)
+                return True
+            if not allow_opt_out:
+                return False
+            if not self._clear_credential_vault():
+                return False
+
+            legacy_keys = {
+                key
+                for service, fields in self.CREDENTIAL_FIELDS.items()
+                for field in fields
+                for key in self._legacy_credential_keys(
+                    self._normalize_service_name(service),
+                    field,
+                )
+            }
+            legacy_values = {}
+            try:
+                for key in legacy_keys:
+                    if settings.contains(key):
+                        legacy_values[key] = settings.value(key)
+                for key in legacy_keys:
+                    settings.remove(key)
+                settings.setValue("save_keys", False)
+                settings.sync()
+                if (
+                    settings.status() != QSettings.Status.NoError
+                    or any(settings.contains(key) for key in legacy_keys)
+                    or settings.value("save_keys", True, type=bool)
+                ):
+                    raise CredentialVaultUnavailable
+            except Exception:
+                for key, value in legacy_values.items():
+                    try:
+                        settings.setValue(key, value)
+                    except Exception:
+                        pass
+                try:
+                    settings.setValue("save_keys", True)
+                    settings.sync()
+                except Exception:
+                    pass
+                return False
+            return True
+
+        shared_api_url_services = ("Custom Service", "Custom Local Server(Gemma)")
+        pending_shared_api_url = set()
+        if settings.value("Custom_api_url", "", type=str):
+            for service in shared_api_url_services:
+                keys = self._legacy_credential_keys(service, "api_url")
+                if not any(settings.value(key, "", type=str) for key in keys[:-1]):
+                    pending_shared_api_url.add(service)
+        handled_shared_api_url = set()
+
+        for raw_service, credential in credentials.items():
+            service = self._normalize_service_name(raw_service)
+            for field in self.CREDENTIAL_FIELDS.get(service, ("api_key",)):
+                value = credential.get(field)
+                if value is None:
+                    continue
+                widget_key = f"{service}_{field}"
+                if field not in self.CREDENTIAL_VAULT_FIELDS:
+                    settings.setValue(widget_key, value)
+                    continue
+
+                edited = widget_key in self._credential_edited_fields
+                preserve_shared_api_url = (
+                    field == "api_url"
+                    and service in shared_api_url_services
+                    and bool(
+                        pending_shared_api_url
+                        - handled_shared_api_url
+                        - {service}
+                    )
+                )
+                if widget_key in self._credential_vault_unavailable and not edited:
+                    try:
+                        current = read_secret(
+                            self.CREDENTIAL_VAULT_SERVICE,
+                            f"{service}/{field}",
+                        )
+                    except CredentialVaultUnavailable:
+                        continue
+                    if current is not None:
+                        if value != current:
+                            widget = self.ui.credential_widgets.get(widget_key)
+                            if widget is not None:
+                                widget.setText(current)
+                        try:
+                            self._remove_legacy_credential_values(
+                                settings,
+                                service,
+                                field,
+                                preserve_shared_api_url,
+                            )
+                        except CredentialVaultUnavailable:
+                            self._credential_vault_unavailable.add(widget_key)
+                            continue
+                        if service in pending_shared_api_url:
+                            handled_shared_api_url.add(service)
+                        self._credential_vault_unavailable.discard(widget_key)
+                        continue
+
+                if not value and not edited:
+                    if service in pending_shared_api_url and field == "api_url":
+                        handled_shared_api_url.add(service)
+                    continue
+                try:
+                    if value:
+                        write_secret(
+                            self.CREDENTIAL_VAULT_SERVICE,
+                            f"{service}/{field}",
+                            value,
+                        )
+                    elif edited and preserve_shared_api_url:
+                        write_secret(
+                            self.CREDENTIAL_VAULT_SERVICE,
+                            f"{service}/{field}",
+                            "",
+                        )
+                    else:
+                        delete_secret(
+                            self.CREDENTIAL_VAULT_SERVICE,
+                            f"{service}/{field}",
+                        )
+                    self._remove_legacy_credential_values(
+                        settings,
+                        service,
+                        field,
+                        preserve_shared_api_url,
+                    )
+                except CredentialVaultUnavailable:
+                    self._credential_vault_unavailable.add(widget_key)
+                    continue
+                if service in pending_shared_api_url and field == "api_url":
+                    handled_shared_api_url.add(service)
+                self._credential_vault_unavailable.discard(widget_key)
+                self._credential_edited_fields.discard(widget_key)
+
+        settings.setValue("save_keys", True)
+        return True
+
+    def _show_credential_vault_warning(self) -> None:
+        Messages.show_warning(
+            self,
+            self.tr("Secure credential storage did not finish. Check the operating-system credential store and try again."),
+            duration=5,
+            closable=True,
+            source="settings",
+        )
+
+    def _show_credential_opt_out_warning(self) -> None:
+        Messages.show_warning(
+            self,
+            self.tr(
+                "Some saved credential values may have changed. The application could not confirm that all saved credentials were cleared. Review your saved credentials before continuing."
+            ),
+            duration=5,
+            closable=True,
+            source="settings",
+        )
 
     def get_credentials(self, service: str = ""):
         save_keys = self.ui.save_keys_checkbox.isChecked()
@@ -1526,8 +1863,19 @@ class SettingsPage(QtWidgets.QWidget):
             if loaded_families:
                 self.font_imported.emit(loaded_families[0])
 
-    def save_settings(self):
+    def save_settings(self, *, confirm_credential_opt_out: bool = False):
+        if self._credential_opt_out_confirmation_active:
+            self._save_requested_during_credential_confirmation = True
+            return
+
         settings = QSettings("ComicLabs", "ComicTranslate")
+        unconfirmed_credential_opt_out = (
+            not self.ui.save_keys_checkbox.isChecked()
+            and settings.value("credentials/save_keys", False, type=bool)
+            and not confirm_credential_opt_out
+        )
+        if unconfirmed_credential_opt_out:
+            self._set_save_keys_checked(True)
         all_settings = self.get_all_settings()
 
         def process_group(group_key, group_value, settings_obj: QSettings):
@@ -1546,6 +1894,8 @@ class SettingsPage(QtWidgets.QWidget):
                 settings_obj.setValue(group_key, mapped_value)
 
         for key, value in all_settings.items():
+            if key in ("credentials", "save_keys"):
+                continue
             process_group(key, value, settings)
 
         settings.beginGroup("tools")
@@ -1583,34 +1933,30 @@ class SettingsPage(QtWidgets.QWidget):
 
         credentials = self.get_credentials()
         save_keys = self.ui.save_keys_checkbox.isChecked()
-        # 켜짐 → 꺼짐 전이인지 먼저 판단한다. 예전에는 저장할 때마다 `remove("")` 로
-        # 그룹 전체를 지웠고, 방금 쓴 `save_keys` 와 레거시 `Custom*_*` 키까지 함께
-        # 날아갔다. 저장 자체는 사용자 의도가 아니므로, 지우는 것은 실제로 체크를
-        # 끄는 순간 한 번만 한다.
-        was_saving_keys = settings.value(
-            "credentials/save_keys",
-            False,
-            type=bool,
-        )
-        settings.beginGroup("credentials")
-        if save_keys:
-            for service, cred in credentials.items():
-                translated_service = self._normalize_service_name(service)
-                for field in self.CREDENTIAL_FIELDS.get(translated_service, ("api_key",)):
-                    value = cred.get(field, "")
-                    if value is None:
-                        # 위젯이 없으면 잘못된 QVariant 가 저장된다. 건드리지 않는다.
-                        continue
-                    settings.setValue(f"{translated_service}_{field}", value)
-        elif was_saving_keys:
-            for key in settings.childKeys():
-                if key != "save_keys":
-                    settings.remove(key)
-        settings.setValue("save_keys", save_keys)
-        settings.endGroup()
+        if unconfirmed_credential_opt_out:
+            credentials_saved = True
+        else:
+            settings.beginGroup("credentials")
+            credentials_saved = self._save_credentials(
+                settings,
+                credentials,
+                save_keys,
+                allow_opt_out=confirm_credential_opt_out,
+            )
+            settings.endGroup()
+        if not credentials_saved:
+            self._set_save_keys_checked(True)
+            if confirm_credential_opt_out:
+                self._show_credential_opt_out_warning()
+            else:
+                self._show_credential_vault_warning()
+        elif self._credential_vault_unavailable:
+            self._show_credential_vault_warning()
 
     def load_settings(self):
         self._loading_settings = True
+        self._credential_vault_unavailable.clear()
+        self._credential_edited_fields.clear()
         settings = QSettings("ComicLabs", "ComicTranslate")
         pdf_import_format = normalize_pdf_import_format(
             settings.value("pdf_import/format", "png")
@@ -2165,6 +2511,8 @@ class SettingsPage(QtWidgets.QWidget):
 
         self._current_language = self.ui.lang_combo.currentText()
         self._loading_settings = False
+        if self._credential_vault_unavailable:
+            self._show_credential_vault_warning()
         owner = self.window()
         if owner is not None and hasattr(owner, "refresh_automatic_output_controls"):
             try:

@@ -3367,6 +3367,22 @@ Jetzt neu starten?</translation>
         <translation>Überprüfung läuft...</translation>
     </message>
     <message>
+        <source>Secure credential storage did not finish. Check the operating-system credential store and try again.</source>
+        <translation>Die sichere Speicherung der Anmeldedaten konnte nicht abgeschlossen werden. Überprüfen Sie den Anmeldedatenspeicher des Betriebssystems und versuchen Sie es erneut.</translation>
+    </message>
+    <message>
+        <source>Turn off Save Keys?</source>
+        <translation>Schlüsselspeicherung deaktivieren?</translation>
+    </message>
+    <message>
+        <source>Saved credentials in the operating-system credential store and compatible legacy settings will be deleted from this device. Continue?</source>
+        <translation>Gespeicherte Zugangsdaten im Anmeldeinformationsspeicher des Betriebssystems und in kompatiblen älteren Einstellungen werden von diesem Gerät gelöscht. Fortfahren?</translation>
+    </message>
+    <message>
+        <source>Some saved credential values may have changed. The application could not confirm that all saved credentials were cleared. Review your saved credentials before continuing.</source>
+        <translation>Einige gespeicherte Zugangsdaten wurden möglicherweise geändert. Die Anwendung konnte nicht bestätigen, dass alle gespeicherten Zugangsdaten gelöscht wurden. Prüfen Sie Ihre gespeicherten Zugangsdaten, bevor Sie fortfahren.</translation>
+    </message>
+    <message>
         <source>Enter an ntfy topic before sending a test notification.</source>
         <translation>
         Geben Sie ein ntfy-Thema ein, bevor Sie eine Testbenachrichtigung senden.</translation>

@@ -3367,6 +3367,22 @@ Redémarrer maintenant ?</translation>
         <translation>Vérification...</translation>
     </message>
     <message>
+        <source>Secure credential storage did not finish. Check the operating-system credential store and try again.</source>
+        <translation>Le stockage sécurisé des identifiants n’a pas abouti. Vérifiez le gestionnaire d’identifiants du système d’exploitation, puis réessayez.</translation>
+    </message>
+    <message>
+        <source>Turn off Save Keys?</source>
+        <translation>Désactiver l’enregistrement des clés ?</translation>
+    </message>
+    <message>
+        <source>Saved credentials in the operating-system credential store and compatible legacy settings will be deleted from this device. Continue?</source>
+        <translation>Les identifiants enregistrés dans le trousseau du système d’exploitation et dans les anciens paramètres compatibles seront supprimés de cet appareil. Continuer ?</translation>
+    </message>
+    <message>
+        <source>Some saved credential values may have changed. The application could not confirm that all saved credentials were cleared. Review your saved credentials before continuing.</source>
+        <translation>Certaines informations d’identification enregistrées ont peut-être changé. L’application n’a pas pu confirmer que toutes les informations enregistrées ont été supprimées. Vérifiez vos identifiants enregistrés avant de continuer.</translation>
+    </message>
+    <message>
         <source>Enter an ntfy topic before sending a test notification.</source>
         <translation>
         Saisissez un sujet ntfy avant d’envoyer une notification de test.</translation>

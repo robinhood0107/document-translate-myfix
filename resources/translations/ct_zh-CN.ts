@@ -3366,6 +3366,22 @@ Restart now?</source>
         <translation>正在检查...</translation>
     </message>
     <message>
+        <source>Secure credential storage did not finish. Check the operating-system credential store and try again.</source>
+        <translation>安全凭据保存未能完成。请检查操作系统的凭据存储，然后重试。</translation>
+    </message>
+    <message>
+        <source>Turn off Save Keys?</source>
+        <translation>关闭密钥保存？</translation>
+    </message>
+    <message>
+        <source>Saved credentials in the operating-system credential store and compatible legacy settings will be deleted from this device. Continue?</source>
+        <translation>此设备上保存在操作系统凭据存储区和兼容旧版设置中的凭据将被删除。是否继续？</translation>
+    </message>
+    <message>
+        <source>Some saved credential values may have changed. The application could not confirm that all saved credentials were cleared. Review your saved credentials before continuing.</source>
+        <translation>部分已保存的凭据可能已发生变化。应用无法确认所有已保存的凭据都已清除。继续前请检查已保存的凭据。</translation>
+    </message>
+    <message>
         <source>Enter an ntfy topic before sending a test notification.</source>
         <translation>
         发送测试通知前，请先输入 ntfy 主题。</translation>

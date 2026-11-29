@@ -3411,6 +3411,22 @@ Restart now?</source>
         <translation>확인 중...</translation>
     </message>
     <message>
+        <source>Secure credential storage did not finish. Check the operating-system credential store and try again.</source>
+        <translation>보안 자격 증명 저장을 완료하지 못했습니다. 운영 체제의 자격 증명 저장소를 확인한 후 다시 시도하세요.</translation>
+    </message>
+    <message>
+        <source>Turn off Save Keys?</source>
+        <translation>키 저장을 끄시겠습니까?</translation>
+    </message>
+    <message>
+        <source>Saved credentials in the operating-system credential store and compatible legacy settings will be deleted from this device. Continue?</source>
+        <translation>이 기기의 운영 체제 자격 증명 저장소와 호환되는 이전 설정에서 저장된 자격 증명을 삭제합니다. 계속하시겠습니까?</translation>
+    </message>
+    <message>
+        <source>Some saved credential values may have changed. The application could not confirm that all saved credentials were cleared. Review your saved credentials before continuing.</source>
+        <translation>저장된 자격 증명 일부가 변경되었을 수 있습니다. 애플리케이션에서 모든 저장된 자격 증명이 삭제되었는지 확인하지 못했습니다. 계속하기 전에 저장된 자격 증명을 확인하세요.</translation>
+    </message>
+    <message>
         <source>Enter an ntfy topic before sending a test notification.</source>
         <translation>
         테스트 알림을 보내기 전에 ntfy 토픽을 입력하세요.</translation>

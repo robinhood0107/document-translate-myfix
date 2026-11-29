@@ -3367,6 +3367,22 @@ Restart now?</source>
         <translation>Kontrol ediliyor...</translation>
     </message>
     <message>
+        <source>Secure credential storage did not finish. Check the operating-system credential store and try again.</source>
+        <translation>Güvenli kimlik bilgisi kaydı tamamlanamadı. İşletim sisteminin kimlik bilgileri deposunu kontrol edip yeniden deneyin.</translation>
+    </message>
+    <message>
+        <source>Turn off Save Keys?</source>
+        <translation>Anahtarları kaydetmeyi kapat?</translation>
+    </message>
+    <message>
+        <source>Saved credentials in the operating-system credential store and compatible legacy settings will be deleted from this device. Continue?</source>
+        <translation>İşletim sisteminin kimlik bilgisi kasasında ve uyumlu eski ayarlarda kayıtlı kimlik bilgileri bu cihazdan silinecek. Devam edilsin mi?</translation>
+    </message>
+    <message>
+        <source>Some saved credential values may have changed. The application could not confirm that all saved credentials were cleared. Review your saved credentials before continuing.</source>
+        <translation>Kaydedilmiş bazı kimlik bilgileri değişmiş olabilir. Uygulama kaydedilmiş tüm kimlik bilgilerinin silindiğini doğrulayamadı. Devam etmeden önce kaydedilmiş kimlik bilgilerinizi gözden geçirin.</translation>
+    </message>
+    <message>
         <source>Enter an ntfy topic before sending a test notification.</source>
         <translation>
         Bir test bildirimi göndermeden önce ntfy konusu girin.</translation>
