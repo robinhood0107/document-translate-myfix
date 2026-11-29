@@ -5,7 +5,7 @@ import time
 import unittest
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -568,6 +568,104 @@ class TaskRunnerQueueRecoveryTests(unittest.TestCase):
             self.assertEqual(main.open_workspace_overlay.hide_count, 1)
             self.assertTrue(main.navigation_enabled)
             self.assertFalse(main.runtime_editing_locked)
+        finally:
+            release.set()
+            main.threadpool.waitForDone(4000)
+
+    def test_cancel_after_manual_translation_result_emission_keeps_replacement_page(self) -> None:
+        from app.controllers.manual_workflow import ManualWorkflowController
+        import app.controllers.manual_workflow as manual_workflow
+
+        started = Event()
+        release = Event()
+        result_emitted = Event()
+        main = self.main
+        old_page, replacement_page, selected_page = (
+            "synthetic-old-page",
+            "synthetic-replacement-page",
+            "synthetic-selected-page",
+        )
+        old_blocks = [SimpleNamespace(translation="old")]
+        replacement_blocks = [SimpleNamespace(translation="replacement")]
+        main.image_files = [old_page, replacement_page, selected_page]
+        main.curr_img_idx = 0
+        main.webtoon_mode = False
+        main.image_states = {
+            old_page: {"blk_list": old_blocks, "target_lang": "synthetic-target"},
+            replacement_page: {"blk_list": replacement_blocks},
+            selected_page: {"blk_list": [SimpleNamespace(translation="selected")], "target_lang": "synthetic-target"},
+        }
+        main.image_data = {old_page: object(), selected_page: object()}
+        main.blk_list = old_blocks.copy()
+        main.image_ctrl = Mock()
+        main.pipeline = SimpleNamespace(cache_manager=object())
+        main.loading = Mock()
+        main.disable_hbutton_group = Mock()
+        main.s_combo = SimpleNamespace(currentText=lambda: "synthetic-source")
+        main.t_combo = SimpleNamespace(currentText=lambda: "synthetic-target")
+        main.settings_page = SimpleNamespace(
+            get_llm_settings=lambda: {"extra_context": ""},
+            get_tool_selection=lambda _name: "synthetic-translator",
+            get_translation_result_dictionary_rules=lambda: [],
+            ui=SimpleNamespace(uppercase_checkbox=SimpleNamespace(isChecked=lambda: False)),
+        )
+        main.get_selected_page_paths = lambda: [old_page, selected_page]
+        main.mark_project_dirty = Mock()
+        main.default_error_handler = Mock()
+        main.run_threaded = self.runner.run_threaded
+        main.image_viewer = SimpleNamespace(text_items=[])
+
+        controller = ManualWorkflowController(main)
+        finish_translation = Mock()
+        controller.finish_ocr_translate = finish_translation
+
+        class _FakeTranslator:
+            def __init__(self, *_args, **_kwargs) -> None:
+                self.project_glossary = []
+                self.engine = SimpleNamespace()
+
+            def translate_with_cache_manager(self, blocks, *_args, **_kwargs):
+                started.set()
+                if not release.wait(4):
+                    raise TimeoutError("synthetic translation gate was not released")
+                return blocks.copy(), "synthetic-cache"
+
+        try:
+            with (
+                patch.object(manual_workflow, "is_there_text", return_value=True),
+                patch.object(manual_workflow, "validate_translator", return_value=True),
+                patch.object(manual_workflow, "Translator", _FakeTranslator),
+                patch.object(manual_workflow, "apply_translation_result_dictionary"),
+                patch.object(manual_workflow, "set_upper_case"),
+                patch.object(manual_workflow.Messages, "show_busy", return_value="synthetic-busy"),
+                patch.object(manual_workflow.Messages, "close_busy") as close_busy,
+            ):
+                controller.translate_image()
+                self.assertTrue(started.wait(4), "manual translation worker never started")
+                main.curr_img_idx = 1
+                main.blk_list = replacement_blocks.copy()
+                main.current_worker.signals.result.connect(
+                    lambda _result: result_emitted.set(),
+                    QtCore.Qt.ConnectionType.DirectConnection,
+                )
+                release.set()
+                self.assertTrue(result_emitted.wait(4), "manual result was never emitted")
+
+                self.runner.cancel_current_task()
+                self.assertTrue(main.threadpool.waitForDone(4000), "manual worker did not finish")
+                self.assertTrue(
+                    self._drain(lambda: close_busy.call_count == 1),
+                    "manual terminal cleanup did not run",
+                )
+
+                self.assertEqual(main.blk_list, replacement_blocks)
+                self.assertIs(main.image_states[old_page]["blk_list"], old_blocks)
+                main.image_ctrl.update_processing_summary.assert_not_called()
+                main.image_ctrl.mark_processing_stage.assert_not_called()
+                main.mark_project_dirty.assert_not_called()
+                close_busy.assert_called_once_with("synthetic-busy")
+                finish_translation.assert_called_once_with(False)
+                self.assertIsNone(main.current_worker)
         finally:
             release.set()
             main.threadpool.waitForDone(4000)
