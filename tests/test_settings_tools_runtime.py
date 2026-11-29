@@ -12,6 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6 import QtCore, QtWidgets
 
 from app.ui.settings.settings_page import SettingsPage
+from modules.ocr.selection import LEGACY_PAGE_WORKFLOW_MODE, STAGE_BATCHED_WORKFLOW_MODE
 from modules.translation.translation_memory import TranslationMemoryStore
 
 
@@ -62,7 +63,7 @@ class SettingsToolsRuntimeTests(unittest.TestCase):
         self._translation_memory_stores.append(store)
         return store
 
-    def _make_page(self) -> SettingsPage:
+    def _make_page(self, parent=None) -> SettingsPage:
         patchers = [
             mock.patch("app.ui.settings.settings_page.UpdateChecker", _FakeUpdateChecker),
             mock.patch("app.ui.settings.notifications_page.get_music_dir", return_value=Path(self._temp_dir.name)),
@@ -76,7 +77,7 @@ class SettingsToolsRuntimeTests(unittest.TestCase):
         for patcher in patchers:
             stack.enter_context(patcher)
         self.addCleanup(stack.close)
-        page = SettingsPage()
+        page = SettingsPage(parent)
         self.addCleanup(page.deleteLater)
         return page
 
@@ -110,6 +111,116 @@ class SettingsToolsRuntimeTests(unittest.TestCase):
                 type=int,
             ),
             1,
+        )
+
+    def test_project_tool_selections_stay_local_and_reject_unknown_ids(self) -> None:
+        main = QtWidgets.QWidget()
+        self.addCleanup(main.deleteLater)
+        main.project_file = "synthetic-project.ctpr"
+        main.project_tool_selections = None
+        main.image_files = ["synthetic-page.png"]
+        main.webtoon_mode = False
+        main.mark_project_dirty = mock.Mock()
+        main.manual_radio = QtWidgets.QRadioButton(main)
+        main.automatic_radio = QtWidgets.QRadioButton(main)
+        main.automatic_radio.setChecked(True)
+        main.webtoon_toggle = QtWidgets.QToolButton(main)
+        main.webtoon_toggle.setCheckable(True)
+        page = self._make_page(parent=main)
+        main.webtoon_toggle.toggled.connect(
+            lambda enabled: setattr(main, "webtoon_mode", enabled)
+        )
+        page.set_project_tool_selection_editor_enabled(True)
+        page._set_workflow_mode(STAGE_BATCHED_WORKFLOW_MODE)
+        project_page = page.ui.project_page
+        translator_combo = project_page.project_tool_selection_combos["translator"]
+        self.assertEqual(
+            set(project_page.project_tool_selection_combos),
+            {"ocr", "translator"},
+        )
+        self.assertEqual(
+            project_page.project_tool_selection_status_label.text(),
+            "Eligible for non-webtoon Stage-Batched batch runs.",
+        )
+        main.manual_radio.setChecked(True)
+        self.assertEqual(
+            project_page.project_tool_selection_status_label.text(),
+            "Inactive: current mode uses global settings.",
+        )
+        main.automatic_radio.setChecked(True)
+        self.assertEqual(
+            project_page.project_tool_selection_status_label.text(),
+            "Eligible for non-webtoon Stage-Batched batch runs.",
+        )
+
+        self.assertEqual(
+            translator_combo.itemText(0),
+            f"Use global setting: {page.get_tool_display_text('translator')}",
+        )
+        global_translator = page.get_tool_selection("translator")
+        translator_combo.setCurrentIndex(translator_combo.findData("GPT-4.1"))
+
+        self.assertEqual(
+            page.get_project_tool_selections(),
+            {"translator": "GPT-4.1"},
+        )
+        self.assertEqual(main.project_tool_selections, {"translator": "GPT-4.1"})
+        self.assertEqual(page.get_tool_selection("translator"), global_translator)
+        self.assertFalse(page.has_pending_save())
+        main.mark_project_dirty.assert_called_once_with()
+
+        page.set_project_tool_selections(
+            {"ocr": "hunyuanocr", "translator": "GPT-4.1"}
+        )
+        self.assertEqual(
+            page.get_project_tool_selections(),
+            {"ocr": "hunyuanocr", "translator": "GPT-4.1"},
+        )
+        page._set_workflow_mode(LEGACY_PAGE_WORKFLOW_MODE)
+        self.assertEqual(
+            project_page.project_tool_selection_status_label.text(),
+            "Inactive: current mode uses global settings.",
+        )
+        self.assertEqual(
+            page.get_project_tool_selections(),
+            {"ocr": "hunyuanocr", "translator": "GPT-4.1"},
+        )
+        page._set_workflow_mode(STAGE_BATCHED_WORKFLOW_MODE)
+        main.webtoon_toggle.click()
+        QtWidgets.QApplication.processEvents()
+        self.assertTrue(main.webtoon_mode)
+        self.assertEqual(
+            project_page.project_tool_selection_status_label.text(),
+            "Inactive: current mode uses global settings.",
+        )
+        self.assertEqual(
+            page.get_project_tool_selections(),
+            {"ocr": "hunyuanocr", "translator": "GPT-4.1"},
+        )
+        main.webtoon_toggle.click()
+        QtWidgets.QApplication.processEvents()
+        self.assertFalse(main.webtoon_mode)
+        self.assertEqual(
+            project_page.project_tool_selection_status_label.text(),
+            "Eligible for non-webtoon Stage-Batched batch runs.",
+        )
+        with self.assertRaisesRegex(ValueError, "project tool selections"):
+            page.normalize_project_tool_selections(
+                {"translator": "unknown-provider"}
+            )
+        for fixed_selection in (
+            {"detector": "RT-DETR-v2"},
+            {"inpainter": "lama_large_512px"},
+        ):
+            with self.assertRaisesRegex(ValueError, "project tool selections"):
+                page.normalize_project_tool_selections(fixed_selection)
+
+        page.ui.translator_combo.setCurrentIndex(
+            page.ui.translator_combo.findData("GPT-4.1")
+        )
+        self.assertEqual(
+            translator_combo.itemText(0),
+            "Use global setting: GPT-4.1",
         )
 
     def test_project_checkpoint_preview_setting_round_trip(self) -> None:

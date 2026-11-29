@@ -505,13 +505,21 @@ class SeriesController(QtCore.QObject):
         self._refresh_workspace_navigation()
 
     def _sync_project_glossary_editor(self) -> None:
+        enabled = self.is_child_project_active() and not self._queue_active
         setter = getattr(
             self.main.settings_page,
             "set_project_glossary_editor_enabled",
             None,
         )
         if callable(setter):
-            setter(self.is_child_project_active() and not self._queue_active)
+            setter(enabled)
+        tool_setter = getattr(
+            self.main.settings_page,
+            "set_project_tool_selection_editor_enabled",
+            None,
+        )
+        if callable(tool_setter):
+            tool_setter(enabled)
 
     def _queue_change_locked(self) -> bool:
         return bool(self._queue_active and self.series_file)

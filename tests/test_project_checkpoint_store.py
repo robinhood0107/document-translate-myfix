@@ -48,6 +48,19 @@ class _SettingsPage:
     def get_llm_settings(self) -> dict:
         return {"extra_context": ""}
 
+    def normalize_project_tool_selections(self, selections):
+        allowed = {
+            "ocr": {"paddleocr_vl", "hunyuanocr"},
+            "translator": {"Custom Local Server(Gemma)", "GPT-4.1"},
+        }
+        if selections is None:
+            return None
+        if not isinstance(selections, dict) or not set(selections) <= set(allowed):
+            raise ValueError("invalid project tool selections")
+        if any(value not in allowed[key] for key, value in selections.items()):
+            raise ValueError("invalid project tool selections")
+        return dict(selections) or None
+
 
 class _BatchReportController:
     def export_latest_report_for_project(self):
@@ -78,6 +91,7 @@ class _ProjectMain:
         self.project_kind = PROJECT_KIND_SINGLE
         self.project_output_preferences = {}
         self.project_glossary = []
+        self.project_tool_selections = None
 
 
 class ProjectCheckpointReferenceTests(unittest.TestCase):
@@ -876,6 +890,87 @@ class ProjectCheckpointProjectStateTests(unittest.TestCase):
             finally:
                 close_cached_connection(project_path)
 
+    def test_project_tool_selections_round_trip_and_old_file_default(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_path = os.path.join(temp_dir, "tools.ctpr")
+            selections = {"ocr": "hunyuanocr", "translator": "GPT-4.1"}
+            source = _ProjectMain(project_path)
+            source.project_tool_selections = selections
+            restored = _ProjectMain()
+            connection = None
+            try:
+                save_state_to_proj_file_v2(source, project_path)
+                connection = sqlite3.connect(project_path)
+                row = connection.execute(
+                    "SELECT manifest_blob FROM project_manifest WHERE id = 1"
+                ).fetchone()
+                manifest = msgpack.unpackb(row[0], strict_map_key=True)
+                self.assertEqual(manifest["project_tool_selections"], selections)
+                self.assertNotIn("credentials", manifest)
+                connection.close()
+                connection = None
+                close_cached_connection(project_path)
+
+                load_state_from_proj_file_v2(restored, project_path)
+                self.assertEqual(restored.project_tool_selections, selections)
+
+                connection = sqlite3.connect(project_path)
+                row = connection.execute(
+                    "SELECT manifest_blob FROM project_manifest WHERE id = 1"
+                ).fetchone()
+                manifest = msgpack.unpackb(row[0], strict_map_key=True)
+                manifest.pop("project_tool_selections")
+                with connection:
+                    connection.execute(
+                        "UPDATE project_manifest SET manifest_blob = ? WHERE id = 1",
+                        (msgpack.packb(manifest, use_bin_type=True),),
+                    )
+                connection.close()
+                connection = None
+                close_cached_connection(project_path)
+
+                load_state_from_proj_file_v2(restored, project_path)
+                self.assertIsNone(restored.project_tool_selections)
+
+                connection = sqlite3.connect(project_path)
+                row = connection.execute(
+                    "SELECT manifest_blob FROM project_manifest WHERE id = 1"
+                ).fetchone()
+                manifest = msgpack.unpackb(row[0], strict_map_key=True)
+                manifest["project_tool_selections"] = {
+                    "translator": "unknown-provider"
+                }
+                with connection:
+                    connection.execute(
+                        "UPDATE project_manifest SET manifest_blob = ? WHERE id = 1",
+                        (msgpack.packb(manifest, use_bin_type=True),),
+                    )
+                connection.close()
+                connection = None
+                close_cached_connection(project_path)
+                with self.assertRaisesRegex(ValueError, "project tool selections"):
+                    load_state_from_proj_file_v2(restored, project_path)
+            finally:
+                if connection is not None:
+                    connection.close()
+                close_cached_connection(project_path)
+
+    def test_project_tool_selections_reject_unknown_ids_before_save(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            project_path = os.path.join(temp_dir, "invalid-tools.ctpr")
+            source = _ProjectMain(project_path)
+            source.project_tool_selections = {"translator": "unknown-provider"}
+
+            with self.assertRaisesRegex(ValueError, "project tool selections"):
+                save_state_to_proj_file_v2(source, project_path)
+            for fixed_tool in (
+                {"detector": "RT-DETR-v2"},
+                {"inpainter": "lama_large_512px"},
+            ):
+                source.project_tool_selections = fixed_tool
+                with self.assertRaisesRegex(ValueError, "project tool selections"):
+                    save_state_to_proj_file_v2(source, project_path)
+
     def test_invalid_project_glossary_fails_before_temp_db_allocation(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             project_path = os.path.join(temp_dir, "existing.ctpr")
@@ -900,12 +995,17 @@ class ProjectCheckpointProjectStateTests(unittest.TestCase):
         glossary = [{"source": "north", "translation": "북쪽"}]
         extra_context = SimpleNamespace(setPlainText=mock.Mock())
         setter = mock.Mock()
+        tool_setter = mock.Mock()
+        tool_editor = mock.Mock()
         controller = ProjectController.__new__(ProjectController)
         controller.main = SimpleNamespace(
             project_glossary=glossary,
+            project_tool_selections={"ocr": "hunyuanocr"},
             settings_page=SimpleNamespace(
                 ui=SimpleNamespace(extra_context=extra_context),
                 set_project_glossary_settings=setter,
+                set_project_tool_selections=tool_setter,
+                set_project_tool_selection_editor_enabled=tool_editor,
             ),
         )
 
@@ -913,6 +1013,8 @@ class ProjectCheckpointProjectStateTests(unittest.TestCase):
 
         extra_context.setPlainText.assert_called_once_with("raw context")
         setter.assert_called_once_with(glossary)
+        tool_setter.assert_called_once_with({"ocr": "hunyuanocr"})
+        tool_editor.assert_called_once_with(False)
 
     def test_old_v2_without_reference_opens_and_adds_reference_on_next_save(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

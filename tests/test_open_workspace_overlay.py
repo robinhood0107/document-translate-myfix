@@ -116,9 +116,12 @@ class OpenWorkspaceOverlayTests(unittest.TestCase):
             glossary_entries=mock.Mock(return_value=project_glossary_draft),
             _glossary_validation_error=True,
             _glossary_editor_enabled=False,
+            _tool_selection_editor_enabled=False,
             set_glossary_entries=mock.Mock(),
             set_glossary_validation_error=mock.Mock(),
             set_glossary_editor_enabled=mock.Mock(),
+            set_project_tool_selections=mock.Mock(),
+            set_tool_selection_editor_enabled=mock.Mock(),
         )
         main = SimpleNamespace(
             curr_img_idx=0,
@@ -138,8 +141,11 @@ class OpenWorkspaceOverlayTests(unittest.TestCase):
             project_glossary=[
                 {"source": "north", "translation": "북쪽"},
             ],
+            project_tool_selections={"translator": "GPT-4.1"},
             settings_page=SimpleNamespace(
-                ui=SimpleNamespace(project_page=project_page)
+                ui=SimpleNamespace(project_page=project_page),
+                set_project_tool_selections=mock.Mock(),
+                set_project_tool_selection_editor_enabled=mock.Mock(),
             ),
             _workspace_owned_temp_roots=[old_root] if old_root else [],
             image_ctrl=SimpleNamespace(
@@ -171,6 +177,7 @@ class OpenWorkspaceOverlayTests(unittest.TestCase):
         main.project_glossary = [
             {"source": "south", "translation": "남쪽"},
         ]
+        main.project_tool_selections = None
         main.file_handler = new_handler
         transaction.rollback()
 
@@ -181,6 +188,7 @@ class OpenWorkspaceOverlayTests(unittest.TestCase):
         self.assertEqual(list(main.undo_stacks), ["old-page.png"])
         self.assertEqual(main.image_files, ["old-page.png"])
         self.assertEqual(main.project_glossary, old_project_glossary)
+        self.assertEqual(main.project_tool_selections, {"translator": "GPT-4.1"})
         project_page = main.settings_page.ui.project_page
         project_page.set_glossary_entries.assert_called_once_with(
             [
@@ -190,6 +198,12 @@ class OpenWorkspaceOverlayTests(unittest.TestCase):
         )
         project_page.set_glossary_validation_error.assert_called_once_with(True)
         project_page.set_glossary_editor_enabled.assert_called_once_with(False)
+        main.settings_page.set_project_tool_selections.assert_called_once_with(
+            {"translator": "GPT-4.1"}
+        )
+        main.settings_page.set_project_tool_selection_editor_enabled.assert_called_once_with(
+            False
+        )
         old_handler.cleanup.assert_not_called()
         new_handler.cleanup.assert_called_once_with()
 

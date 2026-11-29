@@ -2433,22 +2433,42 @@ class ProjectController:
         )
         if callable(setter):
             setter(getattr(self.main, "project_glossary", []))
+        tool_setter = getattr(
+            self.main.settings_page,
+            "set_project_tool_selections",
+            None,
+        )
+        if callable(tool_setter):
+            tool_setter(getattr(self.main, "project_tool_selections", None))
         enable_editor = getattr(
             self.main.settings_page,
             "set_project_glossary_editor_enabled",
             None,
         )
+        series_controller = getattr(self.main, "series_ctrl", None)
+        is_child_active = getattr(
+            series_controller,
+            "is_child_project_active",
+            None,
+        )
+        is_series = getattr(self.main, "project_kind", PROJECT_KIND_SINGLE) == PROJECT_KIND_SERIES
+        is_child_project = bool(callable(is_child_active) and is_child_active())
         if callable(enable_editor):
-            series_controller = getattr(self.main, "series_ctrl", None)
-            is_child_active = getattr(
-                series_controller,
-                "is_child_project_active",
-                None,
-            )
             enable_editor(
-                getattr(self.main, "project_kind", PROJECT_KIND_SINGLE)
-                != PROJECT_KIND_SERIES
-                or bool(callable(is_child_active) and is_child_active())
+                not is_series or is_child_project
+            )
+        enable_tool_editor = getattr(
+            self.main.settings_page,
+            "set_project_tool_selection_editor_enabled",
+            None,
+        )
+        if callable(enable_tool_editor):
+            enable_tool_editor(
+                bool(
+                    getattr(self.main, "project_file", None)
+                    or getattr(self.main, "image_files", None)
+                )
+                and (not is_series or is_child_project)
             )
 
     def save_main_page_settings(self):

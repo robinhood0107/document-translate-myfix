@@ -232,6 +232,19 @@ def save_state_to_proj_file_v2(
     saved_project_glossary = normalize_project_glossary(
         getattr(comic_translate, "project_glossary", [])
     )
+    normalize_tool_selections = getattr(
+        getattr(comic_translate, "settings_page", None),
+        "normalize_project_tool_selections",
+        None,
+    )
+    raw_tool_selections = getattr(comic_translate, "project_tool_selections", None)
+    if raw_tool_selections is not None and not callable(normalize_tool_selections):
+        raise ValueError("Invalid project tool selections.")
+    saved_project_tool_selections = (
+        normalize_tool_selections(raw_tool_selections)
+        if callable(normalize_tool_selections)
+        else None
+    )
     encoder = ProjectEncoder()
     saved_checkpoint_reference = checkpoint_reference_for_save(
         checkpoint_reference
@@ -431,6 +444,7 @@ def save_state_to_proj_file_v2(
         "loaded_images": comic_translate.loaded_images,
         "llm_extra_context": comic_translate.settings_page.get_llm_settings().get("extra_context", ""),
         "llm_project_glossary": saved_project_glossary,
+        "project_tool_selections": saved_project_tool_selections,
         "webtoon_mode": comic_translate.webtoon_mode,
         "webtoon_view_state": comic_translate.image_viewer.webtoon_view_state,
         "latest_automatic_report": comic_translate.batch_report_ctrl.export_latest_report_for_project(),
@@ -513,6 +527,19 @@ def _materialize_from_manifest_and_pages(
     manifest: dict,
     page_rows: dict[str, dict],
 ):
+    normalize_tool_selections = getattr(
+        getattr(comic_translate, "settings_page", None),
+        "normalize_project_tool_selections",
+        None,
+    )
+    raw_tool_selections = manifest.get("project_tool_selections")
+    if raw_tool_selections is not None and not callable(normalize_tool_selections):
+        raise ValueError("Invalid project tool selections.")
+    project_tool_selections = (
+        normalize_tool_selections(raw_tool_selections)
+        if callable(normalize_tool_selections)
+        else None
+    )
     load_checkpoint_reference_into_project(
         comic_translate,
         project_file,
@@ -726,6 +753,7 @@ def _materialize_from_manifest_and_pages(
     comic_translate.project_glossary = normalize_project_glossary(
         manifest.get("llm_project_glossary")
     )
+    comic_translate.project_tool_selections = project_tool_selections
 
     return manifest.get("llm_extra_context", "")
 
@@ -764,6 +792,7 @@ def _load_from_legacy_state_blob(
         "loaded_images": state.get("loaded_images", []),
         "llm_extra_context": state.get("llm_extra_context", ""),
         "llm_project_glossary": state.get("llm_project_glossary", []),
+        "project_tool_selections": state.get("project_tool_selections"),
         "webtoon_mode": state.get("webtoon_mode", False),
         "webtoon_view_state": state.get("webtoon_view_state", {}),
         "latest_automatic_report": state.get("latest_automatic_report"),

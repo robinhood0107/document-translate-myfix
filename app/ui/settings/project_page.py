@@ -7,6 +7,7 @@ from modules.utils.paths import get_default_project_autosave_dir
 
 class ProjectPage(QtWidgets.QWidget):
     glossary_changed = QtCore.Signal()
+    tool_selections_changed = QtCore.Signal()
     open_checkpoint_folder_requested = QtCore.Signal()
     clean_checkpoint_cache_requested = QtCore.Signal()
     force_checkpoint_recompute_requested = QtCore.Signal()
@@ -17,6 +18,7 @@ class ProjectPage(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         self._glossary_editor_enabled = True
         self._glossary_validation_error = False
+        self._tool_selection_editor_enabled = True
 
         pdf_import_layout = QtWidgets.QHBoxLayout()
         pdf_import_label = MLabel(self.tr("PDF Import Format:"))
@@ -117,6 +119,31 @@ class ProjectPage(QtWidgets.QWidget):
         checkpoint_actions.addWidget(self.force_checkpoint_recompute_button)
         checkpoint_actions.addStretch(1)
 
+        tool_selections_label = MLabel(self.tr("Project Tool Selections")).h4()
+        tool_selections_note = MLabel(
+            self.tr(
+                "Project OCR and translator overrides are used only for non-webtoon "
+                "Stage-Batched batch runs. Manual, Legacy, and webtoon runs use global settings."
+            )
+        ).secondary()
+        tool_selections_note.setWordWrap(True)
+        self.project_tool_selection_status_label = MLabel("").secondary()
+        self.project_tool_selection_status_label.setWordWrap(True)
+        tool_selections_form = QtWidgets.QFormLayout()
+        self.project_tool_selection_combos = {}
+        tool_labels = {
+            "ocr": self.tr("Text Recognition"),
+            "translator": self.tr("Translator"),
+        }
+        for tool, label in tool_labels.items():
+            combo = QtWidgets.QComboBox(self)
+            combo.setAccessibleName(label)
+            combo.currentIndexChanged.connect(
+                lambda _index: self.tool_selections_changed.emit()
+            )
+            self.project_tool_selection_combos[tool] = combo
+            tool_selections_form.addRow(label, combo)
+
         glossary_label = MLabel(self.tr("Project Glossary")).h4()
         glossary_note = MLabel(
             self.tr(
@@ -173,12 +200,67 @@ class ProjectPage(QtWidgets.QWidget):
         layout.addWidget(self.project_checkpoint_enabled_checkbox)
         layout.addLayout(checkpoint_actions)
         layout.addSpacing(12)
+        layout.addWidget(tool_selections_label)
+        layout.addWidget(tool_selections_note)
+        layout.addWidget(self.project_tool_selection_status_label)
+        layout.addLayout(tool_selections_form)
+        layout.addSpacing(12)
         layout.addWidget(glossary_label)
         layout.addWidget(glossary_note)
         layout.addWidget(self.glossary_status_label)
         layout.addWidget(self.project_glossary_table)
         layout.addLayout(glossary_buttons)
         layout.addStretch(1)
+
+    def set_tool_selection_options(self, options: dict[str, list[tuple[str, str]]]) -> None:
+        for tool, combo in self.project_tool_selection_combos.items():
+            signals_were_blocked = combo.blockSignals(True)
+            try:
+                combo.clear()
+                combo.addItem("", None)
+                for value, label in options[tool]:
+                    combo.addItem(label, value)
+            finally:
+                combo.blockSignals(signals_were_blocked)
+
+    def set_global_tool_selection_label(self, tool: str, label: str) -> None:
+        self.project_tool_selection_combos[tool].setItemText(
+            0,
+            self.tr("Use global setting: %1").replace("%1", label),
+        )
+
+    def set_tool_selection_status(self, active: bool) -> None:
+        message = (
+            self.tr("Eligible for non-webtoon Stage-Batched batch runs.")
+            if active
+            else self.tr("Inactive: current mode uses global settings.")
+        )
+        self.project_tool_selection_status_label.setText(message)
+
+    def project_tool_selections(self) -> dict[str, str] | None:
+        selections = {
+            tool: str(combo.currentData())
+            for tool, combo in self.project_tool_selection_combos.items()
+            if isinstance(combo.currentData(), str) and combo.currentData()
+        }
+        return selections or None
+
+    def set_project_tool_selections(self, selections: dict[str, str] | None) -> None:
+        for tool, combo in self.project_tool_selection_combos.items():
+            value = (selections or {}).get(tool)
+            index = combo.findData(value) if value is not None else 0
+            if index < 0:
+                raise ValueError("invalid project tool selections")
+            signals_were_blocked = combo.blockSignals(True)
+            try:
+                combo.setCurrentIndex(index)
+            finally:
+                combo.blockSignals(signals_were_blocked)
+
+    def set_tool_selection_editor_enabled(self, enabled: bool) -> None:
+        self._tool_selection_editor_enabled = bool(enabled)
+        for combo in self.project_tool_selection_combos.values():
+            combo.setEnabled(self._tool_selection_editor_enabled)
 
     def glossary_entries(self) -> list[dict[str, str]]:
         entries = []

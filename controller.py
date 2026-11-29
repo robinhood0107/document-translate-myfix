@@ -330,9 +330,21 @@ class ComicTranslate(ComicTranslateUI):
        
         self.manual_radio.clicked.connect(self.manual_mode_selected)
         self.automatic_radio.clicked.connect(self.batch_mode_selected)
+        sync_project_tool_status = getattr(
+            self.settings_page,
+            "_sync_project_tool_selection_status",
+            None,
+        )
+        if callable(sync_project_tool_status):
+            self.manual_radio.toggled.connect(sync_project_tool_status)
+            self.automatic_radio.toggled.connect(sync_project_tool_status)
+            sync_project_tool_status()
         
         # Webtoon mode toggle
         self.webtoon_toggle.clicked.connect(self.webtoon_ctrl.toggle_webtoon_mode)
+        self.webtoon_toggle.toggled.connect(
+            self.settings_page._schedule_project_tool_selection_status
+        )
 
         # Connect buttons from button_groups
         self.hbutton_group.get_button_group().buttons()[0].clicked.connect(lambda: self.block_detect())

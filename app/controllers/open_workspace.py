@@ -132,6 +132,7 @@ _WORKSPACE_STATE_ATTRIBUTES = (
     "project_kind",
     "project_output_preferences",
     "project_glossary",
+    "project_tool_selections",
     "project_checkpoint_reference",
     "project_checkpoint_reference_persisted",
     "project_checkpoint_warning",
@@ -181,6 +182,14 @@ class _WorkspaceCommitTransaction:
         )
         self.old_project_glossary_editor_enabled = bool(
             getattr(glossary_page, "_glossary_editor_enabled", True)
+        )
+        self.old_project_tool_selections = getattr(
+            main,
+            "project_tool_selections",
+            None,
+        )
+        self.old_project_tool_selection_editor_enabled = bool(
+            getattr(glossary_page, "_tool_selection_editor_enabled", True)
         )
         self.old_owned_roots = list(
             getattr(main, "_workspace_owned_temp_roots", []) or []
@@ -254,6 +263,13 @@ class _WorkspaceCommitTransaction:
             page.set_glossary_validation_error(self.old_project_glossary_error)
             page.set_glossary_editor_enabled(
                 self.old_project_glossary_editor_enabled
+            )
+            settings_page = self.main.settings_page
+            settings_page.set_project_tool_selections(
+                self.old_project_tool_selections
+            )
+            settings_page.set_project_tool_selection_editor_enabled(
+                self.old_project_tool_selection_editor_enabled
             )
         except Exception:
             pass
@@ -556,6 +572,7 @@ class OpenWorkspaceCoordinator:
             image_patches={},
             project_output_preferences={},
             project_glossary=[],
+            project_tool_selections=None,
             project_checkpoint_reference={},
             project_checkpoint_reference_persisted=False,
             project_checkpoint_warning="",
