@@ -47,6 +47,7 @@ class ImageStateController:
         self.main = main
         self._nav_request_id = 0
         self._nav_worker: GenericWorker | None = None
+        self._runtime_nav_target: tuple[int, str] | None = None
         self._page_skip_errors: dict[str, dict] = {}
         self._active_page_error_message: MMessage | None = None
         self._active_page_error_path: str | None = None
@@ -509,6 +510,7 @@ class ImageStateController:
         """Ignore stale async navigation results after page/state mutations."""
         self._nav_request_id += 1
         self._nav_worker = None
+        self._runtime_nav_target = None
 
     def _evict_loaded_image(self, file_path: str):
         self.main.image_data.pop(file_path, None)
@@ -1160,7 +1162,7 @@ class ImageStateController:
             if 0 <= new_index < len(self.main.image_files):
                 self.main.page_list.setCurrentRow(new_index)
 
-    def _run_async_nav_load(self, index: int):
+    def _run_async_nav_load(self, index: int, *, switch_page: bool = True):
         """Load a selected image asynchronously without entering the batch queue.
 
         This keeps page switching responsive while batch processing is ongoing.
@@ -1168,9 +1170,20 @@ class ImageStateController:
         if not (0 <= index < len(self.main.image_files)):
             return
 
-        self._nav_request_id += 1
-        req_id = self._nav_request_id
         file_path = self.main.image_files[index]
+        target = (index, file_path)
+        if not switch_page:
+            if index == self.main.curr_img_idx:
+                if self._runtime_nav_target is not None:
+                    self.invalidate_pending_nav_loads()
+                return
+            if target == self._runtime_nav_target:
+                return
+
+        self.invalidate_pending_nav_loads()
+        req_id = self._nav_request_id
+        if not switch_page:
+            self._runtime_nav_target = target
 
         def _bg_load():
             img = self.load_image(file_path)
@@ -1182,19 +1195,44 @@ class ImageStateController:
 
         worker = GenericWorker(_bg_load)
 
-        def _on_result(result):
-            # Ignore stale loads when user switched pages rapidly.
+        def _finish_request():
             if req_id != self._nav_request_id:
+                return False
+            self._nav_worker = None
+            self._runtime_nav_target = None
+            return (
+                not getattr(self.main, "_is_shutting_down", False)
+                and (switch_page or not self.main.webtoon_mode)
+                and index < len(self.main.image_files)
+                and self.main.image_files[index] == file_path
+            )
+
+        def _on_result(result):
+            if not _finish_request() or result is None:
                 return
-            self.display_image_from_loaded(result, index)
+            if not switch_page:
+                cached = self.main.image_data.get(file_path)
+                if cached is not None:
+                    result = cached
+            self.display_image_from_loaded(result, index, switch_page=switch_page)
+            if not switch_page:
+                page_list = self.main.page_list
+                was_blocked = page_list.blockSignals(True)
+                try:
+                    page_list.setCurrentRow(index)
+                finally:
+                    page_list.blockSignals(was_blocked)
+                self.highlight_card(index)
+
+        def _on_error(error):
+            if _finish_request() and switch_page:
+                self.main.default_error_handler(error)
 
         worker.signals.result.connect(
             lambda result: QtCore.QTimer.singleShot(0, self.main, lambda: _on_result(result))
         )
         worker.signals.error.connect(
-            lambda error: QtCore.QTimer.singleShot(
-                0, self.main, lambda: self.main.default_error_handler(error)
-            )
+            lambda error: QtCore.QTimer.singleShot(0, self.main, lambda: _on_error(error))
         )
         self._nav_worker = worker
         self.main.threadpool.start(worker)
@@ -1703,8 +1741,9 @@ class ImageStateController:
         if not viewer_state or not viewer_state.get('text_items_state'):
             return
 
-        # Cancel pending async nav loads so stale callbacks can't overwrite this refresh.
-        self._nav_request_id += 1
+        # 표시 중인 페이지를 갱신해도 다른 페이지로 가는 자동 이동은 유지한다.
+        if self._runtime_nav_target is None:
+            self.invalidate_pending_nav_loads()
 
         # Only refresh text items; do not call display_image/load_state because that
         # reapplies saved transform and causes visible zoom/pan jumps.

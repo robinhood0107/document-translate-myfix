@@ -1673,13 +1673,18 @@ class ComicTranslate(ComicTranslateUI):
             return
         if index < 0 or index >= len(getattr(self, "image_files", []) or []):
             return
-        if index == getattr(self, "curr_img_idx", -1):
-            return
         if getattr(self, "_runtime_following_page", False):
             return
 
         self._runtime_following_page = True
         try:
+            image_ctrl = getattr(self, "image_ctrl", None)
+            if not getattr(self, "webtoon_mode", False):
+                if image_ctrl is not None:
+                    image_ctrl._run_async_nav_load(index, switch_page=False)
+                return
+            if index == getattr(self, "curr_img_idx", -1):
+                return
             page_list = getattr(self, "page_list", None)
             if page_list is not None:
                 page_list.blockSignals(True)
@@ -1687,16 +1692,12 @@ class ComicTranslate(ComicTranslateUI):
                     page_list.setCurrentRow(index)
                 finally:
                     page_list.blockSignals(False)
-            image_ctrl = getattr(self, "image_ctrl", None)
-            if getattr(self, "webtoon_mode", False):
-                self.curr_img_idx = index
-                viewer = getattr(self, "image_viewer", None)
-                if viewer is not None:
-                    viewer.scroll_to_page(index)
-                if image_ctrl is not None:
-                    image_ctrl.highlight_card(index)
-            elif image_ctrl is not None:
-                image_ctrl.display_image(index, switch_page=False)
+            self.curr_img_idx = index
+            viewer = getattr(self, "image_viewer", None)
+            if viewer is not None:
+                viewer.scroll_to_page(index)
+            if image_ctrl is not None:
+                image_ctrl.highlight_card(index)
         except Exception:
             logger.debug("Failed to follow runtime page index %s.", index, exc_info=True)
         finally:
