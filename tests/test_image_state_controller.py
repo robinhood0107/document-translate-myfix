@@ -202,6 +202,39 @@ class ImageStateControllerTests(unittest.TestCase):
             main.default_error_handler.assert_called_once_with(error)
             controller.display_image_from_loaded.assert_not_called()
 
+    def test_render_refresh_keeps_pending_page_navigation(self) -> None:
+        current, target = "first.png", "second.png"
+        text = {"text": "synthetic"}
+        for switch_page in (True, False):
+            with self.subTest(switch_page=switch_page):
+                main = SimpleNamespace(
+                    image_files=[current, target],
+                    image_data={},
+                    image_states={current: {"viewer_state": {"text_items_state": [text]}}},
+                    curr_img_idx=0,
+                    webtoon_mode=False,
+                    image_viewer=mock.Mock(),
+                    text_ctrl=mock.Mock(),
+                    page_list=mock.Mock(),
+                    threadpool=mock.Mock(),
+                    refresh_inpaint_tool_ui=mock.Mock(),
+                )
+                controller = ImageStateController.__new__(ImageStateController)
+                controller.main = main
+                controller._nav_request_id = 0
+                controller.invalidate_pending_nav_loads()
+                controller.load_patch_state = mock.Mock()
+                controller.display_image_from_loaded = mock.Mock()
+                with mock.patch.object(image_module, "GenericWorker") as worker, mock.patch.object(
+                    image_module.QtCore.QTimer, "singleShot", side_effect=lambda _delay, _main, fn: fn()
+                ):
+                    controller._run_async_nav_load(1, switch_page=switch_page)
+                    controller.on_render_state_ready(current)
+                    ready = object()
+                    worker.return_value.signals.result.connect.call_args.args[0](ready)
+                main.image_viewer.add_text_item.assert_called_once_with(text)
+                controller.display_image_from_loaded.assert_called_once_with(ready, 1, switch_page=switch_page)
+
     def test_first_pdf_page_is_displayed_before_remaining_plan_runs(self) -> None:
         events: list[str] = []
         first_image = SimpleNamespace(copy=lambda: object())

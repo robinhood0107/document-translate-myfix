@@ -512,8 +512,8 @@ class ImageStateController:
         self._nav_worker = None
         self._runtime_nav_target = None
 
-    def invalidate_runtime_nav_load(self):
-        if self._runtime_nav_target is not None:
+    def invalidate_runtime_nav_load(self, *, keep_path: str | None = None):
+        if self._runtime_nav_target is not None and self._runtime_nav_target[1] != keep_path:
             self.invalidate_pending_nav_loads()
 
     def _evict_loaded_image(self, file_path: str):
@@ -1758,10 +1758,6 @@ class ImageStateController:
         viewer_state = self.main.image_states.get(file_path, {}).get('viewer_state', {})
         if not viewer_state or not viewer_state.get('text_items_state'):
             return
-
-        # 표시 중인 페이지를 갱신해도 다른 페이지로 가는 자동 이동은 유지한다.
-        if self._runtime_nav_target is None:
-            self.invalidate_pending_nav_loads()
 
         # Only refresh text items; do not call display_image/load_state because that
         # reapplies saved transform and causes visible zoom/pan jumps.

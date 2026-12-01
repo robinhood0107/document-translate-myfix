@@ -681,6 +681,28 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
         generic_cancel.assert_not_called()
         self.assertTrue(controller._batch_pause_requested)
 
+    def test_batch_finish_keeps_only_the_last_follow_target_on_success(self):
+        for state in ("completed", "cancelled", "paused", "failed", "discarded"):
+            with self.subTest(state=state):
+                controller, _processor, _states, _refresh_active = self._batch_controller_harness()
+                token = object()
+                controller._active_batch_callback_token = token
+                controller._active_batch_operation_callback = object()
+                controller._batch_active = True
+                controller._batch_cancel_requested = state == "cancelled"
+                controller._batch_pause_requested = state == "paused"
+                controller._batch_failed = state == "failed"
+                controller.selected_batch = list(controller.image_files)
+                controller.get_resolved_export_settings = lambda: {}
+                controller.image_ctrl.invalidate_runtime_nav_load = mock.Mock()
+
+                controller.on_batch_process_finished(token, discarded=state == "discarded")
+
+                keep_path = controller.image_files[-1] if state == "completed" else None
+                controller.image_ctrl.invalidate_runtime_nav_load.assert_called_once_with(keep_path=keep_path)
+                self.assertIsNone(controller._active_batch_operation_callback)
+                self.assertIsNone(controller._active_batch_callback_token)
+
     def test_live_settings_path_reproduces_post_start_dispatch_drift(self):
         settings = _Settings()
         main, _states = self._main(settings)

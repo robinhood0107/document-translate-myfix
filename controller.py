@@ -1731,10 +1731,10 @@ class ComicTranslate(ComicTranslateUI):
         finally:
             self._runtime_following_page = False
 
-    def _invalidate_runtime_page_follow(self):
+    def _invalidate_runtime_page_follow(self, *, keep_path: str | None = None):
         invalidate = getattr(getattr(self, "image_ctrl", None), "invalidate_runtime_nav_load", None)
         if callable(invalidate):
-            invalidate()
+            invalidate(keep_path=keep_path)
 
     def _log_runtime_progress(self, event: dict):
         logger.info(
@@ -2703,6 +2703,7 @@ class ComicTranslate(ComicTranslateUI):
         if bool(getattr(self, "_batch_active", False)):
             return False
 
+        ComicTranslate._invalidate_runtime_page_follow(self)
         callback_token = object()
         self._active_batch_callback_token = callback_token
         self._batch_active = True
@@ -3010,6 +3011,8 @@ class ComicTranslate(ComicTranslateUI):
         terminal_status = str((report or {}).get("terminal_status", "incomplete"))
         failed = failed or terminal_status in {"failed", "cleanup_failed"}
         queue_failed = failed or terminal_status in {"report_failed", "incomplete"}
+        if queue_failed:
+            ComicTranslate._invalidate_runtime_page_follow(self)
         retry_allowed = bool(
             report
             and (report.get("processing_status") == "failed" or report.get("run_failed_count", 0))
@@ -3274,6 +3277,7 @@ class ComicTranslate(ComicTranslateUI):
         def on_error(error_tuple) -> None:
             if terminal["value"] or not is_current_callback():
                 return
+            ComicTranslate._invalidate_runtime_page_follow(self)
             archive_failed["value"] = True
             try:
                 exctype, value, traceback_str = error_tuple
@@ -3359,15 +3363,24 @@ class ComicTranslate(ComicTranslateUI):
         if callback_token is not None and active_token is not callback_token:
             return
         self._active_batch_operation_callback = None
-        ComicTranslate._invalidate_runtime_page_follow(self)
+        was_paused = self._batch_pause_requested and not self._batch_cancel_requested
+        was_cancelled = self._batch_cancel_requested and not was_paused
+        failed = bool(self._batch_failed or setup_error is not None)
+        keep_path = None
+        if (
+            callback_token is not None
+            and self.selected_batch
+            and not (was_paused or was_cancelled or failed or discarded)
+            and not getattr(self, "_is_shutting_down", False)
+        ):
+            # 정상 완료 때 이미 접수한 마지막 페이지 로드는 마저 표시한다.
+            keep_path = self.selected_batch[-1]
+        ComicTranslate._invalidate_runtime_page_follow(self, keep_path=keep_path)
         try:
             if self._memlogger is not None:
                 self._memlogger.emit("batch_finished")
         except Exception:
             pass
-        was_paused = self._batch_pause_requested and not self._batch_cancel_requested
-        was_cancelled = self._batch_cancel_requested and not was_paused
-        failed = bool(self._batch_failed or setup_error is not None)
         if setup_error is not None:
             was_cancelled = False
             was_paused = False
