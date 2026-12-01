@@ -512,6 +512,10 @@ class ImageStateController:
         self._nav_worker = None
         self._runtime_nav_target = None
 
+    def invalidate_runtime_nav_load(self):
+        if self._runtime_nav_target is not None:
+            self.invalidate_pending_nav_loads()
+
     def _evict_loaded_image(self, file_path: str):
         self.main.image_data.pop(file_path, None)
         self.main.in_memory_history[file_path] = []
@@ -1173,9 +1177,10 @@ class ImageStateController:
         file_path = self.main.image_files[index]
         target = (index, file_path)
         if not switch_page:
+            if self._nav_worker is not None and self._runtime_nav_target is None:
+                return
             if index == self.main.curr_img_idx:
-                if self._runtime_nav_target is not None:
-                    self.invalidate_pending_nav_loads()
+                self.invalidate_runtime_nav_load()
                 return
             if target == self._runtime_nav_target:
                 return
@@ -1207,8 +1212,21 @@ class ImageStateController:
                 and self.main.image_files[index] == file_path
             )
 
+        def _select_displayed_row(index):
+            page_list = self.main.page_list
+            was_blocked = page_list.blockSignals(True)
+            try:
+                page_list.setCurrentRow(index)
+            finally:
+                page_list.blockSignals(was_blocked)
+            self.highlight_card(index)
+
         def _on_result(result):
-            if not _finish_request() or result is None:
+            if not _finish_request():
+                return
+            if result is None:
+                if switch_page:
+                    _select_displayed_row(self.main.curr_img_idx)
                 return
             if not switch_page:
                 cached = self.main.image_data.get(file_path)
@@ -1216,16 +1234,11 @@ class ImageStateController:
                     result = cached
             self.display_image_from_loaded(result, index, switch_page=switch_page)
             if not switch_page:
-                page_list = self.main.page_list
-                was_blocked = page_list.blockSignals(True)
-                try:
-                    page_list.setCurrentRow(index)
-                finally:
-                    page_list.blockSignals(was_blocked)
-                self.highlight_card(index)
+                _select_displayed_row(index)
 
         def _on_error(error):
             if _finish_request() and switch_page:
+                _select_displayed_row(self.main.curr_img_idx)
                 self.main.default_error_handler(error)
 
         worker.signals.result.connect(
@@ -1235,7 +1248,12 @@ class ImageStateController:
             lambda error: QtCore.QTimer.singleShot(0, self.main, lambda: _on_error(error))
         )
         self._nav_worker = worker
-        self.main.threadpool.start(worker)
+        try:
+            self.main.threadpool.start(worker)
+        except Exception:
+            if _finish_request() and switch_page:
+                _select_displayed_row(self.main.curr_img_idx)
+            raise
 
     def _preload_patches(self, file_path: str, request_id: int | None = None):
         """Read patch images from disk into in_memory_patches on a worker thread.

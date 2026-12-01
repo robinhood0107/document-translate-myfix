@@ -307,7 +307,12 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
         controller.pipeline_status_panel = panel
         controller._automatic_progress_tracker = SimpleNamespace(enrich=lambda event: dict(event))
         controller.runtime_progress_update = SimpleNamespace(
-            emit=lambda event: ComicTranslate.on_runtime_progress_update(controller, event)
+            emit=lambda event, token: ComicTranslate._on_queued_runtime_progress(
+                controller, event, token
+            )
+        )
+        controller.on_runtime_progress_update = lambda event: ComicTranslate.on_runtime_progress_update(
+            controller, event
         )
         controller._ensure_automatic_progress_dialog = lambda: panel
         controller._follow_runtime_page = mock.Mock()
