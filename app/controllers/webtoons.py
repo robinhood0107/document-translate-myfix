@@ -200,7 +200,6 @@ class WebtoonController:
             
             try:
                 # Update the current image index
-                old_index = self.main.curr_img_idx
                 self.main.curr_img_idx = page_index
                 
                 # Update the page list selection without triggering signals
