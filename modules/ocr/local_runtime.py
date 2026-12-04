@@ -5,9 +5,11 @@ import binascii
 import json
 import logging
 import os
+import socket
 import threading
 import time
 from contextlib import nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal
 from urllib.error import HTTPError, URLError
@@ -46,6 +48,7 @@ from modules.ocr.hunyuan_llamacpp_runtime_contract import (
     HUNYUAN_OCR_MMPROJ_NAME,
     HUNYUAN_OCR_MODEL_NAME,
     HUNYUAN_OCR_MODEL_SPECS,
+    HUNYUAN_OCR_RUNTIME_FINGERPRINT_LABEL,
     HUNYUAN_OCR_RUNTIME_PREPARATION_VERSION,
     HunyuanOCRRuntimeContract,
     HunyuanOCRRuntimeContractError,
@@ -325,6 +328,18 @@ _OCR_RUNTIME_SERVICE_NAMES = {
 OCRPreflightProbeResult = Literal["healthy", "unavailable", "not_managed"]
 OCRHealthState = Literal["healthy", "loading", "unavailable"]
 
+
+@dataclass(frozen=True)
+class _ManagedOCRContainer:
+    running: bool
+    publishes_endpoint: bool
+    owned: bool
+    fingerprint: str
+    image_id: str
+    readonly_model_volume: str
+    wsl_distro: str
+
+
 _ENGINE_CONFIG = {
     "HunyuanOCR": {
         "compose_file": ROOT_DIR / "hunyuanocr_docker_files" / "docker-compose.yaml",
@@ -333,6 +348,7 @@ _ENGINE_CONFIG = {
         "settings_page_name": "HunyuanOCR Settings",
         "container_name": "hunyuanocr-local-server",
         "container_names": ["hunyuanocr-local-server"],
+        "fingerprint_label": HUNYUAN_OCR_RUNTIME_FINGERPRINT_LABEL,
         "managed_backend": MANAGED_LOCAL_INFERENCE_BACKEND,
         "uses_llama_cpp": True,
     },
@@ -343,6 +359,7 @@ _ENGINE_CONFIG = {
         "settings_page_name": "MangaLMM Settings",
         "container_name": "mangalmm-local-server",
         "container_names": ["mangalmm-local-server"],
+        "fingerprint_label": MANGALMM_RUNTIME_FINGERPRINT_LABEL,
         "managed_backend": MANAGED_LOCAL_INFERENCE_BACKEND,
         "uses_llama_cpp": True,
     },
@@ -353,6 +370,7 @@ _ENGINE_CONFIG = {
         "settings_page_name": "PaddleOCR VL Settings",
         "container_name": "paddleocr-llamacpp",
         "container_names": ["paddleocr-llamacpp"],
+        "fingerprint_label": PADDLE_RUNTIME_FINGERPRINT_LABEL,
         "managed_backend": MANAGED_LOCAL_INFERENCE_BACKEND,
         "uses_llama_cpp": True,
     },
@@ -369,6 +387,7 @@ _ENGINE_CONFIG = {
         "settings_page_name": "PaddleOCR VL Spotting Settings",
         "container_name": "paddleocr-spotting-llamacpp",
         "container_names": ["paddleocr-spotting-llamacpp"],
+        "fingerprint_label": PADDLE_SPOTTING_RUNTIME_FINGERPRINT_LABEL,
         "managed_backend": MANAGED_LOCAL_INFERENCE_BACKEND,
         "uses_llama_cpp": True,
     },
@@ -782,6 +801,14 @@ class LocalOCRRuntimeManager:
                         "in Prepare or Verify mode."
                     )
                 ) from exc
+        if engine_key == "HunyuanOCR":
+            try:
+                self._hunyuan_ocr_runtime_contract(force_refresh=True)
+            except (HunyuanOCRRuntimeContractError, OSError) as exc:
+                raise self._build_setup_error(
+                    engine_key,
+                    f"Prepared {engine_key} runtime validation failed: {exc}",
+                ) from exc
 
     def should_manage_engine(self, engine_key: str, settings_page: Any) -> bool:
         if not is_local_ocr_engine(engine_key):
@@ -885,14 +912,11 @@ class LocalOCRRuntimeManager:
                 else None
             )
             if contract is None:
-                expected_names = self._managed_container_names(engine_key)
-                present_names = self._present_managed_container_names(engine_key)
-                if (
-                    len(present_names) != len(expected_names)
-                    or not self._managed_containers_match_contract(
-                        engine_key,
-                        present_names,
-                    )
+                container = self._inspect_managed_container(
+                    engine_key, cancel_checker=self._startup_cancel_checker
+                )
+                if container is None or not self._managed_containers_match_contract(
+                    engine_key, container
                 ):
                     return None
                 contract = (
@@ -1026,6 +1050,8 @@ class LocalOCRRuntimeManager:
                 raise OperationCancelledError(
                     f"Cancelled while preparing {engine_key} runtime."
                 )
+            if self._active_engine is None and self._managed_start_attempted_engine is not None:
+                self._deactivate_active_engine()
             router_pair = self.router_pair_for_engine(engine_key, settings_page)
             if router_pair is not None:
                 self._ensure_router_engine(
@@ -1067,43 +1093,57 @@ class LocalOCRRuntimeManager:
                 self._readiness_cache.discard(cache_key)
                 raise OperationCancelledError(f"Cancelled while preparing {engine_key} runtime.")
             if self._active_engine and self._active_engine != engine_key:
-                self._stop_engine(self._active_engine)
-                self._active_engine = None
-                self._managed_start_attempted_engine = None
-                self._readiness_cache.clear()
-            if cache_key in self._readiness_cache:
-                cache_is_healthy = (
-                    engine_key
-                    not in {
-                        "PaddleOCR VL",
-                        "PaddleOCR VL Spotting",
-                        "MangaLMM",
-                    }
-                    or self._probe_health_state(
-                        self._config_health_urls(self._config_for(engine_key))
-                    )
-                    == "healthy"
-                )
-                if cache_is_healthy:
-                    self._active_engine = engine_key
-                    self._managed_start_attempted_engine = engine_key
-                    if engine_key == "PaddleOCR VL":
-                        self._paddle_idle_released = False
-                    self._emit_readiness_cache_hit(progress_callback, engine_key)
-                    return
-                self._readiness_cache.discard(cache_key)
-                self._paddle_idle_released = False
-
+                self._deactivate_active_engine()
             try:
+                container = self._inspect_managed_container(
+                    engine_key, cancel_checker=cancel_checker
+                )
+                if container is None or not container.owned:
+                    if self._active_engine == engine_key:
+                        self._active_engine = None
+                    if self._managed_start_attempted_engine == engine_key:
+                        self._managed_start_attempted_engine = None
+                    if container is not None:
+                        raise self._build_setup_error(
+                            engine_key, "The named OCR container is not managed by Comic Translate."
+                        )
+                if container is None or not container.publishes_endpoint:
+                    self._assert_managed_port_available(engine_key)
+
+                initial_state = None
+                if cache_key in self._readiness_cache:
+                    if (
+                        container is not None
+                        and container.publishes_endpoint
+                        and self._managed_containers_match_contract(engine_key, container)
+                    ):
+                        initial_state = self._probe_health_state(
+                            self._config_health_urls(self._config_for(engine_key))
+                        )
+                        if initial_state == "healthy":
+                            self._active_engine = engine_key
+                            self._managed_start_attempted_engine = engine_key
+                            if engine_key == "PaddleOCR VL":
+                                self._paddle_idle_released = False
+                            self._emit_readiness_cache_hit(progress_callback, engine_key)
+                            return
+                    self._readiness_cache.discard(cache_key)
+                    self._paddle_idle_released = False
+
                 self._ensure_engine_uncached(
                     engine_key,
                     settings_page,
+                    container=container,
+                    initial_state=initial_state,
                     timeout_sec=timeout_sec,
                     progress_callback=progress_callback,
                     cancel_checker=cancel_checker,
                 )
             except (LocalServiceSetupError, OperationCancelledError):
                 self._readiness_cache.discard(cache_key)
+                if self._active_engine == engine_key:
+                    self._active_engine = None
+                self._paddle_idle_released = False
                 raise
             else:
                 self._readiness_cache.add(cache_key)
@@ -1137,6 +1177,9 @@ class LocalOCRRuntimeManager:
         with self._lock:
             coordinator = self._router_coordinator
             if coordinator is None:
+                return False
+            if self._active_engine is None and self._managed_start_attempted_engine is not None:
+                # 부분 기동 정리는 정식 준비 경로에 맡긴다.
                 return False
             try:
                 pair = self.router_pair_for_engine(engine_key, settings_page)
@@ -1344,6 +1387,8 @@ class LocalOCRRuntimeManager:
         engine_key: str,
         settings_page: Any,
         *,
+        container: _ManagedOCRContainer | None,
+        initial_state: OCRHealthState | None,
         timeout_sec: int,
         progress_callback: Callable[[dict[str, Any]], None] | None,
         cancel_checker: Callable[[], bool] | None,
@@ -1351,27 +1396,9 @@ class LocalOCRRuntimeManager:
         self.validate_engine(engine_key, settings_page)
         config = self._config_for(engine_key)
         health_urls = self._config_health_urls(config)
-        contract_managed = engine_key in {
-            "PaddleOCR VL",
-            "PaddleOCR VL Spotting",
-            "MangaLMM",
-        }
-        present_containers = (
-            self._present_managed_container_names(engine_key)
-            if contract_managed
-            else []
-        )
-        if (
-            contract_managed
-            and present_containers
-            and (
-                len(present_containers)
-                != len(self._managed_container_names(engine_key))
-                or not self._managed_containers_match_contract(
-                    engine_key,
-                    present_containers,
-                )
-            )
+        if container is not None and (
+            (container.running and not container.publishes_endpoint)
+            or not self._managed_containers_match_contract(engine_key, container)
         ):
             self._managed_start_attempted_engine = engine_key
             self._emit_progress(
@@ -1389,7 +1416,6 @@ class LocalOCRRuntimeManager:
                 "--force-recreate",
                 step_name="force-recreate",
             )
-            self._active_engine = engine_key
             if not self._wait_for_health(
                 health_urls,
                 timeout_sec=timeout_sec,
@@ -1403,6 +1429,8 @@ class LocalOCRRuntimeManager:
                     engine_key,
                     "Recreated managed containers did not become healthy.",
                 )
+            self._verify_running_managed_container(engine_key)
+            self._active_engine = engine_key
             self._emit_progress(
                 progress_callback,
                 engine_key,
@@ -1412,8 +1440,8 @@ class LocalOCRRuntimeManager:
             )
             return
 
-        existing_containers = list(present_containers)
-        initial_state = self._probe_health_state(health_urls)
+        if initial_state is None and container is not None and container.publishes_endpoint:
+            initial_state = self._probe_health_state(health_urls)
         if initial_state == "healthy":
             self._active_engine = engine_key
             self._managed_start_attempted_engine = engine_key
@@ -1426,7 +1454,6 @@ class LocalOCRRuntimeManager:
             )
             return
         if initial_state == "loading":
-            self._active_engine = engine_key
             self._managed_start_attempted_engine = engine_key
             self._emit_progress(
                 progress_callback,
@@ -1445,6 +1472,7 @@ class LocalOCRRuntimeManager:
                 step_key="health_probe",
                 message=f"{engine_key} 상태를 확인하는 중...",
             ):
+                self._verify_running_managed_container(engine_key)
                 self._active_engine = engine_key
                 self._emit_progress(
                     progress_callback,
@@ -1455,9 +1483,8 @@ class LocalOCRRuntimeManager:
                 )
                 return
 
-        if not existing_containers:
-            existing_containers = self._existing_managed_container_names(engine_key)
-        if existing_containers:
+        if container is not None:
+            existing_containers = self._managed_container_names(engine_key)
             self._managed_start_attempted_engine = engine_key
             self._emit_progress(
                 progress_callback,
@@ -1468,7 +1495,6 @@ class LocalOCRRuntimeManager:
                 detail="docker start " + " ".join(existing_containers),
             )
             self._start_existing_managed_containers(engine_key, existing_containers)
-            self._active_engine = engine_key
             self._emit_progress(
                 progress_callback,
                 engine_key,
@@ -1485,6 +1511,7 @@ class LocalOCRRuntimeManager:
                 step_key="health_wait",
                 message=f"{engine_key} health 기다리는 중...",
             ):
+                self._verify_running_managed_container(engine_key)
                 self._active_engine = engine_key
                 self._emit_progress(
                     progress_callback,
@@ -1514,7 +1541,6 @@ class LocalOCRRuntimeManager:
         )
         self._managed_start_attempted_engine = engine_key
         self._run_compose(engine_key, "up", "-d", step_name="up")
-        self._active_engine = engine_key
         self._emit_progress(
             progress_callback,
             engine_key,
@@ -1538,6 +1564,7 @@ class LocalOCRRuntimeManager:
                     f"after docker compose up -d of {config['compose_file'].name}."
                 ),
             )
+        self._verify_running_managed_container(engine_key)
         self._active_engine = engine_key
         self._emit_progress(
             progress_callback,
@@ -1566,7 +1593,7 @@ class LocalOCRRuntimeManager:
                     allow_foreign_owner_teardown=allow_foreign_owner_teardown,
                 )
             gpu_release_expected = bool(
-                self._active_engine is not None
+                (self._active_engine or self._managed_start_attempted_engine)
                 and not self._paddle_idle_released
             )
             self._readiness_cache.clear()
@@ -1600,23 +1627,24 @@ class LocalOCRRuntimeManager:
                     runtime_service=runtime_service or self._router_owned_service_default(),
                     cancel_checker=cancel_checker,
                 )
-            if self._active_engine not in (None, "PaddleOCR VL"):
+            if self._active_engine != "PaddleOCR VL" and (
+                self._active_engine or self._managed_start_attempted_engine
+            ):
                 self._deactivate_active_engine()
                 return {
                     "runtime_state": "stopped",
                     "gpu_release_expected": True,
                 }
             if self._active_engine is None:
-                running = self._running_managed_container_names("PaddleOCR VL")
-                if not running:
+                container = self._inspect_managed_container("PaddleOCR VL")
+                if container is None or not container.running or not container.owned:
                     return {
                         "runtime_state": "stopped",
                         "gpu_release_expected": False,
                     }
-                expected = self._managed_container_names("PaddleOCR VL")
                 if (
-                    len(running) != len(expected)
-                    or not self._paddle_containers_match_contract(running)
+                    not container.publishes_endpoint
+                    or not self._managed_containers_match_contract("PaddleOCR VL", container)
                 ):
                     self._managed_start_attempted_engine = "PaddleOCR VL"
                     self._deactivate_active_engine()
@@ -2894,236 +2922,135 @@ printf 'mmproj_bytes=%s\n' "$(stat -c %s "$mmproj_path")"
             return ""
         return str(getattr(completed, "stdout", "") or "").strip()
 
-    def _paddle_containers_match_contract(
+    def _inspect_managed_container(
         self,
-        container_names: list[str],
-    ) -> bool:
-        try:
-            contract = self._paddle_runtime_contract()
-        except OperationCancelledError:
-            raise
-        except Exception:
-            logger.warning(
-                "Failed to resolve the PaddleOCR-VL runtime contract; stale "
-                "containers will be recreated.",
-                exc_info=True,
-            )
-            return False
-
+        engine_key: str,
+        *,
+        cancel_checker: Callable[[], bool] | None = None,
+    ) -> _ManagedOCRContainer | None:
         from modules.utils.llama_cpp_runtime import run_docker_command
 
-        expected_fingerprint = contract.fingerprint
-        expected_image_ids = {
-            "paddleocr-llamacpp": contract.llama_image_id,
-        }
-        for name in container_names:
-            expected_image_id = expected_image_ids.get(name)
-            if not expected_image_id:
-                return False
+        config = self._config_for(engine_key)
+        name = config["container_name"]
+        error = f"Docker could not verify the managed OCR container {name}."
+        try:
             completed = run_docker_command(
-                [
-                    "docker",
-                    "inspect",
-                    "--format",
-                    (
-                        "{{index .Config.Labels "
-                        f"\"{PADDLEOCR_RUNTIME_FINGERPRINT_LABEL}\""
-                        "}}|{{.Image}}|"
-                        "{{index .Config.Labels "
-                        "\"desktop.docker.io/wsl-distro\"}}"
-                    ),
-                    name,
-                ],
+                ["docker", "container", "inspect", name],
                 check=False,
                 timeout_sec=15.0,
-                cancel_checker=self._startup_cancel_checker,
+                cancel_checker=cancel_checker,
             )
-            if getattr(completed, "returncode", 1) != 0:
-                return False
-            parts = str(
-                getattr(completed, "stdout", "") or ""
-            ).strip().split("|", 2)
-            if len(parts) != 3:
-                return False
-            fingerprint, image_id, wsl_distro = parts
+        except (OSError, RuntimeError) as exc:
+            raise self._build_setup_error(engine_key, error) from exc
+        if completed.returncode != 0:
+            detail = (completed.stderr or "").strip().lower()
+            detail = detail.removeprefix("error response from daemon: ").removeprefix("error: ")
             if (
-                fingerprint != expected_fingerprint
-                or image_id != expected_image_id
+                detail in (f"no such container: {name}", f"no such object: {name}")
+                and (completed.stdout or "").strip() in ("", "[]")
             ):
-                return False
-            if os.name == "nt" and wsl_distro.strip():
-                logger.info(
-                    "PaddleOCR container %s was created by WSL Compose (%s); "
-                    "Windows will recreate it so Docker Desktop can manage the "
-                    "Compose application without invoking wsl.",
-                    name,
-                    wsl_distro.strip(),
-                )
-                return False
-        return True
+                return None
+            raise self._build_setup_error(engine_key, error)
 
-    def _mangalmm_containers_match_contract(
-        self,
-        container_names: list[str],
-    ) -> bool:
         try:
-            contract = self._mangalmm_runtime_contract()
-        except OperationCancelledError:
-            raise
-        except Exception:
-            logger.warning(
-                "Failed to resolve the MangaLMM runtime contract; stale "
-                "containers will be recreated.",
-                exc_info=True,
+            (item,) = json.loads(completed.stdout)
+            state = item["State"]
+            status = state["Status"]
+            running = state["Running"]
+            image_id = item["Image"]
+            labels = item["Config"]["Labels"]
+            mounts = item["Mounts"]
+            ports = item["NetworkSettings"]["Ports"]
+            if (
+                item["Name"] != f"/{name}"
+                or status not in ("running", "created", "exited", "dead")
+                or running is not (status == "running")
+                or not isinstance(image_id, str)
+                or not image_id
+                or (labels is not None and not isinstance(labels, dict))
+                or not isinstance(mounts, list)
+                or (ports is not None and not isinstance(ports, dict))
+            ):
+                raise ValueError("Invalid Docker inspection")
+            bindings = (ports or {}).get("8080/tcp")
+            if bindings is not None and not isinstance(bindings, list):
+                raise ValueError("Invalid Docker port bindings")
+            endpoint = urlparse(config["managed_url"])
+            publishes_endpoint = running and any(
+                binding["HostIp"] == endpoint.hostname
+                and binding["HostPort"] == str(endpoint.port)
+                for binding in bindings or ()
             )
-            return False
-
-        from modules.utils.llama_cpp_runtime import run_docker_command
-
-        if container_names != ["mangalmm-local-server"]:
-            return False
-        completed = run_docker_command(
-            [
-                "docker",
-                "inspect",
-                "--format",
+            volume = next(
                 (
-                    "{{index .Config.Labels "
-                    f"\"{MANGALMM_RUNTIME_FINGERPRINT_LABEL}\""
-                    "}}|{{.Image}}|"
-                    "{{index .Config.Labels "
-                    "\"desktop.docker.io/wsl-distro\"}}"
+                    mount["Name"]
+                    for mount in mounts
+                    if mount["Destination"] == "/models" and mount["Type"] == "volume"
+                    and mount["RW"] is False
                 ),
-                "mangalmm-local-server",
-            ],
-            check=False,
-            timeout_sec=15.0,
-            cancel_checker=self._startup_cancel_checker,
+                "",
+            )
+            labels = labels or {}
+            fingerprint = labels.get(config["fingerprint_label"], "")
+            wsl_distro = labels.get("desktop.docker.io/wsl-distro", "")
+            if not all(isinstance(value, str) for value in (volume, fingerprint, wsl_distro)):
+                raise ValueError("Invalid Docker contract evidence")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise self._build_setup_error(engine_key, error) from exc
+        return _ManagedOCRContainer(
+            running=running,
+            publishes_endpoint=publishes_endpoint,
+            owned=labels.get("com.docker.compose.service") == name and bool(fingerprint),
+            fingerprint=fingerprint,
+            image_id=image_id,
+            readonly_model_volume=volume,
+            wsl_distro=wsl_distro,
         )
-        if getattr(completed, "returncode", 1) != 0:
-            return False
-        parts = str(
-            getattr(completed, "stdout", "") or ""
-        ).strip().split("|", 2)
-        if len(parts) != 3:
-            return False
-        fingerprint, image_id, wsl_distro = parts
-        if (
-            fingerprint != contract.fingerprint
-            or image_id != contract.llama_image_id
-        ):
-            return False
-        if os.name == "nt" and wsl_distro.strip():
-            logger.info(
-                "MangaLMM container was created by WSL Compose (%s); Windows "
-                "will recreate it so Docker Desktop can manage the Compose "
-                "application without invoking wsl.",
-                wsl_distro.strip(),
-            )
-            return False
-        return True
-
-    def _paddle_spotting_containers_match_contract(
-        self,
-        container_names: list[str],
-    ) -> bool:
-        try:
-            contract = self._paddle_spotting_runtime_contract()
-        except OperationCancelledError:
-            raise
-        except Exception:
-            logger.warning(
-                "Failed to resolve the PaddleOCR-VL Spotting runtime "
-                "contract; stale containers will be recreated.",
-                exc_info=True,
-            )
-            return False
-
-        from modules.utils.llama_cpp_runtime import run_docker_command
-
-        if container_names != ["paddleocr-spotting-llamacpp"]:
-            return False
-        completed = run_docker_command(
-            [
-                "docker",
-                "inspect",
-                "--format",
-                (
-                    "{{index .Config.Labels "
-                    f"\"{PADDLE_SPOTTING_RUNTIME_FINGERPRINT_LABEL}\""
-                    "}}|{{.Image}}|"
-                    "{{index .Config.Labels "
-                    "\"desktop.docker.io/wsl-distro\"}}"
-                ),
-                "paddleocr-spotting-llamacpp",
-            ],
-            check=False,
-            timeout_sec=15.0,
-            cancel_checker=self._startup_cancel_checker,
-        )
-        if getattr(completed, "returncode", 1) != 0:
-            return False
-        parts = str(
-            getattr(completed, "stdout", "") or ""
-        ).strip().split("|", 2)
-        if len(parts) != 3:
-            return False
-        fingerprint, image_id, wsl_distro = parts
-        if (
-            fingerprint != contract.fingerprint
-            or image_id != contract.llama_image_id
-        ):
-            return False
-        if os.name == "nt" and wsl_distro.strip():
-            logger.info(
-                "PaddleOCR-VL Spotting container was created by WSL "
-                "Compose (%s); Windows will recreate it so Docker "
-                "Desktop can manage the Compose application without "
-                "invoking wsl.",
-                wsl_distro.strip(),
-            )
-            return False
-        return True
 
     def _managed_containers_match_contract(
         self,
         engine_key: str,
-        container_names: list[str],
+        container: _ManagedOCRContainer,
     ) -> bool:
-        if engine_key == "PaddleOCR VL":
-            return self._paddle_containers_match_contract(container_names)
-        if engine_key == "PaddleOCR VL Spotting":
-            return self._paddle_spotting_containers_match_contract(
-                container_names
+        if not container.owned:
+            return False
+        resolve_contract = {
+            "HunyuanOCR": self._hunyuan_ocr_runtime_contract,
+            "PaddleOCR VL": self._paddle_runtime_contract,
+            "PaddleOCR VL Spotting": self._paddle_spotting_runtime_contract,
+            "MangaLMM": self._mangalmm_runtime_contract,
+        }[engine_key]
+        contract = resolve_contract()
+        return (
+            container.fingerprint == contract.fingerprint
+            and container.image_id == contract.llama_image_id
+            and container.readonly_model_volume == contract.volume_name
+            and not (os.name == "nt" and container.wsl_distro.strip())
+        )
+
+    def _verify_running_managed_container(self, engine_key: str) -> None:
+        container = self._inspect_managed_container(
+            engine_key, cancel_checker=self._startup_cancel_checker
+        )
+        if (
+            container is None
+            or not container.publishes_endpoint
+            or not self._managed_containers_match_contract(engine_key, container)
+        ):
+            raise self._build_setup_error(
+                engine_key, "The expected managed OCR container is not serving its endpoint."
             )
-        if engine_key == "MangaLMM":
-            return self._mangalmm_containers_match_contract(container_names)
-        return False
 
-    def _existing_managed_container_names(self, engine_key: str) -> list[str]:
-        names = self._managed_container_names(engine_key)
-        existing = self._present_managed_container_names(engine_key)
-        return existing if len(existing) == len(names) else []
-
-    def _present_managed_container_names(self, engine_key: str) -> list[str]:
-        names = self._managed_container_names(engine_key)
-        existing: list[str] = []
-        for name in names:
-            try:
-                from modules.utils.llama_cpp_runtime import run_docker_command
-
-                completed = run_docker_command(
-                    ["docker", "inspect", "--format", "{{.Name}}", name],
-                    check=False,
-                    cancel_checker=self._startup_cancel_checker,
-                )
-            except OperationCancelledError:
-                raise
-            except Exception:
-                continue
-            if getattr(completed, "returncode", 1) == 0:
-                existing.append(name)
-        return existing
+    def _assert_managed_port_available(self, engine_key: str) -> None:
+        endpoint = urlparse(self._config_for(engine_key)["managed_url"])
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                probe.bind((endpoint.hostname, endpoint.port))
+        except OSError as exc:
+            raise self._build_setup_error(
+                engine_key,
+                "The managed OCR port is unavailable and is not published by the expected container.",
+            ) from exc
 
     def _start_existing_managed_containers(self, engine_key: str, container_names: list[str]) -> None:
         if not container_names:

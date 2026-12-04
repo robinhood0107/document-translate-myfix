@@ -1,18 +1,31 @@
 from __future__ import annotations
 
+import hashlib
 import inspect
+import json
 import subprocess
 import unittest
 from unittest import mock
 from urllib.error import HTTPError
 
 from modules.ocr.local_runtime import (
+    HUNYUAN_OCR_LLAMA_CPP_IMAGE_REF,
     MANGALMM_LLAMA_CPP_IMAGE_REF,
     PADDLEOCR_LLAMA_CPP_IMAGE_DIGEST,
     PADDLEOCR_LLAMA_CPP_IMAGE_REF,
     PADDLEOCR_SPOTTING_LLAMA_CPP_IMAGE_DIGEST,
     PADDLEOCR_SPOTTING_LLAMA_CPP_IMAGE_REF,
     LocalOCRRuntimeManager,
+)
+from modules.ocr.hunyuan_llamacpp_runtime_contract import (
+    DEFAULT_HUNYUAN_OCR_MODEL_VOLUME,
+    DEFAULT_HUNYUAN_OCR_READY_MANIFEST,
+    HUNYUAN_OCR_MODEL_ALIAS,
+    HUNYUAN_OCR_MODEL_SPECS,
+    HUNYUAN_OCR_RUNTIME_MANIFEST_SCHEMA_VERSION,
+    HUNYUAN_OCR_RUNTIME_PREPARATION_VERSION,
+    HunyuanOCRRuntimeContract,
+    build_hunyuan_ocr_runtime_contract,
 )
 from modules.ocr.mangalmm_llamacpp_runtime_contract import (
     DEFAULT_MANGALMM_MODEL_VOLUME,
@@ -119,7 +132,100 @@ def _paddle_spotting_contract() -> PaddleSpottingRuntimeContract:
     )
 
 
+def _hunyuan_contract() -> HunyuanOCRRuntimeContract:
+    return HunyuanOCRRuntimeContract(
+        volume_name=DEFAULT_HUNYUAN_OCR_MODEL_VOLUME,
+        ready_manifest_name=DEFAULT_HUNYUAN_OCR_READY_MANIFEST,
+        ready_manifest_sha256="d" * 64,
+        preparation_version=1,
+        llama_image_ref=HUNYUAN_OCR_LLAMA_CPP_IMAGE_REF,
+        llama_image_id="sha256:hunyuan-image-id",
+        compose_file_sha256="compose",
+        command_sha256="command",
+        fingerprint="hunyuan-runtime",
+        command=("--example",),
+        runtime_options={},
+    )
+
+
+_MANAGED_OCR_CASES = (
+    ("PaddleOCR VL", "paddleocr-llamacpp", 18000, "paddleocr", "_paddle_runtime_contract", _paddle_contract),
+    ("PaddleOCR VL Spotting", "paddleocr-spotting-llamacpp", 18002, "paddleocr-spotting", "_paddle_spotting_runtime_contract", _paddle_spotting_contract),
+    ("MangaLMM", "mangalmm-local-server", 28081, "mangalmm", "_mangalmm_runtime_contract", _mangalmm_contract),
+    ("HunyuanOCR", "hunyuanocr-local-server", 28080, "hunyuanocr", "_hunyuan_ocr_runtime_contract", _hunyuan_contract),
+)
+
+
+def _docker_inspection(
+    case, *, status="running", fingerprint=None, wsl="", writable=False,
+    published=True, owned=True, image_id=None,
+):
+    _, name, port, label, _, make_contract = case
+    contract = make_contract()
+    inspection = {
+        "Name": f"/{name}",
+        "State": {"Running": status == "running", "Status": status},
+        "Image": image_id or contract.llama_image_id,
+        "Config": {
+            "Labels": {
+                "com.docker.compose.service": name if owned else "other",
+                f"com.comictranslate.{label}-runtime-fingerprint": fingerprint or contract.fingerprint,
+                "desktop.docker.io/wsl-distro": wsl,
+            },
+        },
+        "Mounts": [{"Type": "volume", "Name": contract.volume_name, "Destination": "/models", "RW": writable}],
+        "NetworkSettings": {"Ports": {
+            "8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": str(port)}]
+            if status == "running" and published else None,
+        }},
+    }
+    return subprocess.CompletedProcess([], 0, json.dumps([inspection]), "")
+
+
 class LocalOCRRuntimeManagerTests(unittest.TestCase):
+    def test_unowned_listener_never_supplies_managed_readiness(self) -> None:
+        for case in _MANAGED_OCR_CASES:
+            engine, name, _, _, contract_method, make_contract = case
+            for cached in (False, True):
+                for observed_health in ("healthy", "loading"):
+                    for failure in ("missing", "inspect-error", "invalid-inspect", "stopped", "foreign", "unpublished"):
+                        with self.subTest(engine=engine, cached=cached, health=observed_health, failure=failure):
+                            manager = LocalOCRRuntimeManager()
+                            settings = _DummySettingsPage()
+                            if cached:
+                                manager._readiness_cache.add(manager._readiness_cache_key(engine, settings, managed=True))
+                                if failure in ("missing", "foreign"):
+                                    manager._active_engine = manager._managed_start_attempted_engine = engine
+                            if failure in ("missing", "inspect-error"):
+                                stderr = f"Error: No such container: {name}" if failure == "missing" else "Docker daemon refused the inspection"
+                                inspection = subprocess.CompletedProcess([], 1, "[]", stderr)
+                            elif failure == "invalid-inspect":
+                                inspection = subprocess.CompletedProcess([], 0, "[{}]", "")
+                            else:
+                                inspection = _docker_inspection(
+                                    case, status="exited" if failure == "stopped" else "running",
+                                    owned=failure != "foreign", published=failure != "unpublished",
+                                )
+                            with (
+                                mock.patch("modules.utils.llama_cpp_runtime.run_docker_command", return_value=inspection),
+                                mock.patch("socket.socket") as create_socket,
+                                mock.patch.object(manager, "validate_engine"),
+                                mock.patch.object(manager, contract_method, return_value=make_contract()),
+                                mock.patch.object(manager, "_probe_health_state", return_value=observed_health) as health,
+                                mock.patch.object(manager, "_wait_for_health", return_value=True) as wait,
+                                mock.patch.object(manager, "_run_compose") as compose,
+                                mock.patch.object(manager, "_start_existing_managed_containers") as start,
+                            ):
+                                create_socket.return_value.__enter__.return_value.bind.side_effect = OSError("synthetic port conflict")
+                                with self.assertRaises(LocalServiceSetupError):
+                                    manager.ensure_engine(engine, settings)
+                                if not cached:
+                                    self.assertFalse(manager.shutdown()["gpu_release_expected"])
+                            self.assertEqual((health.call_count, wait.call_count, compose.call_count, start.call_count), (0, 0, 0, 0))
+                            self.assertIsNone(manager._active_engine)
+                            self.assertIsNone(manager._managed_start_attempted_engine)
+                            self.assertFalse(manager._readiness_cache)
+
     def test_spotting_cache_identity_is_separate_from_crop_contract(
         self,
     ) -> None:
@@ -129,12 +235,11 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
 
         with mock.patch.object(
             manager,
-            "_present_managed_container_names",
-            return_value=["paddleocr-spotting-llamacpp"],
-        ), mock.patch.object(
-            manager,
-            "_managed_containers_match_contract",
-            return_value=True,
+            "_inspect_managed_container",
+            return_value=mock.Mock(
+                owned=True, fingerprint=contract.fingerprint, image_id=contract.llama_image_id,
+                readonly_model_volume=contract.volume_name, wsl_distro="",
+            ),
         ), mock.patch.object(
             manager,
             "_paddle_spotting_runtime_contract",
@@ -168,115 +273,22 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
             DEFAULT_PADDLE_LLAMA_MODEL_VOLUME,
         )
 
-    def test_windows_rejects_paddle_container_created_by_wsl_compose(self) -> None:
-        manager = LocalOCRRuntimeManager()
-        contract = _paddle_contract()
-        inspected = subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout="runtime|sha256:llama-image-id|Ubuntu\n",
-            stderr="",
-        )
-
-        with mock.patch.object(
-            manager,
-            "_paddle_runtime_contract",
-            return_value=contract,
-        ), mock.patch(
-            "modules.utils.llama_cpp_runtime.run_docker_command",
-            return_value=inspected,
-        ), mock.patch(
-            "modules.ocr.local_runtime.os.name",
-            "nt",
-        ):
-            self.assertFalse(
-                manager._paddle_containers_match_contract(
-                    ["paddleocr-llamacpp"]
-                )
-            )
-
-    def test_windows_accepts_paddle_container_created_by_windows_compose(self) -> None:
-        manager = LocalOCRRuntimeManager()
-        contract = _paddle_contract()
-        inspected = subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout="runtime|sha256:llama-image-id|\n",
-            stderr="",
-        )
-
-        with mock.patch.object(
-            manager,
-            "_paddle_runtime_contract",
-            return_value=contract,
-        ), mock.patch(
-            "modules.utils.llama_cpp_runtime.run_docker_command",
-            return_value=inspected,
-        ), mock.patch(
-            "modules.ocr.local_runtime.os.name",
-            "nt",
-        ):
-            self.assertTrue(
-                manager._paddle_containers_match_contract(
-                    ["paddleocr-llamacpp"]
-                )
-            )
-
-    def test_windows_rejects_mangalmm_container_created_by_wsl_compose(
-        self,
-    ) -> None:
-        manager = LocalOCRRuntimeManager()
-        inspected = subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout=(
-                "mangalmm-runtime|sha256:mangalmm-image-id|Ubuntu\n"
-            ),
-            stderr="",
-        )
-
-        with mock.patch.object(
-            manager,
-            "_mangalmm_runtime_contract",
-            return_value=_mangalmm_contract(),
-        ), mock.patch(
-            "modules.utils.llama_cpp_runtime.run_docker_command",
-            return_value=inspected,
-        ), mock.patch(
-            "modules.ocr.local_runtime.os.name",
-            "nt",
-        ):
-            self.assertFalse(
-                manager._mangalmm_containers_match_contract(
-                    ["mangalmm-local-server"]
-                )
-            )
-
-    def test_windows_accepts_exact_mangalmm_container(self) -> None:
-        manager = LocalOCRRuntimeManager()
-        inspected = subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout="mangalmm-runtime|sha256:mangalmm-image-id|\n",
-            stderr="",
-        )
-
-        with mock.patch.object(
-            manager,
-            "_mangalmm_runtime_contract",
-            return_value=_mangalmm_contract(),
-        ), mock.patch(
-            "modules.utils.llama_cpp_runtime.run_docker_command",
-            return_value=inspected,
-        ), mock.patch(
-            "modules.ocr.local_runtime.os.name",
-            "nt",
-        ):
-            self.assertTrue(
-                manager._mangalmm_containers_match_contract(
-                    ["mangalmm-local-server"]
-                )
-            )
+    def test_windows_matches_only_prepared_compose_container(self) -> None:
+        for case in _MANAGED_OCR_CASES:
+            engine, _, _, _, contract_method, make_contract = case
+            for changes in ({}, {"fingerprint": "stale"}, {"wsl": "Ubuntu"},
+                            {"writable": True}, {"image_id": "sha256:other"}, {"owned": False}):
+                with self.subTest(engine=engine, changes=changes):
+                    manager = LocalOCRRuntimeManager()
+                    with (
+                        mock.patch.object(manager, contract_method, return_value=make_contract()),
+                        mock.patch("modules.utils.llama_cpp_runtime.run_docker_command",
+                                   return_value=_docker_inspection(case, **changes)) as inspect_container,
+                        mock.patch("modules.ocr.local_runtime.os.name", "nt"),
+                    ):
+                        container = manager._inspect_managed_container(engine)
+                        self.assertEqual(manager._managed_containers_match_contract(engine, container), not changes)
+                    self.assertEqual(inspect_container.call_count, 1)
 
     def test_paddle_cache_identity_is_managed_only(self) -> None:
         manager = LocalOCRRuntimeManager()
@@ -301,12 +313,11 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
 
         with mock.patch.object(
             manager,
-            "_present_managed_container_names",
-            return_value=["paddleocr-llamacpp"],
-        ), mock.patch.object(
-            manager,
-            "_paddle_containers_match_contract",
-            return_value=True,
+            "_inspect_managed_container",
+            return_value=mock.Mock(
+                owned=True, fingerprint=contract.fingerprint, image_id=contract.llama_image_id,
+                readonly_model_volume=contract.volume_name, wsl_distro="",
+            ),
         ), mock.patch.object(
             manager,
             "_paddle_runtime_contract",
@@ -343,8 +354,8 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
 
         with mock.patch.object(
             manager,
-            "_present_managed_container_names",
-            return_value=[],
+            "_inspect_managed_container",
+            return_value=None,
         ), mock.patch.object(
             manager,
             "_inspect_docker_image_id",
@@ -357,104 +368,53 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
         self.assertIsNone(identity)
         inspect_image.assert_not_called()
 
-    def test_stale_paddle_containers_are_force_recreated(self) -> None:
+    def test_stale_owned_container_is_force_recreated_and_reverified(self) -> None:
+        for case in _MANAGED_OCR_CASES:
+            engine, _, _, _, contract_method, make_contract = case
+            with self.subTest(engine=engine):
+                manager = LocalOCRRuntimeManager()
+                settings = _DummySettingsPage()
+                key = manager._readiness_cache_key(engine, settings, managed=True)
+                manager._readiness_cache.add(key)
+                with (
+                    mock.patch.object(manager, "validate_engine"),
+                    mock.patch.object(manager, contract_method, return_value=make_contract()),
+                    mock.patch("modules.utils.llama_cpp_runtime.run_docker_command", side_effect=[
+                        _docker_inspection(case, fingerprint="stale"), _docker_inspection(case),
+                    ]) as inspect_container,
+                    mock.patch.object(manager, "_probe_health_state", return_value="healthy") as initial_health,
+                    mock.patch.object(manager, "_wait_for_health", return_value=True) as wait,
+                    mock.patch.object(manager, "_run_compose") as compose,
+                ):
+                    manager.ensure_engine(engine, settings)
+                self.assertEqual((initial_health.call_count, wait.call_count, inspect_container.call_count), (0, 1, 2))
+                self.assertEqual(compose.call_count, 1)
+                self.assertEqual(compose.call_args.args, (engine, "up", "-d", "--force-recreate"))
+                self.assertEqual(manager._active_engine, engine)
+                self.assertIn(key, manager._readiness_cache)
+
+    def test_exact_stopped_mangalmm_container_is_started_without_compose_up(self) -> None:
         manager = LocalOCRRuntimeManager()
-        settings_page = _DummySettingsPage()
-
-        with mock.patch.object(manager, "validate_engine"), mock.patch.object(
-            manager,
-            "_present_managed_container_names",
-            return_value=["paddleocr-llamacpp"],
-        ), mock.patch.object(
-            manager,
-            "_paddle_containers_match_contract",
-            return_value=False,
-        ), mock.patch.object(
-            manager,
-            "_wait_for_health",
-            return_value=True,
-        ), mock.patch.object(
-            manager,
-            "_run_compose",
-        ) as run_compose:
-            manager.ensure_engine("PaddleOCR VL", settings_page)
-
-        run_compose.assert_called_once_with(
-            "PaddleOCR VL",
-            "up",
-            "-d",
-            "--force-recreate",
-            step_name="force-recreate",
-        )
-        self.assertEqual(manager._active_engine, "PaddleOCR VL")
-
-    def test_stale_mangalmm_container_is_force_recreated(self) -> None:
-        manager = LocalOCRRuntimeManager()
-        settings_page = _DummySettingsPage()
-
-        with mock.patch.object(manager, "validate_engine"), mock.patch.object(
-            manager,
-            "_present_managed_container_names",
-            return_value=["mangalmm-local-server"],
-        ), mock.patch.object(
-            manager,
-            "_mangalmm_containers_match_contract",
-            return_value=False,
-        ), mock.patch.object(
-            manager,
-            "_wait_for_health",
-            return_value=True,
-        ), mock.patch.object(
-            manager,
-            "_run_compose",
-        ) as run_compose:
-            manager.ensure_engine("MangaLMM", settings_page)
-
-        run_compose.assert_called_once_with(
-            "MangaLMM",
-            "up",
-            "-d",
-            "--force-recreate",
-            step_name="force-recreate",
-        )
-        self.assertEqual(manager._active_engine, "MangaLMM")
-
-    def test_exact_stopped_mangalmm_container_is_started_without_compose_up(
-        self,
-    ) -> None:
-        manager = LocalOCRRuntimeManager()
-        settings_page = _DummySettingsPage()
-
-        with mock.patch.object(manager, "validate_engine"), mock.patch.object(
-            manager,
-            "_present_managed_container_names",
-            return_value=["mangalmm-local-server"],
-        ), mock.patch.object(
-            manager,
-            "_mangalmm_containers_match_contract",
-            return_value=True,
-        ), mock.patch.object(
-            manager,
-            "_probe_health_state",
-            return_value="unavailable",
-        ), mock.patch.object(
-            manager,
-            "_start_existing_managed_containers",
-        ) as start_existing, mock.patch.object(
-            manager,
-            "_wait_for_health",
-            return_value=True,
-        ), mock.patch.object(
-            manager,
-            "_run_compose",
-        ) as run_compose:
-            manager.ensure_engine("MangaLMM", settings_page)
-
-        start_existing.assert_called_once_with(
-            "MangaLMM",
-            ["mangalmm-local-server"],
-        )
-        run_compose.assert_not_called()
+        case = _MANAGED_OCR_CASES[2]
+        with (
+            mock.patch.object(manager, "validate_engine"),
+            mock.patch.object(manager, "_mangalmm_runtime_contract", return_value=_mangalmm_contract()),
+            mock.patch("modules.utils.llama_cpp_runtime.run_docker_command", side_effect=[
+                _docker_inspection(case, status="exited"), _docker_inspection(case),
+            ]) as inspect_container,
+            mock.patch("socket.socket") as bind_probe,
+            mock.patch.object(manager, "_probe_health_state", return_value="healthy") as health,
+            mock.patch.object(manager, "_start_existing_managed_containers") as start,
+            mock.patch.object(manager, "_wait_for_health", return_value=True) as wait,
+            mock.patch.object(manager, "_run_compose") as compose,
+            mock.patch.object(manager, "_log_runtime_metadata"),
+        ):
+            manager.ensure_engine("MangaLMM", _DummySettingsPage())
+        self.assertEqual((health.call_count, start.call_count, wait.call_count, compose.call_count), (0, 1, 1, 0))
+        self.assertEqual(start.call_args.args, ("MangaLMM", ["mangalmm-local-server"]))
+        bind = bind_probe.return_value.__enter__.return_value.bind
+        self.assertEqual(bind.call_args.args, (("127.0.0.1", 28081),))
+        self.assertEqual(inspect_container.call_count, 2)
         self.assertEqual(manager._active_engine, "MangaLMM")
 
     def test_mangalmm_handoff_stops_runtime_before_next_gpu_stage(self) -> None:
@@ -574,11 +534,11 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
 
         with mock.patch.object(
             manager,
-            "_running_managed_container_names",
-            return_value=["paddleocr-llamacpp"],
+            "_inspect_managed_container",
+            return_value=mock.Mock(running=True, owned=True, publishes_endpoint=True),
         ), mock.patch.object(
             manager,
-            "_paddle_containers_match_contract",
+            "_managed_containers_match_contract",
             return_value=True,
         ), mock.patch.object(
             manager,
@@ -600,13 +560,14 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
         with mock.patch.object(
             manager,
             "_running_managed_container_names",
-            side_effect=[
-                ["paddleocr-llamacpp"],
-                [],
-            ],
+            return_value=[],
         ), mock.patch.object(
             manager,
-            "_paddle_containers_match_contract",
+            "_inspect_managed_container",
+            return_value=mock.Mock(running=True, owned=True, publishes_endpoint=True),
+        ), mock.patch.object(
+            manager,
+            "_managed_containers_match_contract",
             return_value=False,
         ), mock.patch.object(
             manager,
@@ -664,17 +625,24 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
 
         with mock.patch.object(manager, "validate_engine"), \
              mock.patch.object(manager, "_probe_health_state", return_value="unavailable"), \
-             mock.patch.object(manager, "_present_managed_container_names", return_value=[]), \
+             mock.patch.object(manager, "_inspect_managed_container", return_value=None), \
+             mock.patch("socket.socket"), \
              mock.patch.object(manager, "_wait_for_health", side_effect=cancelled), \
              mock.patch.object(manager, "_run_compose") as run_compose, \
              mock.patch.object(
                  manager,
                  "_running_managed_container_names",
                  return_value=[],
-             ):
+             ), mock.patch("modules.ocr.local_runtime.time.monotonic", side_effect=[0.0, 4.0]):
             with self.assertRaises(OperationCancelledError):
                 manager.ensure_engine("PaddleOCR VL", settings_page)
-            manager.shutdown()
+            self.assertIsNone(manager._active_engine)
+            self.assertEqual(manager._managed_start_attempted_engine, "PaddleOCR VL")
+            self.assertFalse(manager._readiness_cache)
+            report = manager.shutdown()
+            self.assertEqual(report, {"runtime_state": "stopped", "gpu_release_expected": True})
+            self.assertIsNone(manager._managed_start_attempted_engine)
+            self.assertFalse(manager.shutdown()["gpu_release_expected"])
 
         self.assertEqual(
             run_compose.call_args_list,
@@ -689,6 +657,106 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
                 ),
             ],
         )
+
+    def test_handoff_stops_owned_loading_runtime_after_postcheck_failure(self) -> None:
+        for case in (_MANAGED_OCR_CASES[0], _MANAGED_OCR_CASES[3]):
+            engine, _, _, _, contract_method, make_contract = case
+            with self.subTest(engine=engine):
+                manager = LocalOCRRuntimeManager()
+                with (
+                    mock.patch.object(manager, "validate_engine"),
+                    mock.patch.object(manager, contract_method, return_value=make_contract()),
+                    mock.patch("modules.utils.llama_cpp_runtime.run_docker_command", side_effect=[
+                        _docker_inspection(case),
+                        subprocess.CompletedProcess([], 1, "[]", "Synthetic inspect failure"),
+                        subprocess.CompletedProcess([], 1, "[]", "Error: No such object: paddleocr-llamacpp"),
+                    ]) as inspect_container,
+                    mock.patch.object(manager, "_probe_health_state", return_value="loading"),
+                    mock.patch.object(manager, "_wait_for_health", return_value=True),
+                    mock.patch.object(manager, "_run_compose") as compose,
+                    mock.patch.object(manager, "_running_managed_container_names", return_value=[]) as running,
+                    mock.patch.object(manager, "_wait_for_paddle_llama_sleep") as sleep_paddle,
+                    mock.patch("modules.ocr.local_runtime.time.monotonic", side_effect=[0.0, 4.0]),
+                ):
+                    with self.assertRaises(LocalServiceSetupError):
+                        manager.ensure_engine(engine, _DummySettingsPage())
+                    self.assertIsNone(manager._active_engine)
+                    self.assertEqual(manager._managed_start_attempted_engine, engine)
+                    self.assertFalse(manager._readiness_cache)
+                    report = manager.release_for_handoff()
+
+                self.assertEqual(report, {"runtime_state": "stopped", "gpu_release_expected": True})
+                self.assertIsNone(manager._managed_start_attempted_engine)
+                self.assertEqual(inspect_container.call_count, 2)
+                sleep_paddle.assert_not_called()
+                running.assert_called_once_with(engine)
+                self.assertEqual(compose.call_args_list, [mock.call(engine, "stop", "--timeout", "10", step_name="stop")])
+
+    def test_prepare_requires_confirmed_cleanup_before_retry_or_engine_switch(self) -> None:
+        engine = "HunyuanOCR"
+        settings = _DummySettingsPage()
+        cancelled = OperationCancelledError("cancelled after docker start")
+        for next_engine in (engine, "PaddleOCR VL"):
+            with self.subTest(next_engine=next_engine):
+                manager = LocalOCRRuntimeManager()
+                failure = manager._build_setup_error(engine, "Synthetic stop verification failure")
+                first_container = mock.Mock(owned=True, running=False, publishes_endpoint=False)
+                next_container = mock.Mock(owned=True, publishes_endpoint=True)
+                with (
+                    mock.patch.object(manager, "validate_engine"),
+                    mock.patch.object(manager, "_inspect_managed_container", side_effect=[first_container, next_container]) as inspect_container,
+                    mock.patch.object(manager, "_managed_containers_match_contract", return_value=True),
+                    mock.patch.object(manager, "_assert_managed_port_available"),
+                    mock.patch.object(manager, "_probe_health_state", return_value="healthy"),
+                    mock.patch.object(manager, "_start_existing_managed_containers", side_effect=cancelled) as start,
+                    mock.patch.object(manager, "_run_compose") as compose,
+                    mock.patch.object(manager, "_running_managed_container_names", side_effect=[failure, []]),
+                    mock.patch("modules.ocr.local_runtime.time.monotonic", side_effect=[0.0, 0.0, 4.0]),
+                ):
+                    with self.assertRaises(OperationCancelledError):
+                        manager.ensure_engine(engine, settings)
+                    self.assertIsNone(manager._active_engine)
+                    self.assertEqual(manager._managed_start_attempted_engine, engine)
+                    with self.assertRaisesRegex(LocalServiceSetupError, "Synthetic stop verification failure"):
+                        manager.ensure_engine(next_engine, settings)
+                    self.assertIsNone(manager._active_engine)
+                    self.assertEqual(manager._managed_start_attempted_engine, engine)
+                    self.assertFalse(manager._readiness_cache)
+                    self.assertEqual(inspect_container.call_count, 1)
+                    manager.ensure_engine(next_engine, settings)
+
+                self.assertEqual(manager._active_engine, next_engine)
+                self.assertEqual(manager._managed_start_attempted_engine, next_engine)
+                self.assertEqual(manager._readiness_cache, {manager._readiness_cache_key(next_engine, settings, managed=True)})
+                self.assertEqual(start.call_count, 1)
+                self.assertEqual(compose.call_args_list, [mock.call(engine, "stop", "--timeout", "10", step_name="stop")] * 2)
+
+    def test_partial_start_blocks_router_prewarm_and_load_until_cleanup(self) -> None:
+        coordinator = mock.Mock()
+        manager = LocalOCRRuntimeManager(router_coordinator=coordinator)
+        manager._managed_start_attempted_engine = "HunyuanOCR"
+        engine = "PaddleOCR VL"
+        settings = _DummySettingsPage()
+        failure = manager._build_setup_error("HunyuanOCR", "Synthetic stop failure")
+        with (
+            mock.patch.object(manager, "router_pair_for_engine", return_value=mock.sentinel.pair),
+            mock.patch.object(manager, "_router_runtime_spec"),
+            mock.patch.object(manager, "_release_separate_server_for_router") as release_separate,
+            mock.patch.object(manager, "_ensure_router_engine") as load_router,
+            mock.patch.object(manager, "_stop_engine", side_effect=[failure, None]) as stop,
+        ):
+            self.assertFalse(manager.prepare_engine_container(engine, settings))
+            with self.assertRaisesRegex(LocalServiceSetupError, "Synthetic stop failure"):
+                manager.ensure_engine(engine, settings)
+            load_router.assert_not_called()
+            self.assertEqual(manager._managed_start_attempted_engine, "HunyuanOCR")
+            manager.ensure_engine(engine, settings)
+
+        coordinator.prepare.assert_not_called()
+        release_separate.assert_not_called()
+        self.assertEqual(stop.call_args_list, [mock.call("HunyuanOCR")] * 2)
+        self.assertEqual(load_router.call_count, 1)
+        self.assertIsNone(manager._managed_start_attempted_engine)
 
     def test_cancelled_startup_cleanup_catches_late_ocr_container_start(self) -> None:
         manager = LocalOCRRuntimeManager()
@@ -940,68 +1008,80 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
         )
 
     def test_ensure_engine_waits_for_loading_runtime_before_compose_restart(self) -> None:
-        manager = LocalOCRRuntimeManager()
-        settings_page = _DummySettingsPage()
+        case = _MANAGED_OCR_CASES[3]
+        for still_running in (True, False):
+            with self.subTest(still_running=still_running):
+                manager = LocalOCRRuntimeManager()
+                with (
+                    mock.patch.object(manager, "validate_engine"),
+                    mock.patch.object(manager, "_hunyuan_ocr_runtime_contract", return_value=_hunyuan_contract()),
+                    mock.patch("modules.utils.llama_cpp_runtime.run_docker_command", side_effect=[
+                        _docker_inspection(case),
+                        _docker_inspection(case, status="running" if still_running else "exited"),
+                    ]) as inspect_container,
+                    mock.patch.object(manager, "_probe_health_state", return_value="loading") as health,
+                    mock.patch.object(manager, "_wait_for_health", return_value=True) as wait,
+                    mock.patch.object(manager, "_run_compose") as compose,
+                ):
+                    if still_running:
+                        manager.ensure_engine("HunyuanOCR", _DummySettingsPage())
+                    else:
+                        with self.assertRaises(LocalServiceSetupError):
+                            manager.ensure_engine("HunyuanOCR", _DummySettingsPage())
+                self.assertEqual((health.call_count, wait.call_count, compose.call_count, inspect_container.call_count), (1, 1, 0, 2))
+                self.assertEqual(bool(manager._readiness_cache), still_running)
 
-        with mock.patch.object(manager, "validate_engine", return_value=None), \
-             mock.patch.object(manager, "_probe_health_state", return_value="loading"), \
-             mock.patch.object(manager, "_wait_for_health", return_value=True) as wait_for_health, \
-             mock.patch.object(manager, "_run_compose") as run_compose:
-            manager.ensure_engine("MangaLMM", settings_page)
-
-        wait_for_health.assert_called_once()
-        run_compose.assert_not_called()
-
-    def test_ensure_engine_starts_existing_managed_containers_before_compose_up(self) -> None:
-        manager = LocalOCRRuntimeManager()
-        settings_page = _DummySettingsPage()
-        events: list[dict] = []
-
-        with mock.patch.object(manager, "validate_engine", return_value=None), \
-             mock.patch.object(manager, "_probe_health_state", return_value="unavailable"), \
-             mock.patch.object(
-                 manager,
-                 "_present_managed_container_names",
-                 return_value=["paddleocr-llamacpp"],
-                 create=True,
-             ) as existing_containers, \
-             mock.patch.object(
-                 manager,
-                 "_paddle_containers_match_contract",
-                 return_value=True,
-             ), \
-             mock.patch.object(manager, "_start_existing_managed_containers", create=True) as start_existing, \
-             mock.patch.object(manager, "_wait_for_health", return_value=True) as wait_for_health, \
-             mock.patch.object(
-                 manager,
-                 "_run_compose",
-                 side_effect=AssertionError("existing managed containers should be started before compose up"),
-             ):
-            manager.ensure_engine("PaddleOCR VL", settings_page, progress_callback=events.append)
-
-        existing_containers.assert_called_once_with("PaddleOCR VL")
-        start_existing.assert_called_once_with(
-            "PaddleOCR VL",
-            ["paddleocr-llamacpp"],
-        )
-        wait_for_health.assert_called_once()
-        self.assertTrue(any(event.get("step_key") == "container_start" for event in events))
+    def test_ensure_engine_starts_compose_only_for_verified_absence(self) -> None:
+        case = _MANAGED_OCR_CASES[0]
+        engine, name, *_ = case
+        missing = subprocess.CompletedProcess([], 1, "[]", f"Error: No such object: {name}")
+        for result, ready in ((_docker_inspection(case), True), (missing, False),
+                              (_docker_inspection(case, fingerprint="stale"), False)):
+            with self.subTest(ready=ready):
+                manager = LocalOCRRuntimeManager()
+                settings = _DummySettingsPage()
+                with (
+                    mock.patch.object(manager, "validate_engine"),
+                    mock.patch.object(manager, "_paddle_runtime_contract", return_value=_paddle_contract()),
+                    mock.patch("modules.utils.llama_cpp_runtime.run_docker_command",
+                               side_effect=[missing, result]) as inspect_container,
+                    mock.patch("socket.socket"),
+                    mock.patch.object(manager, "_probe_health_state") as initial_health,
+                    mock.patch.object(manager, "_wait_for_health", return_value=True) as wait,
+                    mock.patch.object(manager, "_run_compose") as compose,
+                    mock.patch.object(manager, "_log_runtime_metadata"),
+                ):
+                    if ready:
+                        manager.ensure_engine(engine, settings)
+                    else:
+                        with self.assertRaises(LocalServiceSetupError):
+                            manager.ensure_engine(engine, settings)
+                self.assertEqual(compose.call_count, 1)
+                self.assertEqual(compose.call_args.args, (engine, "up", "-d"))
+                self.assertEqual((initial_health.call_count, wait.call_count, inspect_container.call_count), (0, 1, 2))
+                self.assertEqual(bool(manager._readiness_cache), ready)
+                self.assertEqual(manager._active_engine, engine if ready else None)
 
     def test_ensure_engine_reuses_readiness_cache_for_same_engine_url(self) -> None:
-        manager = LocalOCRRuntimeManager()
-        settings_page = _DummySettingsPage()
-        events: list[dict] = []
-
-        with mock.patch.object(manager, "validate_engine", return_value=None), \
-             mock.patch.object(manager, "_present_managed_container_names", return_value=[]), \
-             mock.patch.object(manager, "_probe_health_state", return_value="healthy") as probe_health, \
-             mock.patch.object(manager, "_run_compose") as run_compose:
-            manager.ensure_engine("PaddleOCR VL", settings_page, progress_callback=events.append)
-            manager.ensure_engine("PaddleOCR VL", settings_page, progress_callback=events.append)
-
-        self.assertEqual(probe_health.call_count, 2)
-        run_compose.assert_not_called()
-        self.assertTrue(any(event.get("readiness_cache_hit") for event in events))
+        for case in _MANAGED_OCR_CASES:
+            engine, name, _, _, contract_method, make_contract = case
+            with self.subTest(engine=engine):
+                manager = LocalOCRRuntimeManager()
+                events = []
+                settings = _DummySettingsPage()
+                with (
+                    mock.patch.object(manager, "validate_engine") as validate,
+                    mock.patch.object(manager, contract_method, return_value=make_contract()),
+                    mock.patch("modules.utils.llama_cpp_runtime.run_docker_command",
+                               return_value=_docker_inspection(case)) as inspect_container,
+                    mock.patch.object(manager, "_probe_health_state", return_value="healthy") as health,
+                    mock.patch.object(manager, "_run_compose") as compose,
+                ):
+                    manager.ensure_engine(engine, settings, progress_callback=events.append)
+                    manager.ensure_engine(engine, settings, progress_callback=events.append)
+                self.assertEqual((validate.call_count, health.call_count, inspect_container.call_count, compose.call_count), (1, 2, 2, 0))
+                self.assertEqual(inspect_container.call_args.args[0], ["docker", "container", "inspect", name])
+                self.assertEqual(sum(bool(event.get("readiness_cache_hit")) for event in events), 1)
 
     def test_ensure_engine_cache_misses_when_managed_url_changes(self) -> None:
         manager = LocalOCRRuntimeManager()
@@ -1014,7 +1094,8 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
 
         with mock.patch.object(manager, "should_manage_engine", return_value=True), \
              mock.patch.object(manager, "validate_engine", return_value=None), \
-             mock.patch.object(manager, "_present_managed_container_names", return_value=[]), \
+             mock.patch.object(manager, "_inspect_managed_container", return_value=mock.Mock(publishes_endpoint=True)), \
+             mock.patch.object(manager, "_managed_containers_match_contract", return_value=True), \
              mock.patch.object(manager, "_probe_health_state", return_value="healthy") as probe_health:
             manager.ensure_engine("PaddleOCR VL", first_settings)
             manager.ensure_engine("PaddleOCR VL", second_settings)
@@ -1026,7 +1107,8 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
         settings_page = _DummySettingsPage()
 
         with mock.patch.object(manager, "validate_engine", return_value=None), \
-             mock.patch.object(manager, "_present_managed_container_names", return_value=[]), \
+             mock.patch.object(manager, "_inspect_managed_container", return_value=mock.Mock(publishes_endpoint=True)), \
+             mock.patch.object(manager, "_managed_containers_match_contract", return_value=True), \
              mock.patch.object(manager, "_probe_health_state", return_value="healthy") as probe_health, \
              mock.patch.object(manager, "_stop_engine") as stop_engine:
             manager.ensure_engine("PaddleOCR VL", settings_page)
@@ -1038,15 +1120,74 @@ class LocalOCRRuntimeManagerTests(unittest.TestCase):
     def test_cancelled_ensure_engine_does_not_seed_readiness_cache(self) -> None:
         manager = LocalOCRRuntimeManager()
         settings_page = _DummySettingsPage()
-        cancel = mock.Mock(side_effect=[True, False])
+        cancel = mock.Mock(side_effect=[True, False, False])
 
         with mock.patch.object(manager, "validate_engine", return_value=None), \
+             mock.patch.object(manager, "_inspect_managed_container", return_value=mock.Mock(publishes_endpoint=True)), \
+             mock.patch.object(manager, "_managed_containers_match_contract", return_value=True), \
              mock.patch.object(manager, "_probe_health_state", return_value="healthy") as probe_health:
             with self.assertRaises(OperationCancelledError):
                 manager.ensure_engine("PaddleOCR VL", settings_page, cancel_checker=cancel)
             manager.ensure_engine("PaddleOCR VL", settings_page, cancel_checker=cancel)
 
         self.assertEqual(probe_health.call_count, 1)
+
+    def test_custom_hunyuan_endpoint_bypasses_managed_validation(self) -> None:
+        manager = LocalOCRRuntimeManager()
+        with (
+            mock.patch.object(manager, "_inspect_managed_container") as inspect_container,
+            mock.patch.object(manager, "_hunyuan_ocr_runtime_contract") as seal,
+            mock.patch.object(manager, "_probe_health_state") as health,
+        ):
+            manager.ensure_engine("HunyuanOCR", _DummySettingsPage(hunyuan_url="http://192.0.2.1:28080/v1"))
+        self.assertEqual((inspect_container.call_count, seal.call_count, health.call_count), (0, 0, 0))
+
+    def test_hunyuan_readiness_requires_the_prepared_seal(self) -> None:
+        case = _MANAGED_OCR_CASES[3]
+        manager = LocalOCRRuntimeManager()
+        image_id = _hunyuan_contract().llama_image_id
+        manifest = json.dumps({
+            "schema_version": HUNYUAN_OCR_RUNTIME_MANIFEST_SCHEMA_VERSION,
+            "runtime": "HunyuanOCR-llama.cpp",
+            "preparation_version": HUNYUAN_OCR_RUNTIME_PREPARATION_VERSION,
+            "volume_name": DEFAULT_HUNYUAN_OCR_MODEL_VOLUME,
+            "ready": True,
+            "source_image_id": image_id,
+            "source_image_ref": HUNYUAN_OCR_LLAMA_CPP_IMAGE_REF,
+            "smoke_test": {"passed": True, "device": "CUDA", "model_alias": HUNYUAN_OCR_MODEL_ALIAS},
+            "files": [{"name": name, **info} for name, info in HUNYUAN_OCR_MODEL_SPECS.items()],
+        }).encode()
+        digest = hashlib.sha256(manifest).hexdigest()
+        file_sizes = {name: spec["bytes"] for name, spec in HUNYUAN_OCR_MODEL_SPECS.items()}
+        sealed = build_hunyuan_ocr_runtime_contract(
+            manifest_bytes=manifest, manifest_sha256=digest, observed_file_bytes=file_sizes,
+            volume_name=DEFAULT_HUNYUAN_OCR_MODEL_VOLUME, llama_image_ref=HUNYUAN_OCR_LLAMA_CPP_IMAGE_REF,
+            llama_image_id=image_id, compose_file=manager._config_for("HunyuanOCR")["compose_file"],
+        )
+        for prepared in (True, False):
+            with self.subTest(prepared=prepared):
+                manager = LocalOCRRuntimeManager()
+                settings = _DummySettingsPage()
+                with (
+                    mock.patch.object(manager, "_resolve_compose_command"),
+                    mock.patch.object(manager, "_probe_hunyuan_ocr_model_volume",
+                                      return_value=(manifest, digest if prepared else "0" * 64, file_sizes)) as volume,
+                    mock.patch.object(manager, "_probe_health_state", return_value="healthy") as probe,
+                    mock.patch("modules.utils.llama_cpp_runtime.run_docker_command",
+                               return_value=_docker_inspection(case, fingerprint=sealed.fingerprint)),
+                    mock.patch.object(manager, "_inspect_docker_image_id", return_value=image_id),
+                    mock.patch.object(manager, "_run_compose") as compose,
+                ):
+                    if prepared:
+                        manager.ensure_engine("HunyuanOCR", settings)
+                        manager.ensure_engine("HunyuanOCR", settings)
+                    else:
+                        with self.assertRaises(LocalServiceSetupError):
+                            manager.ensure_engine("HunyuanOCR", settings)
+                self.assertEqual(volume.call_count, 1)
+                self.assertEqual(probe.call_count, 2 * int(prepared))
+                self.assertEqual(compose.call_count, 0)
+                self.assertEqual(bool(manager._readiness_cache), prepared)
 
     def test_router_startup_checks_cancel_before_building_runtime_spec(self) -> None:
         manager = LocalOCRRuntimeManager()
