@@ -8,9 +8,11 @@ import math
 import os
 import re
 import time
+from contextlib import AbstractContextManager, nullcontext
 from itertools import count
 from pathlib import Path
 from threading import Lock
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -48,13 +50,13 @@ from .response_parser import (
 )
 from .image_policy import (
     AttemptSpec,
-    MANGALMM_MAX_ASPECT_RATIO,
+    MANGALMM_MAX_ASPECT_RATIO as MANGALMM_MAX_ASPECT_RATIO,
     MANGALMM_OFFICIAL_MAX_PIXELS,
     MANGALMM_OFFICIAL_MIN_PIXELS,
-    MANGALMM_RESIZE_SCHEMA_VERSION,
+    MANGALMM_RESIZE_SCHEMA_VERSION as MANGALMM_RESIZE_SCHEMA_VERSION,
     MANGALMM_VISION_ALIGNMENT_FACTOR,
-    MANGALMM_VISION_MERGE_SIZE,
-    MANGALMM_VISION_PATCH_SIZE,
+    MANGALMM_VISION_MERGE_SIZE as MANGALMM_VISION_MERGE_SIZE,
+    MANGALMM_VISION_PATCH_SIZE as MANGALMM_VISION_PATCH_SIZE,
     RequestUnit,
     ResizePlan,
     ceil_by_factor,
@@ -160,6 +162,12 @@ class MangaLMMOCREngine(OCREngine):
         self.last_shadow_regions: list[dict[str, object]] = []
         self.last_merge_split_diagnostics: list[dict[str, object]] = []
         self.last_transport_metadata: dict[str, object] = {}
+        self._inference_lease_factory: Callable[[], AbstractContextManager[None]] = nullcontext
+
+    def set_inference_lease_factory(
+        self, factory: Callable[[], AbstractContextManager[None]] | None
+    ) -> None:
+        self._inference_lease_factory = factory if factory is not None else nullcontext
 
     def initialize(self, settings, **kwargs) -> None:
         config = settings.get_mangalmm_ocr_settings()
@@ -1896,117 +1904,119 @@ class MangaLMMOCREngine(OCREngine):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        try:
-            response = requests.post(
-                self._chat_completions_url(),
-                json=stream_payload,
-                headers={"Content-Type": "application/json"},
-                timeout=self._requests_timeout(),
-                stream=True,
-            )
-        except requests.exceptions.RequestException as exc:
-            raise LocalServiceConnectionError(
-                f"Unable to reach the local {SERVICE_NAME} service.",
-                service_name=SERVICE_NAME,
-                settings_page_name=SETTINGS_PAGE_NAME,
-            ) from exc
+        # 스트림은 POST가 반환된 뒤에도 응답을 닫을 때까지 Router 모델을 사용한다.
+        with self._inference_lease_factory():
+            try:
+                response = requests.post(
+                    self._chat_completions_url(),
+                    json=stream_payload,
+                    headers={"Content-Type": "application/json"},
+                    timeout=self._requests_timeout(),
+                    stream=True,
+                )
+            except requests.exceptions.RequestException as exc:
+                raise LocalServiceConnectionError(
+                    f"Unable to reach the local {SERVICE_NAME} service.",
+                    service_name=SERVICE_NAME,
+                    settings_page_name=SETTINGS_PAGE_NAME,
+                ) from exc
 
-        response_text = ""
-        finish_reason = ""
-        usage: dict[str, object] = {}
-        event_count = 0
-        last_region_end = 0
-        previous_region_key: tuple[object, ...] | None = None
-        consecutive_region_count = 0
-        repetition_guard_triggered = False
-        try:
-            self._raise_for_http_error(response)
-            response.encoding = "utf-8"
-            for raw_line in response.iter_lines(decode_unicode=True):
-                line = (
-                    raw_line.decode("utf-8", errors="replace")
-                    if isinstance(raw_line, bytes)
-                    else str(raw_line or "")
-                ).strip()
-                if not line or line.startswith(":"):
-                    continue
-                if not line.startswith("data:"):
-                    continue
-                data_text = line[5:].strip()
-                if not data_text or data_text == "[DONE]":
-                    continue
-                try:
-                    event = json.loads(data_text)
-                except ValueError as exc:
-                    raise LocalServiceResponseError(
-                        f"{SERVICE_NAME} service returned invalid SSE JSON.",
-                        service_name=SERVICE_NAME,
-                        settings_page_name=SETTINGS_PAGE_NAME,
-                    ) from exc
-                if not isinstance(event, dict):
-                    raise LocalServiceResponseError(
-                        f"{SERVICE_NAME} SSE event must be a JSON object.",
-                        service_name=SERVICE_NAME,
-                        settings_page_name=SETTINGS_PAGE_NAME,
-                    )
-                error = event.get("error")
-                if isinstance(error, dict):
-                    detail = str(error.get("message", "") or "").strip()
-                    raise LocalServiceResponseError(
-                        detail or f"Unknown {SERVICE_NAME} streaming error.",
-                        service_name=SERVICE_NAME,
-                        settings_page_name=SETTINGS_PAGE_NAME,
-                    )
-                event_count += 1
-                event_usage = event.get("usage")
-                if isinstance(event_usage, dict):
-                    usage = dict(event_usage)
-                choices = event.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    continue
-                choice = choices[0]
-                if not isinstance(choice, dict):
-                    continue
-                current_finish_reason = str(
-                    choice.get("finish_reason", "") or ""
-                ).strip()
-                if current_finish_reason:
-                    finish_reason = current_finish_reason
-                delta = choice.get("delta")
-                if not isinstance(delta, dict):
-                    continue
-                content = delta.get("content")
-                if not isinstance(content, str) or not content:
-                    continue
-                response_text += content
-                for region_end, region_key in self._iter_complete_region_keys(
-                    response_text
-                ):
-                    if region_end <= last_region_end:
+            response_text = ""
+            finish_reason = ""
+            usage: dict[str, object] = {}
+            event_count = 0
+            last_region_end = 0
+            previous_region_key: tuple[object, ...] | None = None
+            consecutive_region_count = 0
+            repetition_guard_triggered = False
+            try:
+                self._raise_for_http_error(response)
+                response.encoding = "utf-8"
+                for raw_line in response.iter_lines(decode_unicode=True):
+                    line = (
+                        raw_line.decode("utf-8", errors="replace")
+                        if isinstance(raw_line, bytes)
+                        else str(raw_line or "")
+                    ).strip()
+                    if not line or line.startswith(":"):
                         continue
-                    last_region_end = region_end
-                    if region_key == previous_region_key:
-                        consecutive_region_count += 1
-                    else:
-                        previous_region_key = region_key
-                        consecutive_region_count = 1
-                    if (
-                        consecutive_region_count
-                        >= MANGALMM_PRIMARY_REPETITION_GUARD_COUNT
+                    if not line.startswith("data:"):
+                        continue
+                    data_text = line[5:].strip()
+                    if not data_text or data_text == "[DONE]":
+                        continue
+                    try:
+                        event = json.loads(data_text)
+                    except ValueError as exc:
+                        raise LocalServiceResponseError(
+                            f"{SERVICE_NAME} service returned invalid SSE JSON.",
+                            service_name=SERVICE_NAME,
+                            settings_page_name=SETTINGS_PAGE_NAME,
+                        ) from exc
+                    if not isinstance(event, dict):
+                        raise LocalServiceResponseError(
+                            f"{SERVICE_NAME} SSE event must be a JSON object.",
+                            service_name=SERVICE_NAME,
+                            settings_page_name=SETTINGS_PAGE_NAME,
+                        )
+                    error = event.get("error")
+                    if isinstance(error, dict):
+                        detail = str(error.get("message", "") or "").strip()
+                        raise LocalServiceResponseError(
+                            detail or f"Unknown {SERVICE_NAME} streaming error.",
+                            service_name=SERVICE_NAME,
+                            settings_page_name=SETTINGS_PAGE_NAME,
+                        )
+                    event_count += 1
+                    event_usage = event.get("usage")
+                    if isinstance(event_usage, dict):
+                        usage = dict(event_usage)
+                    choices = event.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    choice = choices[0]
+                    if not isinstance(choice, dict):
+                        continue
+                    current_finish_reason = str(
+                        choice.get("finish_reason", "") or ""
+                    ).strip()
+                    if current_finish_reason:
+                        finish_reason = current_finish_reason
+                    delta = choice.get("delta")
+                    if not isinstance(delta, dict):
+                        continue
+                    content = delta.get("content")
+                    if not isinstance(content, str) or not content:
+                        continue
+                    response_text += content
+                    for region_end, region_key in self._iter_complete_region_keys(
+                        response_text
                     ):
-                        repetition_guard_triggered = True
-                        finish_reason = "repetition_guard"
+                        if region_end <= last_region_end:
+                            continue
+                        last_region_end = region_end
+                        if region_key == previous_region_key:
+                            consecutive_region_count += 1
+                        else:
+                            previous_region_key = region_key
+                            consecutive_region_count = 1
+                        if (
+                            consecutive_region_count
+                            >= MANGALMM_PRIMARY_REPETITION_GUARD_COUNT
+                        ):
+                            repetition_guard_triggered = True
+                            finish_reason = "repetition_guard"
+                            break
+                    if repetition_guard_triggered:
                         break
-                if repetition_guard_triggered:
-                    break
-        except requests.exceptions.RequestException as exc:
-            raise LocalServiceConnectionError(
-                f"Connection to the local {SERVICE_NAME} stream was interrupted.",
-                service_name=SERVICE_NAME,
-                settings_page_name=SETTINGS_PAGE_NAME,
-            ) from exc
-        finally:
-            response.close()
+            except requests.exceptions.RequestException as exc:
+                raise LocalServiceConnectionError(
+                    f"Connection to the local {SERVICE_NAME} stream was interrupted.",
+                    service_name=SERVICE_NAME,
+                    settings_page_name=SETTINGS_PAGE_NAME,
+                ) from exc
+            finally:
+                response.close()
 
         if not finish_reason:
             raise LocalServiceResponseError(
@@ -2076,12 +2086,13 @@ class MangaLMMOCREngine(OCREngine):
 
     def _send_request(self, payload: dict) -> dict:
         try:
-            response = requests.post(
-                self._chat_completions_url(),
-                json=payload,
-                headers={"Content-Type": "application/json"},
-                timeout=self._requests_timeout(),
-            )
+            with self._inference_lease_factory():
+                response = requests.post(
+                    self._chat_completions_url(),
+                    json=payload,
+                    headers={"Content-Type": "application/json"},
+                    timeout=self._requests_timeout(),
+                )
         except requests.exceptions.RequestException as exc:
             raise LocalServiceConnectionError(
                 f"Unable to reach the local {SERVICE_NAME} service.",

@@ -5,6 +5,7 @@ import logging
 import re
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import AbstractContextManager, nullcontext
 from typing import Callable
 
 import cv2
@@ -151,9 +152,15 @@ class HunyuanOCREngine(OCREngine):
         self.request_timeout_sec = DEFAULT_HUNYUAN_REQUEST_TIMEOUT_SEC
         self.raw_response_logging = False
         self.cancel_checker: Callable[[], bool] | None = None
+        self._inference_lease_factory: Callable[[], AbstractContextManager[None]] = nullcontext
 
     def set_cancel_checker(self, cancel_checker: Callable[[], bool] | None) -> None:
         self.cancel_checker = cancel_checker
+
+    def set_inference_lease_factory(
+        self, factory: Callable[[], AbstractContextManager[None]] | None
+    ) -> None:
+        self._inference_lease_factory = factory if factory is not None else nullcontext
 
     def _is_cancelled(self) -> bool:
         try:
@@ -349,13 +356,16 @@ class HunyuanOCREngine(OCREngine):
         return self._extract_text_from_response(data)
 
     def _send_request(self, payload: dict) -> dict:
+        # 페이지가 취소되어 먼저 반환돼도 실행 중인 POST의 lease는 워커가 해제한다.
         try:
-            response = requests.post(
-                self._chat_completions_url(),
-                json=payload,
-                headers={"Content-Type": "application/json"},
-                timeout=self.request_timeout_sec,
-            )
+            with self._inference_lease_factory():
+                self._raise_if_cancelled()
+                response = requests.post(
+                    self._chat_completions_url(),
+                    json=payload,
+                    headers={"Content-Type": "application/json"},
+                    timeout=self.request_timeout_sec,
+                )
         except requests.exceptions.RequestException as exc:
             raise LocalServiceConnectionError(
                 f"Unable to reach the local {SERVICE_NAME} service.",

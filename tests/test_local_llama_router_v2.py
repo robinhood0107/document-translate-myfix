@@ -6,17 +6,26 @@ import json
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
 
+import numpy as np
 import requests
 
+from modules.ocr.factory import OCRFactory
 from modules.ocr.local_runtime import LocalOCRRuntimeManager
+from modules.ocr.processor import OCRProcessor
 from modules.translation.local_runtime import LocalGemmaRuntimeManager
 from modules.utils import llama_cpp_runtime
-from modules.utils.exceptions import OperationCancelledError
+from modules.utils.exceptions import (
+    LocalServiceConnectionError,
+    LocalServiceResponseError,
+    LocalServiceSetupError,
+    OperationCancelledError,
+)
 from modules.utils.local_llama_router.adapter import (
     DockerRouterCommandAdapter,
     RouterAdapterError,
@@ -46,7 +55,10 @@ from modules.utils.local_llama_router.coordinator import (
     RouterSetupError,
     RouterState,
 )
+from modules.utils.textblock import TextBlock
+from pipeline.cache_manager import CacheManager
 from pipeline.runtime_resource_arbiter import RuntimeLeaseConflictError, RuntimeResourceArbiter
+from pipeline.stage_batched_processor import StageBatchedProcessor, StagePageContext
 
 
 def _gpu_snapshot(
@@ -103,10 +115,10 @@ class _SequenceSampler:
         return self._last
 
 
-def _spec():
+def _spec(engine_key: str = "PaddleOCR VL"):
     pair = classify_router_pair(
-        "PaddleOCR VL",
-        DEFAULT_CROP_ROUTER_ENDPOINT,
+        engine_key,
+        router_pair_for_engine_key(engine_key).ocr_endpoint,
         DEFAULT_GEMMA_ROUTER_ENDPOINT,
         DEFAULT_GEMMA_ROUTER_MODEL,
     )
@@ -284,6 +296,35 @@ class _RouterSettingsPage:
 
     def get_paddleocr_vl_spotting_settings(self) -> dict[str, str]:
         return {"server_url": self._spotting_endpoint}
+
+
+def _ocr_http_settings(engine_key, endpoint):
+    settings = _RouterSettingsPage()
+    get_tool = settings.get_tool_selection
+    get_credentials = settings.get_credentials
+    settings.get_tool_selection = lambda tool: engine_key if tool == "ocr" else get_tool(tool)
+    settings.get_credentials = lambda provider: (
+        {} if provider == engine_key else get_credentials(provider)
+    )
+    settings.get_hunyuan_ocr_settings = settings.get_mangalmm_ocr_settings = lambda: {
+        "server_url": endpoint,
+        "parallel_workers": 2,
+        "request_timeout_sec": 7,
+    }
+    settings.is_gpu_enabled = lambda: False
+    settings.get_ocr_result_dictionary_rules = lambda: []
+    return settings
+
+
+def _ocr_http_inputs(block_count=1):
+    return np.zeros((64, 64, 3), dtype=np.uint8), [
+        TextBlock(
+            text_bbox=np.array([8 + 16 * index, 8, 22 + 16 * index, 22]),
+            block_id=f"synthetic-{index}",
+            text_class="text_bubble",
+        )
+        for index in range(block_count)
+    ]
 
 
 class LocalLlamaRouterContractTests(unittest.TestCase):
@@ -1142,8 +1183,10 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                 )
                 self.assertEqual(arbiter.snapshot().active_model, "ocr" if cleanup_fails else None)
 
-    def _coordinator(self, *, stopped: bool = False, bad_release: bool = False):
-        spec = _spec()
+    def _coordinator(
+        self, *, stopped: bool = False, bad_release: bool = False, engine_key: str = "PaddleOCR VL"
+    ):
+        spec = _spec(engine_key)
         adapter = _FakeAdapter(_contract(spec))
         after_used = 108.0 if stopped else 250.0
         after_pids = set() if stopped else {100}
@@ -1628,6 +1671,190 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
         self.assertFalse(unload_thread.is_alive())
         self.assertEqual(failures, [])
         self.assertEqual(adapter.unload_calls, [spec.ocr_model.alias])
+
+    def test_hunyuan_http_workers_keep_router_leases_after_stage_cancellation(self) -> None:
+        engine_key = "HunyuanOCR"
+        spec, adapter, coordinator = self._coordinator(engine_key=engine_key)
+        arbiter = RuntimeResourceArbiter()
+        coordinator.load(spec, spec.ocr_model.alias, arbiter=arbiter, service="ocr")
+        manager = LocalOCRRuntimeManager(router_coordinator=coordinator)
+        manager.set_router_gemma_manager(LocalGemmaRuntimeManager)
+        manager._router_pair = spec.pair
+        settings = _ocr_http_settings(engine_key, spec.pair.ocr_endpoint)
+        cancelled, both_posted, release_responses = (threading.Event() for _ in range(3))
+        main = SimpleNamespace(
+            local_ocr_runtime_manager=manager,
+            settings_page=settings,
+            is_current_task_cancelled=cancelled.is_set,
+            lang_mapping={},
+        )
+        processor = object.__new__(StageBatchedProcessor)
+        processor.main_page = main
+        processor.cache_manager = CacheManager()
+        processor._ensure_source_image = mock.Mock()
+        processor._record_source_unit_roster = mock.Mock()
+        image, blocks = _ocr_http_inputs(3)
+        page = StagePageContext(
+            image_path="synthetic-page",
+            image_name="synthetic-page",
+            source_lang="Japanese",
+            target_lang="Korean",
+            image=image,
+            blk_list=blocks,
+        )
+        post_threads = []
+        page_threads = []
+        post_lock = threading.Lock()
+
+        def run_page():
+            page_threads.append(threading.get_ident())
+            return processor._run_primary_ocr(
+                page, {"primary_ocr_engine": engine_key, "normalized_ocr_mode": "hunyuanocr"}
+            )
+
+        def post(url, *, json, headers, timeout):
+            self.assertEqual(url, f"{spec.pair.ocr_endpoint}/chat/completions")
+            self.assertEqual(timeout, 7)
+            with post_lock:
+                post_threads.append(threading.get_ident())
+                if len(post_threads) == 2:
+                    both_posted.set()
+            self.assertTrue(release_responses.wait(5))
+            return SimpleNamespace(status_code=200, json=lambda: {})
+
+        with (
+            mock.patch.dict(OCRFactory._engines, {}, clear=True),
+            mock.patch.object(requests, "post", post),
+            ThreadPoolExecutor(max_workers=2) as executor,
+        ):
+            page_result = executor.submit(run_page)
+            try:
+                self.assertTrue(both_posted.wait(5))
+                cancelled.set()
+                with self.assertRaises(OperationCancelledError):
+                    page_result.result(timeout=2)
+                active_after_cancel = coordinator.snapshot().active_requests
+                unload = executor.submit(
+                    coordinator.unload, model_alias=spec.ocr_model.alias, arbiter=arbiter, service="ocr"
+                )
+                deadline = time.monotonic() + 2
+                while (
+                    coordinator.snapshot().state != RouterState.DRAINING
+                    and not unload.done()
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.01)
+                self.assertEqual(adapter.unload_calls, [])
+                self.assertEqual(active_after_cancel, 2)
+                self.assertEqual(coordinator.snapshot().state, RouterState.DRAINING)
+                self.assertFalse(unload.done())
+            finally:
+                cancelled.set()
+                release_responses.set()
+            self.assertTrue(unload.result(timeout=2).verified)
+
+        self.assertEqual(coordinator.snapshot().active_requests, 0)
+        self.assertEqual(adapter.unload_calls, [spec.ocr_model.alias])
+        self.assertEqual(len(post_threads), 2)
+        self.assertEqual(len(set(post_threads) | set(page_threads)), 3)
+
+    def test_mangalmm_stream_lease_closes_before_non_streaming_recovery(self) -> None:
+        engine_key = "MangaLMM"
+        spec, _adapter, coordinator = self._coordinator(engine_key=engine_key)
+        coordinator.load(spec, spec.ocr_model.alias, service="ocr")
+        manager = LocalOCRRuntimeManager(router_coordinator=coordinator)
+        manager.set_router_gemma_manager(LocalGemmaRuntimeManager)
+        manager._router_pair = spec.pair
+        settings = _ocr_http_settings(engine_key, spec.pair.ocr_endpoint)
+        main = SimpleNamespace(settings_page=settings, local_ocr_runtime_manager=manager, lang_mapping={})
+        image, blocks = _ocr_http_inputs()
+
+        for outcome in ("recover", "disconnect", "bad_sse", "http_error", "post_timeout"):
+            with self.subTest(outcome=outcome), mock.patch.dict(OCRFactory._engines, {}, clear=True):
+                phases = []
+
+                def observe(phase):
+                    phases.append(phase)
+                    self.assertEqual(coordinator.snapshot().active_requests, 1)
+
+                def iter_lines(*, decode_unicode):
+                    self.assertTrue(decode_unicode)
+                    observe("body")
+                    if outcome == "disconnect":
+                        raise requests.ConnectionError("synthetic stream interruption")
+                    if outcome == "bad_sse":
+                        yield "data: invalid"
+                    else:
+                        yield 'data: {"choices":[{"finish_reason":"length","delta":{"content":"["}}]}'
+                        observe("end")
+
+                def post(_url, *, json, headers, timeout, stream=False):
+                    self.assertEqual(timeout, 7)
+                    observe("stream_post" if stream else "recovery_post")
+                    if outcome == "post_timeout":
+                        raise requests.Timeout("synthetic timeout")
+                    if stream:
+                        return SimpleNamespace(
+                            status_code=503 if outcome == "http_error" else 200,
+                            json=lambda: {},
+                            iter_lines=iter_lines,
+                            close=lambda: observe("close"),
+                        )
+                    response = '[{"bbox_2d":[8,8,22,22],"text_content":"テスト文字列"}]'
+                    return SimpleNamespace(
+                        status_code=200,
+                        json=lambda: {"choices": [{"message": {"content": response}, "finish_reason": "stop"}]},
+                    )
+
+                processor = OCRProcessor()
+                with mock.patch.object(manager, "ensure_engine"):
+                    processor.initialize(main, "Japanese")
+                with mock.patch.object(requests, "post", post):
+                    if outcome == "recover":
+                        processor.process(image, blocks)
+                        self.assertEqual(phases, ["stream_post", "body", "end", "close", "recovery_post"])
+                    else:
+                        expected = (
+                            LocalServiceConnectionError
+                            if outcome in {"disconnect", "post_timeout"}
+                            else LocalServiceResponseError
+                        )
+                        with self.assertRaises(expected):
+                            processor.process(image, blocks)
+                        self.assertEqual(phases[-1], "stream_post" if outcome == "post_timeout" else "close")
+                self.assertEqual(coordinator.snapshot().active_requests, 0)
+
+    def test_http_ocr_router_requires_loaded_model_and_custom_endpoints_do_not(self) -> None:
+        for engine_key in ("HunyuanOCR", "MangaLMM"):
+            spec, adapter, coordinator = self._coordinator(engine_key=engine_key)
+            manager = LocalOCRRuntimeManager(router_coordinator=coordinator)
+            manager.set_router_gemma_manager(LocalGemmaRuntimeManager)
+            for managed in (True, False):
+                with self.subTest(engine=engine_key, managed=managed), mock.patch.dict(
+                    OCRFactory._engines, {}, clear=True,
+                ):
+                    endpoint = spec.pair.ocr_endpoint if managed else "http://ocr.example.invalid/v1"
+                    settings = _ocr_http_settings(engine_key, endpoint)
+                    main = SimpleNamespace(
+                        settings_page=settings, local_ocr_runtime_manager=manager, lang_mapping={},
+                    )
+                    image, blocks = _ocr_http_inputs()
+                    posts = []
+
+                    def post(url, **_kwargs):
+                        posts.append(url)
+                        self.assertEqual(coordinator.snapshot().active_requests, 0)
+                        raise requests.Timeout("synthetic timeout")
+
+                    processor = OCRProcessor()
+                    with mock.patch.object(manager, "_ensure_router_engine"):
+                        processor.initialize(main, "Japanese")
+                    expected = LocalServiceSetupError if managed else LocalServiceConnectionError
+                    with mock.patch.object(requests, "post", post), self.assertRaises(expected):
+                        processor.process(image, blocks)
+                    self.assertEqual(posts, [] if managed else [f"{endpoint}/chat/completions"])
+                    self.assertEqual(adapter.load_calls, [])
+                    self.assertEqual(adapter.unload_calls, [])
 
 
 class LocalLlamaRouterManagerBoundaryTests(unittest.TestCase):
