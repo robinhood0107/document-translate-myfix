@@ -43,6 +43,7 @@ from .contracts import (
 
 
 _ROUTER_PAIR_LABEL_VALUES = frozenset(kind.value for kind in RouterPairKind)
+_SETUP_GUIDANCE = "Run the matching setup BAT and start Comic Translate again."
 
 
 class RouterAdapterError(RuntimeError):
@@ -206,8 +207,10 @@ class DockerRouterCommandAdapter:
                 f"Router models preset is missing: {pair.preset_file}"
             )
         self._raise_if_cancelled(cancel_checker, "before Router contract inspection")
-        self._ensure_image(spec.image_ref, cancel_checker=cancel_checker)
-        image = self._inspect_image(spec.image_ref, cancel_checker=cancel_checker)
+        try:
+            image = self._inspect_image(spec.image_ref, cancel_checker=cancel_checker)
+        except (OSError, RuntimeError) as exc:
+            raise RouterAdapterError(f"{exc}\n{_SETUP_GUIDANCE}") from exc
         image_id = str(image.get("Id") or "").strip()
         if not image_id:
             raise RouterAdapterError(
@@ -221,10 +224,15 @@ class DockerRouterCommandAdapter:
         entrypoint = self._string_tuple((image.get("Config") or {}).get("Entrypoint"))
         if not entrypoint:
             raise RouterAdapterError("Router image has no inspectable entrypoint.")
-        binary_version = inspect_llama_cpp_version_from_image(
-            spec.image_ref,
-            cancel_checker=cancel_checker,
-        )
+        try:
+            binary_version = inspect_llama_cpp_version_from_image(
+                spec.image_ref,
+                cancel_checker=cancel_checker,
+            )
+        except (OSError, RuntimeError) as exc:
+            raise RouterAdapterError(
+                f"Router llama.cpp binary version could not be inspected.\n{exc}\n{_SETUP_GUIDANCE}"
+            ) from exc
         if not binary_version:
             raise RouterAdapterError(
                 "Router llama.cpp binary version could not be inspected."
@@ -295,13 +303,7 @@ class DockerRouterCommandAdapter:
             environment = router_environment(contract)
             self._run_compose(
                 contract.pair,
-                ("pull", "--policy", "missing"),
-                environment=environment,
-                cancel_checker=cancel_checker,
-            )
-            self._run_compose(
-                contract.pair,
-                ("up", "-d", "--force-recreate"),
+                ("up", "-d", "--force-recreate", "--pull", "never"),
                 environment=environment,
                 cancel_checker=cancel_checker,
             )
@@ -999,30 +1001,6 @@ class DockerRouterCommandAdapter:
             "GEMMA_ROUTER_MODEL_SHA256": spec.gemma_model.model_sha256,
         }
 
-    def _ensure_image(
-        self,
-        image_ref: str,
-        *,
-        cancel_checker: Callable[[], bool] | None,
-    ) -> None:
-        inspection = run_docker_command(
-            ["docker", "image", "inspect", image_ref],
-            check=False,
-            cancel_checker=cancel_checker,
-        )
-        if inspection.returncode == 0:
-            return
-        pull = run_docker_command(
-            ["docker", "pull", image_ref],
-            check=False,
-            cancel_checker=cancel_checker,
-        )
-        if pull.returncode != 0:
-            detail = ((pull.stderr or "") + "\n" + (pull.stdout or "")).strip()
-            raise RouterAdapterError(
-                f"Unable to pull pinned Router image {image_ref}: {detail}"
-            )
-
     def _inspect_image(
         self,
         image_ref: str,
@@ -1035,7 +1013,8 @@ class DockerRouterCommandAdapter:
             cancel_checker=cancel_checker,
         )
         if completed.returncode != 0:
-            raise RouterAdapterError(f"Unable to inspect Router image {image_ref}.")
+            detail = ((completed.stderr or "") + "\n" + (completed.stdout or "")).strip()
+            raise RouterAdapterError(f"Unable to inspect Router image {image_ref}.\n{detail}".rstrip())
         try:
             payload = json.loads(completed.stdout or "[]")
         except json.JSONDecodeError as exc:

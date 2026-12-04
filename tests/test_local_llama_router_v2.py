@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import errno
+import json
 import threading
 import time
 import unittest
@@ -14,6 +15,7 @@ import requests
 
 from modules.ocr.local_runtime import LocalOCRRuntimeManager
 from modules.translation.local_runtime import LocalGemmaRuntimeManager
+from modules.utils import llama_cpp_runtime
 from modules.utils.exceptions import OperationCancelledError
 from modules.utils.local_llama_router.adapter import (
     DockerRouterCommandAdapter,
@@ -35,6 +37,7 @@ from modules.utils.local_llama_router.contracts import (
     build_router_contract,
     classify_router_pair,
     exact_endpoint_matches,
+    router_pair_for_engine_key,
 )
 from modules.utils.local_llama_router.coordinator import (
     LocalLlamaRouterCoordinator,
@@ -428,6 +431,143 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
                 self.assertIn("load-on-startup = false", preset)
                 self.assertIn(pair.ocr_alias, preset)
                 self.assertIn(DEFAULT_GEMMA_ROUTER_MODEL, preset)
+
+    def test_router_compose_files_all_use_local_images(self) -> None:
+        for engine in ("PaddleOCR VL", "PaddleOCR VL Spotting", "HunyuanOCR", "MangaLMM"):
+            with self.subTest(engine=engine):
+                pair = router_pair_for_engine_key(engine)
+                assert pair is not None
+                self.assertIn(
+                    "    pull_policy: never\n", pair.compose_file.read_text(encoding="utf-8"),
+                )
+
+    def test_build_contract_inspects_one_local_image_and_probes_without_pull(self) -> None:
+        spec = _spec()
+        expected = _contract(spec)
+        adapter = DockerRouterCommandAdapter()
+        image = {
+            "Id": expected.image_id,
+            "RepoDigests": [expected.repo_digest],
+            "Config": {"Entrypoint": list(expected.entrypoint)},
+        }
+        config = {"services": {"llama-router": {"command": list(expected.server_args)}}}
+        cancel_checker = mock.Mock(return_value=False)
+        with mock.patch(
+            "modules.utils.local_llama_router.adapter.run_docker_command",
+            return_value=SimpleNamespace(returncode=0, stdout=json.dumps([image])),
+        ) as inspect, mock.patch.object(
+            llama_cpp_runtime, "remove_named_container",
+        ) as cleanup, mock.patch.object(
+            llama_cpp_runtime, "run_docker_command",
+            return_value=SimpleNamespace(returncode=0, stdout="", stderr=expected.binary_version),
+        ) as run, mock.patch.object(
+            adapter, "_resolved_compose_config", return_value=config,
+        ), mock.patch.object(adapter, "_assert_resolved_compose_contract"):
+            contract = adapter.build_contract(spec, cancel_checker=cancel_checker)
+
+        inspect.assert_called_once_with(
+            ["docker", "image", "inspect", spec.image_ref],
+            check=False,
+            cancel_checker=cancel_checker,
+        )
+        probe_name = "comic-translate-llamacpp-version-probe"
+        cleanup.assert_called_once_with(probe_name)
+        run.assert_called_once_with(
+            [
+                "docker", "run", "--name", probe_name, "--rm", "--pull", "never",
+                "--entrypoint", "/app/llama-server", spec.image_ref, "--version",
+            ],
+            cancel_checker=cancel_checker,
+        )
+        self.assertEqual(contract.image_id, expected.image_id)
+        self.assertEqual(contract.repo_digest, expected.repo_digest)
+        self.assertEqual(contract.binary_version, expected.binary_version)
+
+    def test_missing_router_image_reports_setup_error_before_any_pull_or_compose(self) -> None:
+        spec = _spec()
+        adapter = DockerRouterCommandAdapter()
+        gpu_sampler = mock.Mock()
+        coordinator = LocalLlamaRouterCoordinator(adapter=adapter, gpu_sampler=gpu_sampler)
+        with mock.patch(
+            "modules.utils.local_llama_router.adapter.run_docker_command",
+            return_value=SimpleNamespace(returncode=1, stdout="", stderr="No such image"),
+        ) as run, mock.patch.object(
+            adapter, "_run_compose",
+        ) as compose, mock.patch.object(
+            llama_cpp_runtime, "remove_named_container",
+        ) as cleanup, mock.patch.object(
+            llama_cpp_runtime, "run_docker_command",
+        ) as probe:
+            with self.assertRaises(RouterSetupError) as raised:
+                coordinator.prepare(spec, service="ocr")
+
+        run.assert_called_once_with(
+            ["docker", "image", "inspect", spec.image_ref], check=False, cancel_checker=None,
+        )
+        compose.assert_not_called()
+        cleanup.assert_not_called()
+        probe.assert_not_called()
+        gpu_sampler.assert_not_called()
+        self.assertIsInstance(raised.exception.__cause__, RouterAdapterError)
+        self.assertIn("No such image", str(raised.exception))
+        self.assertIn("setup BAT", str(raised.exception))
+
+    def test_image_removed_before_version_probe_preserves_docker_error(self) -> None:
+        spec = _spec()
+        adapter = DockerRouterCommandAdapter()
+        image = {
+            "Id": "sha256:image-id",
+            "RepoDigests": ["ghcr.io/ggml-org/llama.cpp@sha256:image-digest"],
+            "Config": {"Entrypoint": ["/app/llama-server"]},
+        }
+        probe = mock.Mock(returncode=125)
+        probe.communicate.return_value = ("", "No such image after inspection")
+        with mock.patch.object(adapter, "_inspect_image", return_value=image), mock.patch.object(
+            llama_cpp_runtime, "remove_named_container",
+        ), mock.patch.object(
+            llama_cpp_runtime, "resolve_docker_executable", return_value="docker",
+        ), mock.patch.object(
+            llama_cpp_runtime.subprocess, "Popen", return_value=probe,
+        ), mock.patch.object(adapter, "_resolved_compose_config") as compose:
+            with self.assertRaisesRegex(RouterAdapterError, "No such image after inspection") as raised:
+                adapter.build_contract(spec)
+
+        compose.assert_not_called()
+        self.assertIn("setup BAT", str(raised.exception))
+        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+
+    def test_prepare_starts_with_local_image_only(self) -> None:
+        contract = _contract(_spec())
+        adapter = DockerRouterCommandAdapter()
+        adapter._compose_command = ("docker", "compose")
+        cancel_checker = mock.Mock(return_value=False)
+        inspection = _FakeAdapter(contract).prepare(contract)
+        with mock.patch.object(
+            adapter, "stop_owned_port_occupants",
+        ) as stop, mock.patch.object(
+            adapter, "_inspect_container", return_value=inspection,
+        ), mock.patch.object(
+            adapter, "_assert_container_contract",
+        ), mock.patch.object(
+            adapter, "_wait_for_health",
+        ) as health, mock.patch.object(
+            adapter, "model_snapshot", return_value=RouterModelSnapshot((), 0, True, (), {}, {}),
+        ) as snapshot, mock.patch(
+            "modules.utils.local_llama_router.adapter.run_docker_command",
+            return_value=SimpleNamespace(returncode=0),
+        ) as run, mock.patch.object(
+            adapter, "_merged_environment", side_effect=dict,
+        ):
+            self.assertIs(adapter.prepare(contract, cancel_checker=cancel_checker), inspection)
+
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(
+            run.call_args.args[0][-5:], ["up", "-d", "--force-recreate", "--pull", "never"],
+        )
+        self.assertIs(run.call_args.kwargs["cancel_checker"], cancel_checker)
+        stop.assert_called_once_with(contract, cancel_checker=cancel_checker)
+        health.assert_called_once_with(contract.pair, cancel_checker=cancel_checker)
+        snapshot.assert_called_once_with(contract.pair)
 
     def test_fingerprint_carries_all_runtime_ownership_inputs(self) -> None:
         contract = _contract(_spec())

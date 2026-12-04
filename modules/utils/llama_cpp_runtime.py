@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import signal
@@ -11,6 +12,8 @@ from typing import Any, Callable
 
 from modules.utils.exceptions import OperationCancelledError
 
+
+logger = logging.getLogger(__name__)
 
 # Each Windows Python runtime has a matching llama.cpp CUDA image. Setup and
 # install-state preflight enforce the pair before any model is launched.
@@ -375,12 +378,13 @@ def inspect_llama_cpp_version_from_image(
             "--name",
             probe_name,
             "--rm",
+            "--pull",
+            "never",
             "--entrypoint",
             "/app/llama-server",
             normalized,
             "--version",
         ],
-        check=False,
         cancel_checker=cancel_checker,
     )
     output = ((completed.stdout or "") + (completed.stderr or "")).strip()
