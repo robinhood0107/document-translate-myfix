@@ -101,17 +101,16 @@ def test_sample_japan_three_ocr_initializations_recheck_managed_ocr_health() -> 
 
     main_page = _DummyMainPage()
 
+    managed_target = mock.Mock(owned=True, publishes_endpoint=True)
     with mock.patch.object(main_page.local_ocr_runtime_manager, "validate_engine", return_value=None), \
-         mock.patch.object(main_page.local_ocr_runtime_manager, "_present_managed_container_names", return_value=[]), \
+         mock.patch.object(main_page.local_ocr_runtime_manager, "_inspect_managed_container", return_value=managed_target), \
+         mock.patch.object(main_page.local_ocr_runtime_manager, "_managed_containers_match_contract", return_value=True), \
          mock.patch.object(main_page.local_ocr_runtime_manager, "_probe_health_state", return_value="healthy") as probe_health, \
          mock.patch("modules.ocr.processor.OCRFactory.create_engine", return_value=object()):
         for _path in SAMPLE_JAPAN_PAGES:
             processor = OCRProcessor()
             processor.initialize(main_page, "Japanese")
 
-    # Managed llama.cpp endpoints are health-checked even on readiness-cache
-    # hits so an externally stopped container is restarted instead of being
-    # treated as ready. Contract/image validation and Compose startup remain
-    # cached, which is what the two readiness-cache events below verify.
+    # 캐시를 재사용할 때도 Docker 대상과 HTTP 응답을 확인한다.
     assert probe_health.call_count == len(SAMPLE_JAPAN_PAGES)
     assert sum(1 for event in main_page.runtime_events if event.get("readiness_cache_hit")) == 2
