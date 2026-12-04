@@ -26,6 +26,215 @@ class _DummyMain:
 
 
 class ImageStateControllerTests(unittest.TestCase):
+    def test_runtime_follow_maps_batch_positions_to_current_rows(self) -> None:
+        from controller import ComicTranslate
+
+        paths = ["a/page.png", "b/page.png", "c/other.png"]
+        main = SimpleNamespace(
+            image_files=paths.copy(),
+            selected_batch=[paths[1], paths[2]],
+            curr_img_idx=0,
+            webtoon_mode=False,
+            _active_batch_operation_callback=object(),
+            image_ctrl=mock.Mock(),
+            page_list=mock.Mock(),
+            image_viewer=mock.Mock(),
+        )
+        event = {"phase": "pipeline", "status": "running", "page_index": 0, "page_total": 2}
+        load = main.image_ctrl._run_async_nav_load
+        ComicTranslate._follow_runtime_page(main, event)
+        load.assert_called_once_with(1, switch_page=False)
+
+        main.image_files = [paths[2], paths[0], paths[1]]
+        main.selected_batch = [paths[1]]
+        event["page_total"] = 1
+        ComicTranslate._follow_runtime_page(main, event)
+        load.assert_called_with(2, switch_page=False)
+        self.assertEqual(load.call_count, 2)
+
+        main.image_files = [paths[2], paths[0]]
+        ComicTranslate._follow_runtime_page(main, event)
+        main.image_files = [paths[0], paths[1], paths[1]]
+        ComicTranslate._follow_runtime_page(main, event)
+        self.assertEqual(load.call_count, 2)
+
+        main.webtoon_mode = True
+        main.image_files = paths
+        main.selected_batch = paths
+        event.update(page_index=2, page_total=3)
+        ComicTranslate._follow_runtime_page(main, event)
+        main.image_viewer.scroll_to_page.assert_called_once_with(2)
+        self.assertEqual(main.curr_img_idx, 2)
+        self.assertEqual(event["page_index"], 2)
+
+    def test_runtime_follow_commits_only_the_latest_ready_page(self) -> None:
+        from controller import ComicTranslate
+
+        main = SimpleNamespace(
+            image_files=["1.jpg", "2.jpg", "3.jpg"],
+            selected_batch=["1.jpg", "2.jpg", "3.jpg"],
+            curr_img_idx=0,
+            current_card="1.jpg",
+            webtoon_mode=False,
+            _active_batch_operation_callback=object(),
+            page_list=mock.Mock(),
+            image_viewer=mock.Mock(),
+            threadpool=mock.Mock(),
+            default_error_handler=mock.Mock(),
+        )
+        controller = ImageStateController.__new__(ImageStateController)
+        main.image_ctrl = controller
+        controller.main = main
+        controller._nav_request_id = 0
+        controller.invalidate_pending_nav_loads()
+        controller.display_image = mock.Mock(side_effect=KeyError)
+        ready = object()
+        main.image_data = {}
+
+        def display(image, index, *, switch_page=True):
+            self.assertIs(image, ready)
+            main.curr_img_idx = index
+
+        controller.display_image_from_loaded = mock.Mock(side_effect=display)
+
+        def follow(index):
+            ComicTranslate._follow_runtime_page(
+                main, {"phase": "pipeline", "status": "running", "page_index": index}
+            )
+
+        with mock.patch.object(image_module, "GenericWorker") as worker, mock.patch.object(
+            image_module.QtCore.QTimer, "singleShot", side_effect=lambda _delay, _main, fn: fn()
+        ):
+            worker.side_effect = lambda _fn: mock.Mock()
+
+            def request():
+                return main.threadpool.start.call_args.args[0].signals
+
+            def complete(signals, result=ready):
+                signals.result.connect.call_args.args[0](result)
+
+            follow(1)
+            main.page_list.setCurrentRow.assert_not_called()
+            second = request()
+            follow(1)
+            self.assertEqual(main.threadpool.start.call_count, 1)
+            follow(0)
+            complete(second)
+            controller.display_image_from_loaded.assert_not_called()
+
+            follow(1)
+            second = request()
+            follow(2)
+            third = request()
+            complete(second)
+            complete(third, None)
+            follow(2)
+            request().error.connect.call_args.args[0]((OSError, None, ""))
+            main.default_error_handler.assert_not_called()
+            main.page_list.setCurrentRow.assert_not_called()
+            self.assertEqual((main.curr_img_idx, main.current_card), (0, "1.jpg"))
+
+            follow(2)
+            third = request()
+            main.image_files[2] = "4.jpg"
+            complete(third)
+            controller.display_image_from_loaded.assert_not_called()
+            main.selected_batch[2] = "4.jpg"
+
+            follow(1)
+            second = request()
+            controller._run_async_nav_load(2)
+            manual = request()
+            follow(1)
+            self.assertIs(request(), manual)
+            complete(second)
+            complete(manual)
+            controller.display_image_from_loaded.assert_called_once_with(ready, 2, switch_page=True)
+            main.page_list.setCurrentRow.assert_not_called()
+
+            follow(1)
+            main.image_data["2.jpg"] = ready
+            complete(request(), object())
+            controller.display_image_from_loaded.assert_called_with(ready, 1, switch_page=False)
+            main.page_list.setCurrentRow.assert_called_once_with(1)
+            self.assertEqual((main.curr_img_idx, main.current_card), (1, "2.jpg"))
+
+            follow(0)
+            first = request()
+            main.webtoon_mode = True
+            follow(2)
+            complete(first)
+            self.assertEqual(controller.display_image_from_loaded.call_count, 2)
+            main.image_viewer.scroll_to_page.assert_called_once_with(2)
+            self.assertEqual((main.curr_img_idx, main.current_card), (2, "4.jpg"))
+
+    def test_failed_manual_navigation_restores_the_displayed_row(self) -> None:
+        main = SimpleNamespace(
+            image_files=["first.png", "second.png", "third.png"],
+            curr_img_idx=0,
+            current_card="third.png",
+            webtoon_mode=False,
+            page_list=mock.Mock(),
+            threadpool=mock.Mock(),
+            default_error_handler=mock.Mock(),
+        )
+        controller = ImageStateController.__new__(ImageStateController)
+        controller.main = main
+        controller._nav_request_id = 0
+        controller.invalidate_pending_nav_loads()
+        controller.display_image_from_loaded = mock.Mock()
+        with mock.patch.object(image_module, "GenericWorker", side_effect=lambda _fn: mock.Mock()), (
+            mock.patch.object(image_module.QtCore.QTimer, "singleShot", side_effect=lambda _delay, _main, fn: fn())
+        ):
+            controller._run_async_nav_load(1)
+            old = main.threadpool.start.call_args.args[0].signals
+            controller._run_async_nav_load(2)
+            current = main.threadpool.start.call_args.args[0].signals
+            old.result.connect.call_args.args[0](object())
+            current.result.connect.call_args.args[0](None)
+            main.page_list.setCurrentRow.assert_called_once_with(0)
+            self.assertEqual(main.current_card, "first.png")
+
+            controller._run_async_nav_load(1)
+            current = main.threadpool.start.call_args.args[0].signals
+            error = (OSError, None, "")
+            current.error.connect.call_args.args[0](error)
+            main.default_error_handler.assert_called_once_with(error)
+            controller.display_image_from_loaded.assert_not_called()
+
+    def test_render_refresh_keeps_pending_page_navigation(self) -> None:
+        current, target = "first.png", "second.png"
+        text = {"text": "synthetic"}
+        for switch_page in (True, False):
+            with self.subTest(switch_page=switch_page):
+                main = SimpleNamespace(
+                    image_files=[current, target],
+                    image_data={},
+                    image_states={current: {"viewer_state": {"text_items_state": [text]}}},
+                    curr_img_idx=0,
+                    webtoon_mode=False,
+                    image_viewer=mock.Mock(),
+                    text_ctrl=mock.Mock(),
+                    page_list=mock.Mock(),
+                    threadpool=mock.Mock(),
+                    refresh_inpaint_tool_ui=mock.Mock(),
+                )
+                controller = ImageStateController.__new__(ImageStateController)
+                controller.main = main
+                controller._nav_request_id = 0
+                controller.invalidate_pending_nav_loads()
+                controller.load_patch_state = mock.Mock()
+                controller.display_image_from_loaded = mock.Mock()
+                with mock.patch.object(image_module, "GenericWorker") as worker, mock.patch.object(
+                    image_module.QtCore.QTimer, "singleShot", side_effect=lambda _delay, _main, fn: fn()
+                ):
+                    controller._run_async_nav_load(1, switch_page=switch_page)
+                    controller.on_render_state_ready(current)
+                    ready = object()
+                    worker.return_value.signals.result.connect.call_args.args[0](ready)
+                main.image_viewer.add_text_item.assert_called_once_with(text)
+                controller.display_image_from_loaded.assert_called_once_with(ready, 1, switch_page=switch_page)
+
     def test_first_pdf_page_is_displayed_before_remaining_plan_runs(self) -> None:
         events: list[str] = []
         first_image = SimpleNamespace(copy=lambda: object())

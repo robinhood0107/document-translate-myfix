@@ -129,7 +129,7 @@ class ComicTranslate(ComicTranslateUI):
     image_processed = QtCore.Signal(int, object, str)
     patches_processed = QtCore.Signal(list, str)
     progress_update = QtCore.Signal(int, int, int, int, bool)
-    runtime_progress_update = QtCore.Signal(dict)
+    runtime_progress_update = QtCore.Signal(dict, object)
     image_skipped = QtCore.Signal(str, str, str)
     blk_rendered = QtCore.Signal(str, int, object, str)
     render_state_ready = QtCore.Signal(str)
@@ -256,7 +256,7 @@ class ComicTranslate(ComicTranslateUI):
         self.render_state_ready.connect(self.image_ctrl.on_render_state_ready)
         self.render_state_ready.connect(self.project_ctrl._on_batch_page_done)
         self.download_event.connect(self.on_download_event)
-        self.runtime_progress_update.connect(self.on_runtime_progress_update)
+        self.runtime_progress_update.connect(self._on_queued_runtime_progress)
 
         self.connect_ui_elements()
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
@@ -1533,6 +1533,7 @@ class ComicTranslate(ComicTranslateUI):
             if callback is not None and callable(cancel_operation):
                 self._batch_cancel_requested = True
                 if cancel_operation(callback):
+                    ComicTranslate._invalidate_runtime_page_follow(self)
                     return
                 self._batch_cancel_requested = False
             return
@@ -1555,6 +1556,7 @@ class ComicTranslate(ComicTranslateUI):
         if getattr(self, "_active_batch_callback_token", None) is not None:
             if callback is not None and callable(cancel_operation):
                 cancel_operation(callback)
+                ComicTranslate._invalidate_runtime_page_follow(self)
         else:
             worker = getattr(self, "current_worker", None)
             if worker:
@@ -1582,9 +1584,22 @@ class ComicTranslate(ComicTranslateUI):
         if getattr(self, "_is_shutting_down", False):
             return
         try:
-            self.runtime_progress_update.emit(dict(payload))
+            token = getattr(self, "_active_batch_callback_token", None)
+            self.runtime_progress_update.emit(dict(payload), token)
         except Exception:
             logger.debug("Failed to queue runtime progress update.", exc_info=True)
+
+    @QtCore.Slot(dict, object)
+    def _on_queued_runtime_progress(self, payload: dict, callback_token: object | None):
+        if callback_token is not getattr(self, "_active_batch_callback_token", None):
+            return
+        if (
+            callback_token is not None
+            and getattr(self, "_active_batch_operation_callback", None) is None
+            and payload.get("step_key") != "finalizing_archive"
+        ):
+            return
+        self.on_runtime_progress_update(payload)
 
     def _ensure_automatic_progress_dialog(self):
         return self.pipeline_status_panel
@@ -1666,41 +1681,60 @@ class ComicTranslate(ComicTranslateUI):
             return
         if str(event.get("status") or "").strip().lower() not in {"running", "completed"}:
             return
-        page_index = event.get("page_index")
-        try:
-            index = int(page_index)
-        except (TypeError, ValueError):
+        if (
+            getattr(self, "_active_batch_operation_callback", None) is None
+            or getattr(self, "_batch_cancel_requested", False)
+            or getattr(self, "_batch_pause_requested", False)
+            or getattr(self, "_batch_failed", False)
+            or getattr(self, "_runtime_following_page", False)
+        ):
             return
-        if index < 0 or index >= len(getattr(self, "image_files", []) or []):
+
+        # 진행 순번은 실행 시작 시 고른 페이지 목록을 기준으로 한다.
+        batch_paths = self.selected_batch
+        ordinal = event.get("page_index")
+        if (
+            type(ordinal) is not int
+            or not 0 <= ordinal < len(batch_paths)
+            or event.get("page_total", len(batch_paths)) != len(batch_paths)
+        ):
             return
-        if index == getattr(self, "curr_img_idx", -1):
+        path = batch_paths[ordinal]
+        if self.image_files.count(path) != 1:
             return
-        if getattr(self, "_runtime_following_page", False):
-            return
+        index = self.image_files.index(path)
 
         self._runtime_following_page = True
         try:
+            image_ctrl = getattr(self, "image_ctrl", None)
+            if not getattr(self, "webtoon_mode", False):
+                if image_ctrl is not None:
+                    image_ctrl._run_async_nav_load(index, switch_page=False)
+                return
+            if index == getattr(self, "curr_img_idx", -1):
+                return
             page_list = getattr(self, "page_list", None)
             if page_list is not None:
-                page_list.blockSignals(True)
+                was_blocked = page_list.blockSignals(True)
                 try:
                     page_list.setCurrentRow(index)
                 finally:
-                    page_list.blockSignals(False)
-            image_ctrl = getattr(self, "image_ctrl", None)
-            if getattr(self, "webtoon_mode", False):
-                self.curr_img_idx = index
-                viewer = getattr(self, "image_viewer", None)
-                if viewer is not None:
-                    viewer.scroll_to_page(index)
-                if image_ctrl is not None:
-                    image_ctrl.highlight_card(index)
-            elif image_ctrl is not None:
-                image_ctrl.display_image(index, switch_page=False)
+                    page_list.blockSignals(was_blocked)
+            self.curr_img_idx = index
+            viewer = getattr(self, "image_viewer", None)
+            if viewer is not None:
+                viewer.scroll_to_page(index)
+            if image_ctrl is not None:
+                image_ctrl.highlight_card(index)
         except Exception:
             logger.debug("Failed to follow runtime page index %s.", index, exc_info=True)
         finally:
             self._runtime_following_page = False
+
+    def _invalidate_runtime_page_follow(self, *, keep_path: str | None = None):
+        invalidate = getattr(getattr(self, "image_ctrl", None), "invalidate_runtime_nav_load", None)
+        if callable(invalidate):
+            invalidate(keep_path=keep_path)
 
     def _log_runtime_progress(self, event: dict):
         logger.info(
@@ -2656,6 +2690,7 @@ class ComicTranslate(ComicTranslateUI):
 
     def _on_batch_worker_error(self, callback_token: object, error_tuple) -> None:
         if getattr(self, "_active_batch_callback_token", None) is callback_token:
+            ComicTranslate._invalidate_runtime_page_follow(self)
             self.default_error_handler(error_tuple)
 
     def _start_batch_process_for_paths(self, selected_paths: list[str], run_type: str = "batch") -> bool:
@@ -2668,6 +2703,7 @@ class ComicTranslate(ComicTranslateUI):
         if bool(getattr(self, "_batch_active", False)):
             return False
 
+        ComicTranslate._invalidate_runtime_page_follow(self)
         callback_token = object()
         self._active_batch_callback_token = callback_token
         self._batch_active = True
@@ -2975,6 +3011,8 @@ class ComicTranslate(ComicTranslateUI):
         terminal_status = str((report or {}).get("terminal_status", "incomplete"))
         failed = failed or terminal_status in {"failed", "cleanup_failed"}
         queue_failed = failed or terminal_status in {"report_failed", "incomplete"}
+        if queue_failed:
+            ComicTranslate._invalidate_runtime_page_follow(self)
         retry_allowed = bool(
             report
             and (report.get("processing_status") == "failed" or report.get("run_failed_count", 0))
@@ -3239,6 +3277,7 @@ class ComicTranslate(ComicTranslateUI):
         def on_error(error_tuple) -> None:
             if terminal["value"] or not is_current_callback():
                 return
+            ComicTranslate._invalidate_runtime_page_follow(self)
             archive_failed["value"] = True
             try:
                 exctype, value, traceback_str = error_tuple
@@ -3324,14 +3363,24 @@ class ComicTranslate(ComicTranslateUI):
         if callback_token is not None and active_token is not callback_token:
             return
         self._active_batch_operation_callback = None
+        was_paused = self._batch_pause_requested and not self._batch_cancel_requested
+        was_cancelled = self._batch_cancel_requested and not was_paused
+        failed = bool(self._batch_failed or setup_error is not None)
+        keep_path = None
+        if (
+            callback_token is not None
+            and self.selected_batch
+            and not (was_paused or was_cancelled or failed or discarded)
+            and not getattr(self, "_is_shutting_down", False)
+        ):
+            # 정상 완료 때 이미 접수한 마지막 페이지 로드는 마저 표시한다.
+            keep_path = self.selected_batch[-1]
+        ComicTranslate._invalidate_runtime_page_follow(self, keep_path=keep_path)
         try:
             if self._memlogger is not None:
                 self._memlogger.emit("batch_finished")
         except Exception:
             pass
-        was_paused = self._batch_pause_requested and not self._batch_cancel_requested
-        was_cancelled = self._batch_cancel_requested and not was_paused
-        failed = bool(self._batch_failed or setup_error is not None)
         if setup_error is not None:
             was_cancelled = False
             was_paused = False
