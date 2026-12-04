@@ -6,6 +6,7 @@ import copy
 import errno
 import json
 import os
+import re
 import shlex
 import socket
 import time
@@ -43,6 +44,7 @@ from .contracts import (
 
 
 _ROUTER_PAIR_LABEL_VALUES = frozenset(kind.value for kind in RouterPairKind)
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")
 _SETUP_GUIDANCE = "Run the matching setup BAT and start Comic Translate again."
 
 
@@ -68,6 +70,7 @@ class RouterContainerInspection:
     mounts: tuple[Mapping[str, Any], ...]
     device_requests: tuple[Mapping[str, Any], ...]
     pid: int | None
+    container_id: str
 
     def owned_by_router(self) -> bool:
         return bool(
@@ -112,6 +115,7 @@ class RouterCommandAdapter(Protocol):
         self,
         contract: RouterRuntimeContract,
         *,
+        on_start: Callable[[], None],
         cancel_checker: Callable[[], bool] | None = None,
     ) -> RouterContainerInspection: ...
 
@@ -190,6 +194,9 @@ class DockerRouterCommandAdapter:
     ) -> None:
         self._session = request_session or requests.Session()
         self._compose_command: tuple[str, ...] | None = None
+        self._stop_target: RouterContainerInspection | None = None
+        self._pre_start_container_id: str | None = None
+        self._prepare_fingerprint: str | None = None
 
     def build_contract(
         self,
@@ -296,44 +303,46 @@ class DockerRouterCommandAdapter:
         self,
         contract: RouterRuntimeContract,
         *,
+        on_start: Callable[[], None],
         cancel_checker: Callable[[], bool] | None = None,
     ) -> RouterContainerInspection:
-        try:
-            self.stop_owned_port_occupants(contract, cancel_checker=cancel_checker)
-            environment = router_environment(contract)
-            self._run_compose(
-                contract.pair,
-                ("up", "-d", "--force-recreate", "--pull", "never"),
-                environment=environment,
-                cancel_checker=cancel_checker,
+        self._stop_target = None
+        self._pre_start_container_id = None
+        self._prepare_fingerprint = None
+        previous = self._inspect_container(contract.pair.container_name)
+        if previous.exists and not previous.owned_by_router():
+            raise RouterAdapterOwnershipError(
+                f"Router name is held by a foreign container: {previous.name}."
             )
-            inspection = self._inspect_container(contract.pair.container_name)
-            self._assert_container_contract(inspection, contract)
-            self._wait_for_health(contract.pair, cancel_checker=cancel_checker)
-            snapshot = self.model_snapshot(contract.pair)
-            if snapshot.loaded_count != 0 or not snapshot.slots_idle:
-                raise RouterAdapterError(
-                    "Router did not start with zero loaded models and idle slots."
-                )
-            return inspection
-        except Exception:
-            # The only cleanup allowed after a failed prepare is the exact
-            # just-requested, product-owned container. A foreign process at a
-            # matching port remains untouched and the original ownership error
-            # is preserved for the caller.
-            inspection = self._inspect_container(contract.pair.container_name)
-            if (
-                inspection.exists
-                and inspection.running
-                and inspection.owned_by(contract)
-            ):
-                try:
-                    self._stop_inspection(inspection, cancel_checker=None)
-                except Exception as cleanup_error:
-                    raise RouterAdapterError(
-                        "Router prepare failed and its owned partial container could not be stopped."
-                    ) from cleanup_error
-            raise
+
+        def retain_failed_stop(inspection: RouterContainerInspection) -> None:
+            self._stop_target = inspection
+            self._prepare_fingerprint = contract.fingerprint
+            on_start()
+
+        self.stop_owned_port_occupants(
+            contract, cancel_checker=cancel_checker, on_stop_failure=retain_failed_stop,
+        )
+        environment = router_environment(contract)
+        self._raise_if_cancelled(cancel_checker, "before Router Compose startup")
+        on_start()
+        self._pre_start_container_id = previous.container_id
+        self._prepare_fingerprint = contract.fingerprint
+        self._run_compose(
+            contract.pair,
+            ("up", "-d", "--force-recreate", "--pull", "never"),
+            environment=environment,
+            cancel_checker=cancel_checker,
+        )
+        inspection = self._inspect_prepared_container(contract)
+        self._assert_container_contract(inspection, contract)
+        self._wait_for_health(contract.pair, cancel_checker=cancel_checker)
+        snapshot = self.model_snapshot(contract.pair)
+        if snapshot.loaded_count != 0 or not snapshot.slots_idle:
+            raise RouterAdapterError(
+                "Router did not start with zero loaded models and idle slots."
+            )
+        return inspection
 
     def model_snapshot(
         self,
@@ -477,7 +486,7 @@ class DockerRouterCommandAdapter:
         allow_stale_owned_fingerprint: bool = False,
         cancel_checker: Callable[[], bool] | None = None,
     ) -> None:
-        inspection = self._inspect_container(contract.pair.container_name)
+        inspection = self._inspect_prepared_container(contract)
         if not inspection.exists or not inspection.running:
             return
         if not inspection.owned_by_router():
@@ -486,6 +495,7 @@ class DockerRouterCommandAdapter:
             )
         if (
             not allow_stale_owned_fingerprint
+            and self._stop_target is None
             and not inspection.owned_by(contract)
         ):
             raise RouterAdapterOwnershipError(
@@ -507,20 +517,16 @@ class DockerRouterCommandAdapter:
                 "stop",
                 "--time",
                 str(DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC),
-                inspection.name,
+                inspection.container_id,
             ],
             check=False,
             cancel_checker=cancel_checker,
         )
-        if completed.returncode != 0:
-            detail = ((completed.stderr or "") + "\n" + (completed.stdout or "")).strip()
-            raise RouterAdapterError(
-                f"Unable to stop owned Router container {inspection.name}: {detail}"
-            )
-        after = self._inspect_container(inspection.name)
+        after = self._inspect_container(inspection.container_id)
         if after.exists and after.running:
             raise RouterAdapterError(
-                f"Docker reported Router container still running: {inspection.name}"
+                f"Owned Router container is still running after Docker stop "
+                f"(exit={completed.returncode}): {inspection.name}."
             )
 
     def stop_owned_port_occupants(
@@ -528,8 +534,11 @@ class DockerRouterCommandAdapter:
         contract: RouterRuntimeContract,
         *,
         cancel_checker: Callable[[], bool] | None = None,
+        on_stop_failure: Callable[[RouterContainerInspection], None] | None = None,
     ) -> None:
-        self.stop_owned_pair_ports(contract.pair, cancel_checker=cancel_checker)
+        self.stop_owned_pair_ports(
+            contract.pair, cancel_checker=cancel_checker, on_stop_failure=on_stop_failure,
+        )
 
     def stop_owned_pair_ports(
         self,
@@ -538,6 +547,7 @@ class DockerRouterCommandAdapter:
         cancel_checker: Callable[[], bool] | None = None,
         reject_foreign: bool = True,
         require_ports_free: bool = True,
+        on_stop_failure: Callable[[RouterContainerInspection], None] | None = None,
     ) -> tuple[str, ...]:
         """Router pair의 호스트 포트를 비우되 Router 소유 컨테이너만 정지한다.
 
@@ -568,7 +578,12 @@ class DockerRouterCommandAdapter:
                         f"{inspection.name}"
                     )
                 continue
-            self._stop_inspection(inspection, cancel_checker=cancel_checker)
+            try:
+                self._stop_inspection(inspection, cancel_checker=cancel_checker)
+            except BaseException:
+                if on_stop_failure is not None:
+                    on_stop_failure(inspection)
+                raise
             released.append(inspection.name)
         if require_ports_free:
             for port in (pair.ocr_port, pair.gemma_port):
@@ -631,19 +646,19 @@ class DockerRouterCommandAdapter:
         self,
         contract: RouterRuntimeContract,
     ) -> frozenset[int]:
-        inspection = self._inspect_container(contract.pair.container_name)
+        inspection = self._inspect_prepared_container(contract)
         if (
             not inspection.exists
             or not inspection.running
-            or not inspection.owned_by(contract)
+            or (self._stop_target is None and not inspection.owned_by(contract))
         ):
             return frozenset()
         host_completed = run_docker_command(
-            ["docker", "top", inspection.name, "-eo", "pid"],
+            ["docker", "top", inspection.container_id, "-eo", "pid"],
             check=False,
         )
         namespace_completed = run_docker_command(
-            ["docker", "exec", inspection.name, "ps", "-eo", "pid"],
+            ["docker", "exec", inspection.container_id, "ps", "-eo", "pid"],
             check=False,
         )
 
@@ -671,15 +686,14 @@ class DockerRouterCommandAdapter:
         On Docker Desktop/WSL, the host driver can expose a different PID
         namespace or no active-compute PID at all. When NVML has no PID, the
         verified Router container is inspected for an exact model child with
-        an open ``/dev/dxg`` handle instead. This method never runs against a
-        foreign or fingerprint-mismatched container.
+        an open ``/dev/dxg`` handle instead.
         """
 
-        inspection = self._inspect_container(contract.pair.container_name)
+        inspection = self._inspect_prepared_container(contract)
         if (
             not inspection.exists
             or not inspection.running
-            or not inspection.owned_by(contract)
+            or (self._stop_target is None and not inspection.owned_by(contract))
         ):
             return self._unavailable_gpu_snapshot("owned-router-container-unavailable")
 
@@ -687,7 +701,7 @@ class DockerRouterCommandAdapter:
             [
                 "docker",
                 "exec",
-                inspection.name,
+                inspection.container_id,
                 "nvidia-smi",
                 "--query-gpu=index,uuid,name,memory.total,memory.used,memory.free,utilization.gpu,utilization.memory",
                 "--format=csv,noheader,nounits",
@@ -698,7 +712,7 @@ class DockerRouterCommandAdapter:
             [
                 "docker",
                 "exec",
-                inspection.name,
+                inspection.container_id,
                 "nvidia-smi",
                 "--query-compute-apps=pid,gpu_uuid,process_name,used_gpu_memory",
                 "--format=csv,noheader,nounits",
@@ -829,7 +843,7 @@ class DockerRouterCommandAdapter:
             [
                 "docker",
                 "exec",
-                inspection.name,
+                inspection.container_id,
                 "ps",
                 "-eo",
                 "pid=,args=",
@@ -868,7 +882,7 @@ class DockerRouterCommandAdapter:
                 continue
             if Path(model_path).name != Path(material.model_file).name:
                 continue
-            device_nodes = self._process_gpu_device_nodes(inspection.name, pid)
+            device_nodes = self._process_gpu_device_nodes(inspection.container_id, pid)
             if device_nodes is None:
                 return {
                     "query_available": False,
@@ -1315,14 +1329,45 @@ class DockerRouterCommandAdapter:
             return ()
         return tuple(str(item) for item in value)
 
-    def _inspect_container(self, name: str) -> RouterContainerInspection:
+    def _inspect_prepared_container(
+        self, contract: RouterRuntimeContract,
+    ) -> RouterContainerInspection:
+        if self._prepare_fingerprint not in (None, contract.fingerprint):
+            raise RouterAdapterOwnershipError("Router prepare contract changed.")
+        target = self._stop_target
+        if target is not None:
+            inspection = self._inspect_container(target.container_id)
+            if inspection.exists and inspection.labels != target.labels:
+                raise RouterAdapterOwnershipError("Router stop target ownership changed.")
+            return inspection
+
+        inspection = self._inspect_container(contract.pair.container_name)
+        if self._pre_start_container_id is not None and inspection.exists:
+            # Compose가 실패한 뒤에는 이전 객체나 다른 소유자의 객체를 넘겨받지 않는다.
+            if inspection.container_id == self._pre_start_container_id:
+                if inspection.running:
+                    raise RouterAdapterOwnershipError("Previous Router container is still running.")
+            elif inspection.owned_by(contract):
+                self._stop_target = inspection
+            else:
+                raise RouterAdapterOwnershipError("Router startup target ownership changed.")
+        return inspection
+
+    def _inspect_container(self, reference: str) -> RouterContainerInspection:
         completed = run_docker_command(
-            ["docker", "inspect", name],
+            ["docker", "container", "inspect", reference],
             check=False,
         )
         if completed.returncode != 0:
+            detail = (completed.stderr or "").strip()
+            detail = detail.removeprefix("Error response from daemon: ").removeprefix("Error: ")
+            if (
+                detail not in (f"No such container: {reference}", f"No such object: {reference}")
+                or (completed.stdout or "").strip() not in ("", "[]")
+            ):
+                raise RouterAdapterError(f"Docker could not inspect Router container {reference}.")
             return RouterContainerInspection(
-                name=name,
+                name=reference,
                 exists=False,
                 running=False,
                 image="",
@@ -1334,16 +1379,30 @@ class DockerRouterCommandAdapter:
                 mounts=(),
                 device_requests=(),
                 pid=None,
+                container_id="",
             )
         try:
             payload = json.loads(completed.stdout or "[]")
         except json.JSONDecodeError as exc:
             raise RouterAdapterError("Docker returned invalid Router container inspection JSON.") from exc
         if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], Mapping):
-            raise RouterAdapterError(f"Docker returned no container inspection for {name}.")
+            raise RouterAdapterError(f"Docker returned no container inspection for {reference}.")
         item = payload[0]
         config = item.get("Config") if isinstance(item.get("Config"), Mapping) else {}
-        state = item.get("State") if isinstance(item.get("State"), Mapping) else {}
+        state = item.get("State")
+        container_id = item.get("Id")
+        name = item.get("Name")
+        if (
+            not isinstance(container_id, str)
+            or _CONTAINER_ID.fullmatch(container_id) is None
+            or not isinstance(name, str)
+            or not name.startswith("/")
+            or reference != (container_id if _CONTAINER_ID.fullmatch(reference) else name[1:])
+            or not isinstance(state, Mapping)
+            or not isinstance(state.get("Running"), bool)
+            or state.get("Restarting") is True
+        ):
+            raise RouterAdapterError(f"Docker returned invalid container state for {reference}.")
         host_config = (
             item.get("HostConfig") if isinstance(item.get("HostConfig"), Mapping) else {}
         )
@@ -1365,9 +1424,9 @@ class DockerRouterCommandAdapter:
         except (TypeError, ValueError):
             pid = None
         return RouterContainerInspection(
-            name=str(item.get("Name") or name).lstrip("/"),
+            name=name[1:],
             exists=True,
-            running=bool(state.get("Running", False)),
+            running=state["Running"],
             image=str(config.get("Image") or ""),
             image_id=str(item.get("Image") or ""),
             labels={str(key): str(value) for key, value in labels.items()},
@@ -1381,6 +1440,7 @@ class DockerRouterCommandAdapter:
                 copy.deepcopy(value) for value in requests_ if isinstance(value, Mapping)
             ),
             pid=pid,
+            container_id=container_id,
         )
 
     def _assert_container_contract(
