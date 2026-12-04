@@ -12,7 +12,13 @@ from unittest import mock
 from modules.translation.gemma_runtime_contract import (
     DEFAULT_GEMMA_LLAMA_CPP_IMAGE,
     DEFAULT_GEMMA_MODEL_VOLUME,
+    GEMMA_RUNTIME_FINGERPRINT_LABEL,
+    GEMMA_RUNTIME_KIND_LABEL,
+    GEMMA_RUNTIME_MANIFEST_SHA_LABEL,
+    GEMMA_RUNTIME_MODEL_SHA_LABEL,
+    GEMMA_RUNTIME_PREPARATION_LABEL,
     GEMMA_RUNTIME_PREPARATION_VERSION,
+    GEMMA_RUNTIME_VOLUME_LABEL,
 )
 from modules.translation.local_runtime import (
     LocalGemmaRuntimeManager,
@@ -69,18 +75,67 @@ def _runtime_contract(fingerprint: str = "fingerprint-a") -> SimpleNamespace:
     )
 
 
+_GEMMA_CONTAINER_ID = "1" * 64
+_STARTED_AT = "2026-01-01T00:00:00Z"
+_RESTARTED_AT = "2026-01-01T00:00:01Z"
+_MISSING_GEMMA_CONTAINER = subprocess.CompletedProcess(
+    [], 1, "", "Error: No such container: gemma-local-server",
+)
+
+
 def _container_state(
     *,
     exists: bool = True,
     running: bool = True,
     matches: bool = True,
+    started_at: str = _STARTED_AT,
 ) -> dict:
     return {
         "exists": exists,
         "running": running,
         "matches": matches,
+        "container_id": _GEMMA_CONTAINER_ID,
+        "started_at": started_at,
         "mismatch_reasons": [] if matches else ["command"],
     }
+
+
+def _stop_inspection(
+    *,
+    container_id: str = _GEMMA_CONTAINER_ID,
+    running: bool = True,
+    started_at: str = _STARTED_AT,
+    owned: bool = True,
+) -> subprocess.CompletedProcess:
+    contract = _runtime_contract("c" * 64)
+    inspection = {
+        "Id": container_id,
+        "Name": "/gemma-local-server",
+        "Image": contract.image_id,
+        "State": {"Running": running, "StartedAt": started_at},
+        "Config": {
+            "Image": contract.image_ref,
+            "Cmd": contract.command,
+            "Labels": {
+                "com.docker.compose.service": "gemma-local-server",
+                GEMMA_RUNTIME_KIND_LABEL: "gemma",
+                GEMMA_RUNTIME_FINGERPRINT_LABEL: contract.fingerprint,
+                GEMMA_RUNTIME_VOLUME_LABEL: contract.volume_name,
+                GEMMA_RUNTIME_MANIFEST_SHA_LABEL: contract.ready_manifest_sha256,
+                GEMMA_RUNTIME_MODEL_SHA_LABEL: contract.model_sha256,
+                GEMMA_RUNTIME_PREPARATION_LABEL: str(contract.preparation_version),
+            } if owned else {},
+        },
+        "Mounts": [{
+            "Destination": "/models", "Type": "volume",
+            "Name": contract.volume_name, "RW": False,
+        }],
+    }
+    return subprocess.CompletedProcess([], 0, json.dumps([inspection]), "")
+
+
+def _stop_targets(run: mock.Mock) -> list[str]:
+    return [call.args[0][-1] for call in run.call_args_list if call.args[0][1] == "stop"]
 
 
 class LocalGemmaRuntimeManagerTests(unittest.TestCase):
@@ -108,28 +163,28 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
     def test_shutdown_preserves_state_until_failed_stop_can_be_retried(self) -> None:
         manager = LocalGemmaRuntimeManager()
         manager._managed_active = True
-        manager._active_contract = _runtime_contract()
-        failure = LocalServiceSetupError(
-            "stop failed",
-            service_name="Gemma",
-            settings_page_name="Gemma Local Server Settings",
-        )
+        manager._active_contract = _runtime_contract("c" * 64)
+        running = _stop_inspection()
 
-        with mock.patch.object(
-            manager,
-            "_stop_managed_container",
-            side_effect=[failure, None],
-        ) as stop:
+        with mock.patch(
+            "modules.translation.local_runtime.run_docker_command",
+            side_effect=[
+                running, running, RuntimeError("stop failed"),
+                running, running, subprocess.CompletedProcess([], 0, "", ""),
+                _stop_inspection(running=False),
+            ],
+        ) as run:
             with self.assertRaises(LocalServiceSetupError):
                 manager.shutdown()
             self.assertTrue(manager._managed_active)
             self.assertIsNotNone(manager._active_contract)
-            manager.shutdown()
+            report = manager.shutdown()
 
+        self.assertTrue(report["gpu_release_expected"])
         self.assertFalse(manager._managed_active)
         self.assertIsNone(manager._active_contract)
         self.assertFalse(manager._readiness_cache)
-        self.assertEqual(stop.call_count, 2)
+        self.assertEqual(_stop_targets(run), [_GEMMA_CONTAINER_ID, _GEMMA_CONTAINER_ID])
 
     def test_cancelled_startup_can_stop_container_started_by_compose(self) -> None:
         manager = LocalGemmaRuntimeManager()
@@ -147,7 +202,7 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
                  return_value=_container_state(exists=False, running=False, matches=False),
              ), \
              mock.patch.object(manager, "_run_compose") as run_compose, \
-             mock.patch.object(manager, "_assert_managed_container_contract"), \
+             mock.patch.object(manager, "_assert_managed_container_contract", return_value=_container_state()), \
              mock.patch.object(
                  manager,
                  "_wait_for_any_probe",
@@ -169,48 +224,180 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
     def test_cancelled_startup_cleanup_catches_late_container_start(self) -> None:
         manager = LocalGemmaRuntimeManager()
         manager._managed_start_attempted = True
-        manager._managed_active = False
-        stopped = subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout="",
-            stderr="",
-        )
+        manager._active_contract = _runtime_contract("c" * 64)
+        cancelled = mock.Mock(return_value=True)
+        manager._startup_cancel_checker = cancelled
+        stopped = _stop_inspection(running=False, started_at=_RESTARTED_AT)
 
         with mock.patch(
             "modules.translation.local_runtime.run_docker_command",
-            return_value=stopped,
-        ) as run, mock.patch.object(
-            manager,
-            "_inspect_managed_container_running",
-            side_effect=[False, True, False],
-        ), mock.patch(
+            side_effect=[
+                _MISSING_GEMMA_CONTAINER,
+                _stop_inspection(running=False),
+                _stop_inspection(started_at=_RESTARTED_AT),
+                _stop_inspection(started_at=_RESTARTED_AT),
+                subprocess.CompletedProcess([], 0, "", ""),
+                stopped,
+            ],
+        ) as run, mock.patch(
             "modules.translation.local_runtime.time.monotonic",
-            side_effect=[0.0, 0.5, 3.1],
+            side_effect=[0.0, 0.5, 1.0, 1.1, 4.2],
         ), mock.patch(
             "modules.translation.local_runtime.time.sleep",
         ):
-            manager._stop_managed_container()
+            report = manager.shutdown(cancel_checker=cancelled)
 
-        self.assertEqual(run.call_count, 2)
+        self.assertTrue(report["gpu_release_expected"])
+        self.assertEqual(_stop_targets(run), [_GEMMA_CONTAINER_ID])
+        self.assertTrue(all(call.kwargs.get("cancel_checker") is None for call in run.call_args_list))
+        cancelled.assert_not_called()
 
-    def test_running_container_check_rejects_invalid_inspect_state(self) -> None:
+    def test_cancelled_direct_start_only_cleans_up_the_identified_first_start(self) -> None:
+        settings_page = _DummyGemmaSettingsPage(api_url="http://127.0.0.1:18080/v1")
+        contract = _runtime_contract("c" * 64)
+        for late_state in ("running", "replacement", "already_exited"):
+            with self.subTest(late_state=late_state):
+                manager = LocalGemmaRuntimeManager()
+                inspection = _stop_inspection(
+                    container_id="2" * 64 if late_state == "replacement" else _GEMMA_CONTAINER_ID,
+                    running=late_state != "already_exited",
+                    started_at=_RESTARTED_AT,
+                )
+                responses = [_stop_inspection(running=False), OperationCancelledError(), inspection]
+                if late_state == "running":
+                    responses.extend((inspection, subprocess.CompletedProcess([], 0),
+                                      _stop_inspection(running=False, started_at=_RESTARTED_AT)))
+                elif late_state == "already_exited":
+                    responses.append(_stop_inspection(started_at="2026-01-01T00:00:02Z"))
+                with (
+                    mock.patch.object(manager, "validate_server"),
+                    mock.patch.object(manager, "_load_runtime_contract", return_value=contract),
+                    mock.patch("modules.translation.local_runtime.run_docker_command", side_effect=responses) as run,
+                    mock.patch("modules.translation.local_runtime.time.monotonic", side_effect=[0.0, 0.5, 4.0]),
+                ):
+                    with self.assertRaises(OperationCancelledError):
+                        manager.ensure_server(settings_page)
+                    if late_state == "running":
+                        self.assertTrue(manager.shutdown()["gpu_release_expected"])
+                        self.assertEqual(_stop_targets(run), [_GEMMA_CONTAINER_ID])
+                    else:
+                        with self.assertRaisesRegex(LocalServiceSetupError, "changed during cleanup"):
+                            manager.shutdown()
+                        if late_state == "already_exited":
+                            with self.assertRaisesRegex(LocalServiceSetupError, "changed during cleanup"):
+                                manager.shutdown()
+                        self.assertEqual(_stop_targets(run), [])
+
+    def test_router_handoff_refuses_running_foreign_container_with_same_name(self) -> None:
         manager = LocalGemmaRuntimeManager()
-        invalid = subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout="unknown\n",
-            stderr="",
-        )
+        running = True
+
+        def docker(command, **_kwargs):
+            nonlocal running
+            if command[1] == "stop":
+                running = False
+            if "--format" in command:
+                return subprocess.CompletedProcess([], 0, str(running).lower(), "")
+            return _stop_inspection(owned=False, running=running)
 
         with mock.patch(
+            "modules.translation.local_runtime.run_docker_command", side_effect=docker,
+        ) as run:
+            with self.assertRaises(LocalServiceSetupError):
+                manager.release_separate_server_for_router()
+
+        self.assertEqual(_stop_targets(run), [])
+        self.assertTrue(running)
+
+    def test_router_handoff_uses_only_the_inspected_id_if_name_is_replaced(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        running = _stop_inspection()
+        replacement = _stop_inspection(container_id="2" * 64)
+        stopped = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch(
             "modules.translation.local_runtime.run_docker_command",
-            return_value=invalid,
-        ), self.assertRaisesRegex(
-            LocalServiceSetupError,
-            "Unexpected docker inspect state",
+            side_effect=[running, running, stopped, replacement, replacement],
+        ) as run:
+            for attempt in range(2):
+                with self.subTest(attempt=attempt), self.assertRaises(LocalServiceSetupError):
+                    manager.release_separate_server_for_router()
+
+        self.assertEqual(_stop_targets(run), [_GEMMA_CONTAINER_ID])
+        self.assertEqual(run.call_args_list[1].args[0][-1], _GEMMA_CONTAINER_ID)
+
+    def test_router_handoff_stops_verified_runtime_and_then_is_a_no_op(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        running = _stop_inspection()
+        stopped = _stop_inspection(running=False)
+        with mock.patch(
+            "modules.translation.local_runtime.run_docker_command",
+            side_effect=[
+                running, running, subprocess.CompletedProcess([], 0, "", ""),
+                stopped, stopped, _MISSING_GEMMA_CONTAINER,
+            ],
+        ) as run:
+            self.assertTrue(manager.release_separate_server_for_router())
+            self.assertFalse(manager.release_separate_server_for_router())
+            self.assertFalse(manager.release_separate_server_for_router())
+
+        self.assertEqual(_stop_targets(run), [_GEMMA_CONTAINER_ID])
+
+    def test_router_handoff_fails_if_runtime_exits_before_stop(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        with (
+            mock.patch(
+                "modules.translation.local_runtime.run_docker_command",
+                side_effect=[_stop_inspection(), _stop_inspection(running=False)],
+            ) as run,
+            self.assertRaisesRegex(LocalServiceSetupError, "changed during cleanup"),
         ):
-            manager._inspect_managed_container_running()
+            manager.release_separate_server_for_router()
+        self.assertEqual(_stop_targets(run), [])
+
+    def test_shutdown_rejects_a_changed_start_and_keeps_ownership_on_retry(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        manager._managed_active = True
+        manager._active_contract = _runtime_contract("c" * 64)
+        running = _stop_inspection()
+        restarted = _stop_inspection(started_at=_RESTARTED_AT)
+        with mock.patch(
+            "modules.translation.local_runtime.run_docker_command",
+            side_effect=[running, restarted, restarted],
+        ) as run:
+            for attempt in range(2):
+                with self.subTest(attempt=attempt), self.assertRaises(LocalServiceSetupError):
+                    manager.shutdown()
+                self.assertTrue(manager._managed_active)
+                self.assertIsNotNone(manager._active_contract)
+
+        self.assertEqual(_stop_targets(run), [])
+
+    def test_shutdown_rejects_different_product_contract(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        manager._managed_active = True
+        manager._active_contract = _runtime_contract("d" * 64)
+        with mock.patch(
+            "modules.translation.local_runtime.run_docker_command",
+            return_value=_stop_inspection(),
+        ) as run, self.assertRaises(LocalServiceSetupError):
+            manager.shutdown()
+
+        self.assertEqual(_stop_targets(run), [])
+        self.assertTrue(manager._managed_active)
+
+    def test_stop_inspection_failure_is_not_a_successful_release(self) -> None:
+        manager = LocalGemmaRuntimeManager()
+        for response in (
+            subprocess.CompletedProcess([], 0, "unknown", ""),
+            subprocess.CompletedProcess([], 1, "", "daemon unavailable"),
+            _stop_inspection(container_id="1" * 12),
+        ):
+            with self.subTest(response=response.returncode), mock.patch(
+                "modules.translation.local_runtime.run_docker_command",
+                return_value=response,
+            ) as run, self.assertRaises(LocalServiceSetupError):
+                manager.release_separate_server_for_router()
+            self.assertEqual(_stop_targets(run), [])
 
     def test_validate_loaded_model_accepts_model_id_basename_match(self) -> None:
         manager = LocalGemmaRuntimeManager()
@@ -300,6 +487,67 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
         start.assert_not_called()
         self.assertTrue(any(event.get("readiness_cache_hit") for event in events))
 
+    def test_first_cleanup_uses_the_lifetime_accepted_by_ensure_server(self) -> None:
+        settings_page = _DummyGemmaSettingsPage(api_url="http://127.0.0.1:18080/v1")
+        contract = _runtime_contract("c" * 64)
+        replacements = ({"container_id": "2" * 64}, {"started_at": _RESTARTED_AT})
+        for startup in ("reuse", "cache", "start", "compose", "standby"):
+            for replacement in replacements if startup == "standby" else ({}, *replacements):
+                with self.subTest(startup=startup, replacement=replacement):
+                    manager = LocalGemmaRuntimeManager()
+                    inspection = {
+                        "start": _stop_inspection(running=False, started_at="2025-12-31T23:59:59Z"),
+                        "compose": _MISSING_GEMMA_CONTAINER,
+                    }.get(startup, _stop_inspection())
+
+                    def compose(*_args, **_kwargs):
+                        nonlocal inspection
+                        inspection = _stop_inspection()
+
+                    def docker(command, **_kwargs):
+                        nonlocal inspection
+                        if command[1] == "start":
+                            inspection = _stop_inspection()
+                        elif command[1] == "stop":
+                            inspection = _stop_inspection(running=False, **replacement)
+                        return inspection
+
+                    with (
+                        mock.patch.object(manager, "validate_server"),
+                        mock.patch.object(manager, "_load_runtime_contract", return_value=contract),
+                        mock.patch.object(manager, "_probe_url", return_value=True),
+                        mock.patch.object(manager, "_wait_for_any_probe", return_value=True) as wait,
+                        mock.patch.object(manager, "_validate_model_with_progress"),
+                        mock.patch.object(manager, "_prewarm_chat_completion_with_progress"),
+                        mock.patch.object(manager, "_log_runtime_metadata"),
+                        mock.patch.object(manager, "_run_compose", side_effect=compose),
+                        mock.patch("modules.translation.local_runtime.run_docker_command", side_effect=docker) as run,
+                    ):
+                        manager.ensure_server(settings_page)
+                        if startup == "start":
+                            self.assertIn(
+                                ["docker", "start", _GEMMA_CONTAINER_ID],
+                                [call.args[0] for call in run.call_args_list],
+                            )
+                        if startup == "cache":
+                            manager.ensure_server(settings_page)
+                            wait.assert_called_once()
+                        if startup == "standby":
+                            inspection = _stop_inspection(running=False)
+                            self.assertFalse(manager.release_separate_server_for_router())
+                        inspection = _stop_inspection(**replacement)
+                        cleanup = (
+                            manager.release_separate_server_for_router if startup == "cache" else manager.shutdown
+                        )
+                        if replacement:
+                            with self.assertRaisesRegex(LocalServiceSetupError, "changed during cleanup"):
+                                cleanup()
+                            self.assertEqual(_stop_targets(run), [])
+                        else:
+                            result = cleanup()
+                            self.assertTrue(result if startup == "cache" else result["gpu_release_expected"])
+                            self.assertEqual(_stop_targets(run), [_GEMMA_CONTAINER_ID])
+
     def test_exact_stopped_container_uses_direct_docker_start(self) -> None:
         manager = LocalGemmaRuntimeManager()
         settings_page = _DummyGemmaSettingsPage(
@@ -312,7 +560,7 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
              mock.patch.object(
                  manager,
                  "_inspect_managed_container_state",
-                 return_value=_container_state(running=False),
+                 side_effect=[_container_state(running=False), _container_state(started_at=_RESTARTED_AT)],
              ), \
              mock.patch.object(manager, "_start_managed_container") as start, \
              mock.patch.object(manager, "_run_compose") as run_compose, \
@@ -322,7 +570,7 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
              mock.patch.object(manager, "_log_runtime_metadata"):
             manager.ensure_server(settings_page)
 
-        start.assert_called_once_with()
+        start.assert_called_once_with(_GEMMA_CONTAINER_ID)
         run_compose.assert_not_called()
 
     def test_fingerprint_mismatch_force_recreates_container(self) -> None:
@@ -341,7 +589,7 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
                  return_value=_container_state(matches=False),
              ), \
              mock.patch.object(manager, "_run_compose") as run_compose, \
-             mock.patch.object(manager, "_assert_managed_container_contract"), \
+             mock.patch.object(manager, "_assert_managed_container_contract", return_value=_container_state()), \
              mock.patch.object(manager, "_wait_for_any_probe", return_value=True), \
              mock.patch.object(manager, "_validate_model_with_progress"), \
              mock.patch.object(manager, "_prewarm_chat_completion_with_progress"), \
@@ -375,6 +623,7 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
                      _container_state(),
                      _container_state(running=False),
                      _container_state(running=False),
+                     _container_state(started_at=_RESTARTED_AT),
                  ],
              ), \
              mock.patch.object(manager, "_probe_url", return_value=False), \
@@ -386,7 +635,7 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
             manager.ensure_server(settings_page)
             manager.ensure_server(settings_page)
 
-        start.assert_called_once_with()
+        start.assert_called_once_with(_GEMMA_CONTAINER_ID)
         self.assertEqual(wait.call_count, 2)
 
     def test_connection_failure_does_not_seed_readiness_cache(self) -> None:

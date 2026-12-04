@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import queue
+import re
 import threading
 import time
 from contextlib import nullcontext
@@ -23,6 +24,8 @@ from modules.translation.gemma_runtime_contract import (
     DEFAULT_GEMMA_LLAMA_CPP_IMAGE,
     DEFAULT_GEMMA_MODEL_VOLUME,
     DEFAULT_GEMMA_READY_MANIFEST,
+    GEMMA_RUNTIME_FINGERPRINT_LABEL,
+    GEMMA_RUNTIME_KIND_LABEL,
     GEMMA_RUNTIME_PREPARATION_VERSION,
     GemmaRuntimeContract,
     GemmaRuntimeContractError,
@@ -49,6 +52,7 @@ from modules.utils.local_llama_router.contracts import (
     router_pair_for_engine_key,
 )
 from modules.utils.llama_cpp_runtime import (
+    DEFAULT_DOCKER_COMMAND_TIMEOUT_SEC,
     DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC,
     inspect_llama_cpp_runtime,
     resolve_docker_compose_command,
@@ -225,6 +229,8 @@ class LocalGemmaRuntimeManager:
         self._compose_command: tuple[str, ...] | None = None
         self._managed_active = False
         self._managed_start_attempted = False
+        # 확인한 ID, StartedAt, 요청한 기동을 아직 기다리는지 여부
+        self._managed_stop_target: tuple[str, str, bool] | None = None
         self._active_contract: GemmaRuntimeContract | None = None
         self._runtime_contract_cache: GemmaRuntimeContract | None = None
         self._runtime_contract_cache_key: tuple[str, str, str, str] | None = None
@@ -300,19 +306,18 @@ class LocalGemmaRuntimeManager:
         """Router보다 먼저 이 제품의 separate-server Gemma 컨테이너를 정지한다.
 
         Router는 18080을 publish하고, separate-server Gemma 컨테이너도 같은 포트를
-        쥔다. 제품 컨테이너만, 그리고 Docker가 실행 중이라고 보고할 때만 정지하므로
-        제품 소유가 아닌 listener는 여전히 Router adapter의 명시적 ownership 오류로
-        드러난다.
+        쥔다. Docker가 소유권과 실행 상태를 확인한 제품 컨테이너만 정지한다.
         """
 
         with self._lock:
             if self._router_pair is not None:
                 return False
-            if not self._inspect_managed_container_running():
+            if not self._stop_managed_container():
                 return False
-            self._stop_managed_container()
+            self._managed_stop_target = None
             self._managed_active = False
             self._managed_start_attempted = False
+            self._active_contract = None
             self._readiness_cache.clear()
             logger.info(
                 "Stopped the separate-server Gemma container so the Router can bind port 18080."
@@ -680,6 +685,9 @@ class LocalGemmaRuntimeManager:
                         container_state["exists"]
                         and container_state["matches"]
                         and container_state["running"]
+                        and self._managed_stop_target == (
+                            container_state["container_id"], container_state["started_at"], False,
+                        )
                         and self._probe_url(_RUNTIME_CONFIG["health_url"])
                     ):
                         self._active_contract = runtime_contract
@@ -737,8 +745,6 @@ class LocalGemmaRuntimeManager:
                 raise self._build_setup_error(
                     "Gemma runtime contract was not loaded for the managed endpoint."
                 )
-            self._active_contract = runtime_contract
-
             self._emit_progress(
                 progress_callback,
                 status="starting",
@@ -747,38 +753,38 @@ class LocalGemmaRuntimeManager:
                 detail=f"Endpoint: {_RUNTIME_CONFIG['managed_url']}",
             )
             container_state = self._inspect_managed_container_state(runtime_contract)
-            if container_state["exists"] and container_state["matches"] and container_state["running"]:
-                self._managed_active = True
-                self._managed_start_attempted = True
-                self._emit_progress(
-                    progress_callback,
-                    status="completed",
-                    step_key="health_probe",
-                    message="이미 실행 중인 Gemma 런타임을 재사용합니다.",
-                )
-            elif container_state["exists"] and container_state["matches"]:
-                self._managed_start_attempted = True
+            self._active_contract = runtime_contract
+            self._managed_start_attempted = True
+            step_key = "health_probe"
+            completion_message = "이미 실행 중인 Gemma 런타임을 재사용합니다."
+            if container_state["matches"] and not container_state["running"]:
+                container_id = container_state["container_id"]
+                self._managed_stop_target = (container_id, container_state["started_at"], True)
+                self._managed_active = False
+                step_key = "container_start"
+                completion_message = "준비된 Gemma 컨테이너 시작 명령을 보냈습니다."
                 self._emit_progress(
                     progress_callback,
                     status="starting",
-                    step_key="container_start",
+                    step_key=step_key,
                     message="준비된 Gemma 컨테이너를 다시 시작하는 중...",
                     detail=f"docker start {_RUNTIME_CONFIG['container_name']}",
                 )
-                self._start_managed_container()
-                self._managed_active = True
-                self._emit_progress(
-                    progress_callback,
-                    status="completed",
-                    step_key="container_start",
-                    message="준비된 Gemma 컨테이너 시작 명령을 보냈습니다.",
-                )
-            else:
-                self._managed_start_attempted = True
+                self._start_managed_container(container_id)
+                started_state = self._assert_managed_container_contract(runtime_contract)
+                if (
+                    started_state["container_id"] != container_id
+                    or started_state["started_at"] == container_state["started_at"]
+                ):
+                    raise self._build_setup_error("The managed Gemma container changed during startup.")
+                container_state = started_state
+            elif not container_state["matches"]:
+                self._managed_active = False
                 recreate = bool(container_state["exists"])
                 compose_args = ["up", "-d"]
                 step_key = "compose_up"
                 message = "Gemma 컨테이너를 시작하는 중..."
+                completion_message = "Gemma 컨테이너 시작 명령을 보냈습니다."
                 if recreate:
                     compose_args.append("--force-recreate")
                     step_key = "compose_recreate"
@@ -795,15 +801,20 @@ class LocalGemmaRuntimeManager:
                     step_name="recreate" if recreate else "up",
                     runtime_contract=runtime_contract,
                 )
-                self._managed_active = True
-                self._assert_managed_container_contract(runtime_contract)
-                self._emit_progress(
-                    progress_callback,
-                    status="completed",
-                    step_key=step_key,
-                    message="Gemma 컨테이너 시작 명령을 보냈습니다.",
-                )
+                container_state = self._assert_managed_container_contract(runtime_contract)
 
+            self._managed_stop_target = (
+                container_state["container_id"], container_state["started_at"], False,
+            )
+            if not container_state["running"]:
+                raise self._build_setup_error("The managed Gemma container changed during startup.")
+            self._managed_active = True
+            self._emit_progress(
+                progress_callback,
+                status="completed",
+                step_key=step_key,
+                message=completion_message,
+            )
             if not self._wait_for_any_probe(
                 [_RUNTIME_CONFIG["health_url"], _RUNTIME_CONFIG["models_url"]],
                 timeout_sec=timeout_sec,
@@ -818,7 +829,6 @@ class LocalGemmaRuntimeManager:
                         f"after docker compose up -d of {_RUNTIME_CONFIG['compose_file'].name}."
                     ),
                 )
-            self._managed_active = True
             self._emit_progress(
                 progress_callback,
                 status="completed",
@@ -905,6 +915,7 @@ class LocalGemmaRuntimeManager:
                     "gpu_release_expected": False,
                 }
             self._stop_managed_container()
+            self._managed_stop_target = None
             self._managed_active = False
             self._managed_start_attempted = False
             self._active_contract = None
@@ -1211,36 +1222,81 @@ printf '\nmodel_bytes=%s\n' "$(stat -c %s "$model_path")"
 
     def _inspect_managed_container_state(
         self,
-        runtime_contract: GemmaRuntimeContract,
+        runtime_contract: GemmaRuntimeContract | None,
+        *,
+        container_id: str | None = None,
+        for_cleanup: bool = False,
     ) -> dict[str, Any]:
-        completed = run_docker_command(
-            ["docker", "inspect", str(_RUNTIME_CONFIG["container_name"])],
-            check=False,
-            cancel_checker=self._startup_cancel_checker,
-        )
+        name = str(_RUNTIME_CONFIG["container_name"])
+        reference = container_id or name
+        try:
+            completed = run_docker_command(
+                ["docker", "container", "inspect", reference],
+                check=False,
+                timeout_sec=15.0 if for_cleanup else DEFAULT_DOCKER_COMMAND_TIMEOUT_SEC,
+                cancel_checker=None if for_cleanup else self._startup_cancel_checker,
+            )
+        except (OSError, RuntimeError) as exc:
+            raise self._build_setup_error("Failed to verify the managed Gemma container state.") from exc
         if completed.returncode != 0:
+            detail = (completed.stderr or "").strip().lower()
+            detail = detail.removeprefix("error response from daemon: ").removeprefix("error: ")
+            if detail not in (f"no such container: {reference}", f"no such object: {reference}"):
+                raise self._build_setup_error("Failed to verify the managed Gemma container state.")
             return {
                 "exists": False,
                 "running": False,
                 "matches": False,
                 "mismatch_reasons": ["container-missing"],
             }
-        try:
-            payload = json.loads(completed.stdout or "[]")
-            inspection = payload[0]
-        except (json.JSONDecodeError, IndexError, TypeError) as exc:
-            raise self._build_setup_error(
-                f"Unable to parse Docker inspection for {_RUNTIME_CONFIG['container_name']}."
-            ) from exc
-        mismatch_reasons = container_contract_mismatch_reasons(
-            inspection,
-            runtime_contract,
+        invalid_inspection = (
+            "Unexpected Docker inspection for Gemma cleanup."
+            if for_cleanup else f"Unable to parse Docker inspection for {name}."
         )
+        try:
+            payload = json.loads(completed.stdout)
+        except (TypeError, ValueError) as exc:
+            raise self._build_setup_error(invalid_inspection) from exc
+        if not isinstance(payload, list) or len(payload) != 1 or not isinstance(payload[0], dict):
+            raise self._build_setup_error(invalid_inspection)
+        inspection = payload[0]
+        actual_id = inspection.get("Id")
         state = inspection.get("State")
-        running = bool(state.get("Running")) if isinstance(state, dict) else False
+        if (
+            not isinstance(actual_id, str)
+            or re.fullmatch(r"[0-9a-f]{64}", actual_id) is None
+            or (container_id is not None and actual_id != container_id)
+            or inspection.get("Name") != f"/{name}"
+            or not isinstance(state, dict)
+            or not isinstance(state.get("Running"), bool)
+            or not isinstance(state.get("StartedAt"), str)
+            or not state["StartedAt"]
+            or state.get("Restarting") is True
+        ):
+            raise self._build_setup_error(invalid_inspection)
+        if for_cleanup:
+            config = inspection.get("Config")
+            labels = config.get("Labels") if isinstance(config, dict) else None
+            if (
+                not isinstance(labels, dict)
+                or labels.get(GEMMA_RUNTIME_KIND_LABEL) != "gemma"
+                or labels.get("com.docker.compose.service") != "gemma-local-server"
+                or re.fullmatch(
+                    r"[0-9a-f]{64}", str(labels.get(GEMMA_RUNTIME_FINGERPRINT_LABEL, "")),
+                ) is None
+            ):
+                raise self._build_setup_error("Docker could not verify ownership of the managed Gemma container.")
+            if runtime_contract is not None and not isinstance(config.get("Cmd"), list):
+                raise self._build_setup_error("The managed Gemma container does not match the active contract.")
+        mismatch_reasons = (
+            container_contract_mismatch_reasons(inspection, runtime_contract)
+            if runtime_contract is not None else []
+        )
         return {
             "exists": True,
-            "running": running,
+            "running": state["Running"],
+            "container_id": actual_id,
+            "started_at": state["StartedAt"],
             "matches": not mismatch_reasons,
             "mismatch_reasons": mismatch_reasons,
         }
@@ -1248,10 +1304,10 @@ printf '\nmodel_bytes=%s\n' "$(stat -c %s "$model_path")"
     def _assert_managed_container_contract(
         self,
         runtime_contract: GemmaRuntimeContract,
-    ) -> None:
+    ) -> dict[str, Any]:
         state = self._inspect_managed_container_state(runtime_contract)
         if state["exists"] and state["matches"]:
-            return
+            return state
         raise self._build_setup_error(
             (
                 "Gemma container was created but does not match the prepared runtime contract.\n"
@@ -1259,10 +1315,10 @@ printf '\nmodel_bytes=%s\n' "$(stat -c %s "$model_path")"
             )
         )
 
-    def _start_managed_container(self) -> None:
+    def _start_managed_container(self, container_id: str) -> None:
         try:
             run_docker_command(
-                ["docker", "start", str(_RUNTIME_CONFIG["container_name"])],
+                ["docker", "start", container_id],
                 cancel_checker=self._startup_cancel_checker,
             )
         except RuntimeError as exc:
@@ -1270,94 +1326,77 @@ printf '\nmodel_bytes=%s\n' "$(stat -c %s "$model_path")"
                 f"Failed to start the prepared Gemma container.\n{exc}"
             ) from exc
 
-    def _stop_managed_container(self) -> None:
-        watch_for_late_start = bool(
-            self._managed_start_attempted and not self._managed_active
-        )
-        try:
-            run_docker_command(
-                [
-                    "docker",
-                    "stop",
-                    "--timeout",
-                    str(DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC),
-                    str(_RUNTIME_CONFIG["container_name"]),
-                ],
-                check=False,
-                timeout_sec=DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC + 15.0,
-            )
-        except RuntimeError as exc:
-            raise self._build_setup_error(
-                f"Failed to stop the managed Gemma container.\n{exc}"
-            ) from exc
-
-        deadline = time.monotonic() + (
-            LATE_START_STOP_GRACE_SEC if watch_for_late_start else 0.0
-        )
+    def _stop_managed_container(self) -> bool:
+        watch_for_late_start = self._managed_start_attempted and not self._managed_active
+        deadline = time.monotonic() + LATE_START_STOP_GRACE_SEC if watch_for_late_start else None
+        stopped = False
         while True:
-            running = self._inspect_managed_container_running()
-            if running:
-                try:
-                    run_docker_command(
-                        [
-                            "docker",
-                            "stop",
-                            "--timeout",
-                            str(DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC),
-                            str(_RUNTIME_CONFIG["container_name"]),
-                        ],
-                        timeout_sec=DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC + 15.0,
-                    )
-                except RuntimeError as exc:
-                    raise self._build_setup_error(
-                        f"Failed to stop the managed Gemma container.\n{exc}"
-                    ) from exc
-                running = self._inspect_managed_container_running()
-            if time.monotonic() >= deadline:
-                if running:
+            current = self._inspect_managed_stop_target()
+            expected = self._managed_stop_target
+            if (
+                current is None and expected is not None
+                and self._inspect_managed_stop_target(expected[0]) is not None
+            ):
+                raise self._build_setup_error("The managed Gemma container changed during cleanup.")
+            if current is not None:
+                container_id, started_at, running = current
+                if expected is not None:
+                    expected_id, expected_started_at, waiting_for_start = expected
+                    if container_id != expected_id:
+                        raise self._build_setup_error("The managed Gemma container changed during cleanup.")
+                    if started_at != expected_started_at and not (waiting_for_start and running):
+                        if waiting_for_start:
+                            self._managed_stop_target = (container_id, started_at, False)
+                        raise self._build_setup_error("The managed Gemma container changed during cleanup.")
+                    if waiting_for_start and running and started_at == expected_started_at:
+                        raise self._build_setup_error("The managed Gemma container changed during cleanup.")
+                if running and stopped:
                     raise self._build_setup_error(
                         "Docker reported that the managed Gemma container is still running after stop."
                     )
-                return
+                if running:
+                    self._managed_stop_target = (container_id, started_at, False)
+                    confirmed = self._inspect_managed_stop_target(container_id)
+                    if confirmed != current:
+                        raise self._build_setup_error(
+                            "The managed Gemma container changed during cleanup."
+                        )
+                    try:
+                        run_docker_command(
+                            [
+                                "docker", "stop", "--timeout",
+                                str(DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC),
+                                container_id,
+                            ],
+                            timeout_sec=DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC + 15.0,
+                        )
+                    except (OSError, RuntimeError) as exc:
+                        raise self._build_setup_error(
+                            "Failed to stop the managed Gemma container."
+                        ) from exc
+                    stopped = True
+                    if watch_for_late_start:
+                        deadline = time.monotonic() + LATE_START_STOP_GRACE_SEC
+                    continue
+                elif watch_for_late_start and expected is None:
+                    # 늦은 기동은 같은 컨테이너의 첫 실행만 정리한다.
+                    self._managed_stop_target = (container_id, started_at, True)
+            if deadline is None or time.monotonic() >= deadline:
+                return stopped
             time.sleep(LATE_START_STOP_POLL_SEC)
 
-    def _inspect_managed_container_running(self) -> bool:
-        try:
-            inspection = run_docker_command(
-                [
-                    "docker",
-                    "inspect",
-                    "--format",
-                    "{{.State.Running}}",
-                    str(_RUNTIME_CONFIG["container_name"]),
-                ],
-                check=False,
-                timeout_sec=15.0,
-            )
-        except RuntimeError as exc:
-            raise self._build_setup_error(
-                f"Failed to verify the managed Gemma container state.\n{exc}"
-            ) from exc
-        state = (inspection.stdout or "").strip().lower()
-        if inspection.returncode == 0 and state == "true":
-            return True
-        if inspection.returncode == 0 and state == "false":
-            return False
-        detail = (
-            (inspection.stderr or "") + "\n" + (inspection.stdout or "")
-        ).strip()
-        normalized_detail = detail.lower()
-        if inspection.returncode != 0 and (
-            "no such object" in normalized_detail
-            or "no such container" in normalized_detail
-        ):
-            return False
-        if inspection.returncode == 0:
-            detail = f"Unexpected docker inspect state: {state or '<empty>'}"
-        raise self._build_setup_error(
-            "Docker could not verify whether the managed Gemma container stopped."
-            + (f"\n{detail}" if detail else "")
+    def _inspect_managed_stop_target(
+        self,
+        container_id: str | None = None,
+    ) -> tuple[str, str, bool] | None:
+        state = self._inspect_managed_container_state(
+            self._active_contract, container_id=container_id, for_cleanup=True,
         )
+        if not state["exists"]:
+            return None
+        if not state["matches"]:
+            raise self._build_setup_error("The managed Gemma container does not match the active contract.")
+        return state["container_id"], state["started_at"], state["running"]
 
     def _wait_for_any_probe(
         self,
