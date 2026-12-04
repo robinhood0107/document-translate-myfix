@@ -1302,7 +1302,11 @@ class LocalLlamaRouterManagerBoundaryTests(unittest.TestCase):
             manager,
             "_router_runtime_spec",
             return_value=spotting_spec,
-        ):
+        ), mock.patch.object(
+            manager,
+            "_running_managed_container_names",
+            return_value=[],
+        ) as running_containers:
             manager._ensure_router_engine(
                 "PaddleOCR VL Spotting",
                 _RouterSettingsPage(),
@@ -1318,6 +1322,7 @@ class LocalLlamaRouterManagerBoundaryTests(unittest.TestCase):
             runtime_service="paddleocr_vl",
             cancel_checker=None,
         )
+        running_containers.assert_called_once_with("PaddleOCR VL Spotting")
         coordinator.load.assert_called_once()
 
     def test_custom_gemma_selection_terminally_finishes_a_stale_router_pair(self) -> None:

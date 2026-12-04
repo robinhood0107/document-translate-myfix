@@ -997,13 +997,16 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
         with mock.patch(
             "modules.translation.local_runtime.run_docker_command",
             side_effect=[volume_inspection, probe],
-        ) as run:
+        ) as run, mock.patch(
+            "modules.utils.llama_cpp_runtime.remove_named_container",
+        ) as remove:
             result = manager._probe_model_volume(
                 volume_name=DEFAULT_GEMMA_MODEL_VOLUME,
                 model_name="gemma-test.gguf",
                 image_ref=DEFAULT_GEMMA_LLAMA_CPP_IMAGE,
             )
 
+        remove.assert_called_once_with("comic-translate-gemma-volume-probe")
         self.assertEqual(result, (manifest, "a" * 64, 14_585_439_872))
         command_text = " ".join(run.call_args_list[1].args[0])
         self.assertIn("sha256sum \"$manifest_path\"", command_text)
@@ -1106,7 +1109,9 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
         with mock.patch(
             "modules.translation.local_runtime.run_docker_command",
             side_effect=[volume_inspection, malformed_probe],
-        ), self.assertRaisesRegex(
+        ), mock.patch(
+            "modules.utils.llama_cpp_runtime.remove_named_container",
+        ) as remove, self.assertRaisesRegex(
             LocalServiceSetupError,
             "Unable to parse the prepared Gemma volume probe output",
         ):
@@ -1115,6 +1120,8 @@ class LocalGemmaRuntimeManagerTests(unittest.TestCase):
                 model_name="gemma-test.gguf",
                 image_ref=DEFAULT_GEMMA_LLAMA_CPP_IMAGE,
             )
+
+        remove.assert_called_once_with("comic-translate-gemma-volume-probe")
 
     def test_compose_failure_is_reported_with_requested_image(self) -> None:
         manager = LocalGemmaRuntimeManager()
