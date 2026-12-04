@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Callable, Iterator
@@ -20,6 +20,7 @@ from modules.utils.gpu_handoff import (
 )
 from modules.utils.gpu_metrics import query_router_cuda_handoff_metrics
 from pipeline.runtime_resource_arbiter import (
+    RuntimeCommandToken,
     RuntimeLeaseConflictError,
     RuntimeModelState,
     RuntimeResourceArbiter,
@@ -44,6 +45,7 @@ from .contracts import (
 
 class RouterState(str, Enum):
     IDLE = "idle"
+    PREPARING = "preparing"
     CONTAINER_READY = "container_ready"
     OCR_LOADED = "ocr_loaded"
     GEMMA_LOADED = "gemma_loaded"
@@ -220,13 +222,8 @@ class LocalLlamaRouterCoordinator:
         active_arbiter = arbiter or self._fallback_arbiter
         token = active_arbiter.token(service)
         try:
-            with active_arbiter.model_start(
-                token,
-                cancel_checker=cancel_checker,
-                stale_cleanup=lambda: self._abort_failed_start_locked(),
-            ):
-                with self._command_lock:
-                    contract = self._prepare_locked(spec, cancel_checker=cancel_checker)
+            with self._model_start(active_arbiter, token, cancel_checker=cancel_checker):
+                contract = self._prepare_locked(spec, cancel_checker=cancel_checker)
             with active_arbiter.model_release(service, target_state=RuntimeModelState.STOPPED):
                 pass
             return contract
@@ -269,18 +266,13 @@ class LocalLlamaRouterCoordinator:
                 # again. Do not create a second fallback-Arbiter lease for an
                 # already-loaded Router model.
                 return matching_loaded_contract
-            with active_arbiter.model_start(
-                token,
-                cancel_checker=cancel_checker,
-                stale_cleanup=lambda: self._abort_failed_start_locked(),
-            ):
-                with self._command_lock:
-                    contract = self._prepare_locked(spec, cancel_checker=cancel_checker)
-                    self._load_locked(
-                        contract,
-                        model_alias,
-                        cancel_checker=cancel_checker,
-                    )
+            with self._model_start(active_arbiter, token, cancel_checker=cancel_checker):
+                contract = self._prepare_locked(spec, cancel_checker=cancel_checker)
+                self._load_locked(
+                    contract,
+                    model_alias,
+                    cancel_checker=cancel_checker,
+                )
             return contract
         except RouterAdapterOwnershipError as exc:
             self._mark_release_failed_if_ownership_remains(exc)
@@ -434,6 +426,8 @@ class LocalLlamaRouterCoordinator:
                 cancel_checker=cancel_checker,
                 allow_foreign_owner_teardown=allow_foreign_owner_teardown,
             )
+        if state is RouterState.PREPARING:
+            raise RouterReleaseError("Router preparation is still in progress.")
         if state in {RouterState.OCR_LOADED, RouterState.GEMMA_LOADED, RouterState.DRAINING}:
             raise RouterReleaseError(
                 "Router has an inconsistent loaded-model state without an alias."
@@ -586,28 +580,29 @@ class LocalLlamaRouterCoordinator:
                 cancel_checker=cancel_checker,
             )
         container_baseline = self._gpu_sampler()
-        inspection = self._adapter.prepare(contract, cancel_checker=cancel_checker)
+
+        def register_start() -> None:
+            # Arbiter가 실패 정리를 맡을 수 있게 준비 중인 계약을 먼저 기록한다.
+            with self._state_lock:
+                self._pair = spec.pair
+                self._contract = contract
+                self._state = RouterState.PREPARING
+                self._container_baseline = container_baseline
+                self._failure = ""
+
+        inspection = self._adapter.prepare(
+            contract, on_start=register_start, cancel_checker=cancel_checker,
+        )
         if not inspection.owned_by(contract):
             raise RouterAdapterOwnershipError("Router container ownership changed during prepare.")
-        # Publish enough state for the Arbiter's failed-start cleanup before
-        # running probes that can still fail after Docker has created a
-        # container. Without this, an implicit-autoload contract failure could
-        # orphan a zero-model Router process.
-        with self._state_lock:
-            self._pair = spec.pair
-            self._contract = contract
-            self._state = RouterState.CONTAINER_READY
-            self._loaded_model = None
-            self._accepting_requests = False
-            self._container_baseline = container_baseline
-            self._model_load_baseline = None
-            self._container_generation += 1
-            self._failure = ""
         snapshot = self._adapter.model_snapshot(spec.pair)
         if snapshot.loaded_count != 0 or not snapshot.slots_idle:
             raise RouterSetupError(
                 "Router preparation did not leave zero models and idle slots."
             )
+        with self._state_lock:
+            self._state = RouterState.CONTAINER_READY
+            self._container_generation += 1
         # Do not send an unloaded inference request here. Router's explicit
         # no-autoload configuration is fingerprinted above; the live rejection
         # probe belongs to isolated validation because it mutates router-side
@@ -1004,15 +999,44 @@ class LocalLlamaRouterCoordinator:
             self._last_release_evidence = evidence
             self._clear_container_locked()
 
-    def _abort_failed_start_locked(self) -> None:
-        """Best-effort stale cleanup called while the Arbiter still owns startup."""
+    @contextmanager
+    def _model_start(
+        self,
+        arbiter: RuntimeResourceArbiter,
+        token: RuntimeCommandToken,
+        *,
+        cancel_checker: Callable[[], bool] | None,
+    ) -> Iterator[None]:
+        failed_in_body = False
+        with ExitStack() as locks:
+            with arbiter.model_start(
+                token,
+                cancel_checker=cancel_checker,
+                stale_cleanup=lambda: self._abort_failed_start_locked(cancelled=not failed_in_body),
+            ):
+                # Arbiter 뒤에 잠그고 실패 정리가 끝날 때까지 유지한다.
+                locks.enter_context(self._command_lock)
+                try:
+                    yield
+                except BaseException:
+                    failed_in_body = True
+                    raise
+
+    def _abort_failed_start_locked(self, *, cancelled: bool) -> None:
+        """Settle failed startup while the Arbiter still owns its lease."""
 
         with self._command_lock:
             with self._state_lock:
+                if self._state is RouterState.RELEASE_FAILED:
+                    return
                 contract = self._contract
-                if contract is not None:
+                if contract is None:
+                    return
+                if self._state is not RouterState.PREPARING:
                     self._state = RouterState.DRAINING
-                    self._accepting_requests = False
+                self._accepting_requests = False
+            try:
+                with self._state_lock:
                     deadline = time.monotonic() + self._SLOT_DRAIN_TIMEOUT_SEC
                     while self._active_requests > 0:
                         remaining = deadline - time.monotonic()
@@ -1021,16 +1045,17 @@ class LocalLlamaRouterCoordinator:
                                 "Router active inference requests did not drain during failed-start cleanup."
                             )
                         self._request_condition.wait(timeout=min(0.25, remaining))
-            if contract is None:
-                return
-            try:
                 self._force_stop_container_locked(
                     contract,
                     cancel_checker=None,
                 )
             except BaseException as exc:
                 self._mark_release_failed(exc)
-                raise
+                # 본문 실패는 Arbiter가 원인으로 연결한다. 완료 직후 취소는 여기서 보존한다.
+                cause = OperationCancelledError("Router startup was cancelled.") if cancelled else exc
+                failure = RouterReleaseError(f"Router failed-start cleanup failed: {exc}")
+                failure._cleanup_error = exc
+                raise failure from cause
 
     def _wait_for_router_slots_idle(self, pair: RouterPair) -> None:
         deadline = time.monotonic() + self._SLOT_DRAIN_TIMEOUT_SEC
