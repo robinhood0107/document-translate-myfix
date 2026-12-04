@@ -391,9 +391,14 @@ class PrefetchRuntimeContractTests(unittest.TestCase):
         ), mock.patch(
             "modules.translation.local_runtime.run_docker_command",
             return_value=SimpleNamespace(returncode=1, stdout="", stderr="nope"),
-        ):
+        ), mock.patch(
+            "modules.utils.llama_cpp_runtime.remove_named_container",
+        ) as remove:
             result = manager.prefetch_model_into_page_cache(object())
 
+        self.assertEqual(
+            remove.call_args_list, [mock.call(GEMMA_PAGE_CACHE_PREFETCH_CONTAINER)] * 2
+        )
         self.assertFalse(result["performed"])
         self.assertEqual(result["reason"], "docker-failed")
 
