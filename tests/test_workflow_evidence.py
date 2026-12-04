@@ -193,7 +193,6 @@ class WorkflowEvidenceTests(unittest.TestCase):
             cwd=root,
             env=environment,
             capture_output=True,
-            text=True,
             check=False,
         )
         self.assertEqual(isolated_help.returncode, 0, isolated_help.stderr)

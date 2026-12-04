@@ -34,11 +34,13 @@ Claude-compatible tooling과 gstack을 위한 호환·routing 표면이다. 둘�
 - CI는 `main`, `develop`, `benchmarking/lab` push와 이 세 branch를 base로 하는 PR에서 실행한다. 필수 job 결과는 허용 목록으로 정제한 JSON/Markdown, job summary, sanitized artifact로 남기고, report guard가 생성·검증 실패를 실패 상태로 반영한다. 전체 워크플로 취소·강제 종료는 완료가 아니며 GitHub native 상태를 따른다.
 - 기본 managed validation run은 시작·종료 event journal과 JSON/Markdown report를 private artifact harness로 기록한다. 종결 상태만 완료 검증을 통과하며 `running`은 거부한다. 새 manifest는 schema 2이고 기존 schema 1 완료 manifest는 다시 쓰지 않고 읽는다.
 
-## 1-1. Codex 제품 코드 서브에이전트 운영
+## 1-1. Orca 조정과 실행 책임
 
-현재 Codex 조정 agent가 Sol 계열 모델이면 Sol이 작업 owner로 남아 조사, 진행 조율, 독립 검증, 전체 감사, 사용자 소통, 최종 보고를 맡는다. 제품 source code와 구현 테스트의 작성·수정, 실행은 `gpt-6-luna` 모델, `max` 또는 `ultra` reasoning effort의 서브에이전트에게 맡긴다. Sol은 결과 코드·diff·실행 근거 전체를 독립적으로 감사하고 최종 보고를 책임진다.
-
-장기 실행은 근거를 줄이지 않고 토큰을 아낀다. job들은 하나의 detached chain 스크립트로 묶고, 스크립트가 job마다 실행·사후 감사·GPU 해제 증명·attempt ledger 기록을 처리하며 첫 실패에서 멈춘다. 완료 알림을 한 번만 기다리고 폴링·로그 tail을 하지 않으며, 원문 로그 대신 ledger/summary JSON을 읽는다. 유료·모델 실행 전에는 핀·readiness·입력·감사 연결의 모델 없는 dry 감사를 통과시킨다. 단계마다 짧은 지시로 새 구현 서브에이전트를 연다. 학습·후속 작업 부재는 chain 시작마다 300초 이상 간격으로 두 번 관측하고, 각 job은 그 대기 없이 소유권·컨테이너·GPU 상태를 다시 확인한다.
+- 조정·제품 코드·테스트·실행은 Sol에 맡긴다. 기준 모델은 `gpt-6.2-sol`이며 고장 복구, 실제 장비 실행, 인수·공개 결정은 `max`, 경계가 확정된 구현과 독립 코드 감사는 `xhigh`, 근거표 정리는 `high`를 사용한다. 합성 화면·렌더 및 비식별 QA 검토는 `gpt-6.1-terra` / `xhigh`에 맡긴다. 필요한 모델을 실행 호스트에서 확인할 수 없으면 해당 배정을 보류한다.
+- 조정자가 Run·Task·Dispatch, 같은 Dispatch의 실효 모델·effort·작업 경로, 소스 핀, 승인·읽기 범위, 소유권을 시작 전에 한 번 대조해 인계한다. 환경·모델·소스·권한·소유권이 달라졌을 때 해당 경계만 재검증한다. 같은 checkout의 편집·테스트와 실제 GPU 실행은 단독 소유자가 수행하고, 조정자는 diff와 종료 근거를 독립 검토한다. `worker_done`, 매니페스트 무결성, 기술 인수, 슬롯 반환을 각각 기록한다.
+- 실제 실행은 기존 설치의 정확한 컨테이너·Compose·이미지·읽기 전용 모델 볼륨을 우선 재사용한다. 같은 포트·프로젝트 자원은 하나씩 사용한다. 소유권·핀·readiness·출력 격리 검증 뒤 실제 제품 호출에 생성 입력을 통과시킨다. 원자료는 이 검증과 승인 범위가 확인된 뒤에만 연다.
+- 장기 job은 소유자 한 명의 detached chain으로 묶는다. 한 번의 모델 없는 사전 감사와 300초 이상 간격의 학습·후속 작업 부재 관측 두 번을 수행한다. 각 job은 대기 없이 소유권·컨테이너·GPU를 재확인하고 OCR·번역에 필요한 여유 메모리를 따로 판정한다. 집계 GPU 사용률과 다른 작업의 소유권을 구분하며 제품의 준비 조건을 지킨다. 원인을 확인한 최소 경계만 수정해 재실행하고 통과한 dry와 과거 근거는 해당 핀이 유지될 때 재사용한다.
+- 운영자는 Orca 종료·상태 변경 알림으로 인계받아 원시 로그 대신 허용된 집계를 읽는다. 동일한 보류 사유는 한 번 기록하고 다음 확인 계획 또는 해결에 필요한 근거를 남긴다. 사용자 중지 시 소유 작업만 정리하고 기존 자원과 증거를 보존한다. 세부 인계와 검증 절차는 [저장소 작업과 검증 보고 계약](docs/repo/workflow-reporting-contract-ko.md)을 따른다.
 
 ## 2. 브랜치 모델
 
