@@ -4389,179 +4389,89 @@ class StageBatchedProcessor(BatchProcessor):
         mask_settings = settings_page.get_mask_refiner_settings()
         config = get_config(settings_page)
         checkpoint_store = getattr(self, "_project_checkpoint_store", None)
-        pending: list[tuple[int, StagePageContext, list[Any]]] = []
+        runtime_loaded = False
 
-        for index, ctx in enumerate(pages):
-            self._raise_if_cancelled()
-            self._drain_render_futures(block=False)
-            if ctx.failed_stage:
-                continue
-            try:
-                self._ensure_source_image(ctx)
-            except OperationCancelledError:
-                raise
-            except Exception as exc:
-                reason = str(exc)
-                self._mark_page_failed(
-                    ctx,
-                    index=index,
-                    total_images=total_images,
-                    stage="inpaint",
-                    reason=reason,
-                    detail="" if reason in _SOURCE_IMAGE_FAILURE_REASONS else None,
-                    extra={
-                        **ctx.page_ocr_metrics,
-                        **ctx.page_translation_metrics,
-                    },
-                )
-                continue
-            self._set_current_image(ctx.image_path)
-            self.emit_progress(index, total_images, 3, 10, False, stage_name='inpaint-all')
-            if ctx.no_text_detected:
-                ctx.inpaint_input_img = ctx.image
-                ctx.patches = []
-                ctx.project_inpaint_checkpoint_status = "skipped"
-                if (
-                    checkpoint_store is not None
-                    and ctx.source_decoded_sha256
-                    and ctx.detection_fingerprint
-                ):
-                    ctx.project_translation_fingerprint = (
-                        build_skipped_stage_fingerprint(
-                            stage="translation",
-                            source_sha256=ctx.source_decoded_sha256,
-                            detection_fingerprint=ctx.detection_fingerprint,
-                            reason="no_text_detected",
-                        )
+        def _iter_prepared_pages():
+            for index, ctx in enumerate(pages):
+                inpaint_blocks = protected_blocks = page_state = brush_strokes = None
+                project_hit = zero_mask = automatic_mask = merged_mask = None
+                self._raise_if_cancelled()
+                self._drain_render_futures(block=False)
+                if ctx.failed_stage:
+                    continue
+                try:
+                    self._ensure_source_image(ctx)
+                except OperationCancelledError:
+                    raise
+                except Exception as exc:
+                    reason = str(exc)
+                    self._mark_page_failed(
+                        ctx,
+                        index=index,
+                        total_images=total_images,
+                        stage="inpaint",
+                        reason=reason,
+                        detail="" if reason in _SOURCE_IMAGE_FAILURE_REASONS else None,
+                        extra={
+                            **ctx.page_ocr_metrics,
+                            **ctx.page_translation_metrics,
+                        },
                     )
-                    ctx.project_translation_checkpoint_status = "skipped"
-                    ctx.project_inpaint_fingerprint = (
-                        build_skipped_stage_fingerprint(
-                            stage="inpaint",
-                            source_sha256=ctx.source_decoded_sha256,
-                            detection_fingerprint=ctx.detection_fingerprint,
-                            reason="no_text_detected",
-                        )
-                    )
-                    ctx.project_inpaint_artifact_sha256 = (
-                        decoded_image_sha256(ctx.image)
-                    )
-                self.main_page.image_ctrl.mark_processing_stage(
-                    ctx.image_path,
-                    "inpaint",
-                    "skipped",
-                    reason="no_text_detected",
-                    patch_count=0,
-                )
-                self._emit_benchmark_event(
-                    "inpaint_end",
-                    image_path=ctx.image_path,
-                    image_index=index,
-                    total_images=total_images,
-                    block_count=0,
-                    patch_count=0,
-                    skip_reason="no_text_detected",
-                    project_checkpoint_status="skipped",
-                )
-                # 인페인팅은 건너뛰어도 **출력은 반드시 나가야 한다.** 이 분기가
-                # 렌더 제출 없이 넘어가는 바람에, 텍스트가 없다고 판정된 페이지는
-                # 정상 경로로 파일을 남기지 못했다. 실측 366장에서 15장이 여기로
-                # 빠져 배치 끝 폴백이 대신 저장했고, 실패가 아닌데도 실패 경로로
-                # 처리됐다. 글자가 없으면 렌더할 텍스트가 없을 뿐, 페이지 자체는
-                # 그대로 내보내면 된다.
-                self._submit_or_inline_render(
-                    ctx,
-                    index=index,
-                    total_images=total_images,
-                    export_settings=export_settings,
-                )
-                continue
-            self._emit_benchmark_event(
-                "inpaint_start",
-                image_path=ctx.image_path,
-                image_index=index,
-                total_images=total_images,
-                block_count=len(ctx.blk_list or []),
-            )
-            try:
-                inpaint_blocks, protected_blocks = (
-                    split_inpaint_protected_ocr_blocks(ctx.blk_list)
-                )
-                page_state = self._ensure_page_state(ctx.image_path)
-                brush_strokes = list(
-                    page_state.get("brush_strokes", []) or []
-                )
-
-                if not inpaint_blocks and not brush_strokes:
-                    zero_mask = np.zeros(
-                        ctx.image.shape[:2],
-                        dtype=np.uint8,
-                    )
-                    ctx.inpaint_input_img = np.ascontiguousarray(
-                        ctx.image.copy(),
-                        dtype=np.uint8,
-                    )
-                    ctx.raw_mask = zero_mask.copy()
-                    ctx.mask = zero_mask
-                    protected_reasons = [
-                        str(
-                            getattr(
-                                block,
-                                "_inpaint_protected_reason",
-                                "",
-                            )
-                            or ""
-                        )
-                        for block in protected_blocks
-                    ]
-                    ctx.mask_details = {
-                        "raw_mask": ctx.raw_mask,
-                        "final_mask": ctx.mask,
-                        "processing_action_skipped": True,
-                        "inpaint_protected_block_count": len(
-                            protected_blocks
-                        ),
-                        "inpaint_protected_reasons": protected_reasons,
-                    }
-                    ctx.cleanup_stats = {
-                        "applied": False,
-                        "component_count": 0,
-                        "block_count": 0,
-                        "reason": "no_translate_inpaint_blocks",
-                    }
-                    ctx.inpaint_diagnostics = {
-                        "status": "processing_action_skipped",
-                        "reason": "no_translate_inpaint_blocks",
-                        "inference_call_count": 0,
-                        "cpu_fallback_used": False,
-                    }
+                    continue
+                self._set_current_image(ctx.image_path)
+                self.emit_progress(index, total_images, 3, 10, False, stage_name='inpaint-all')
+                if ctx.no_text_detected:
+                    ctx.inpaint_input_img = ctx.image
+                    ctx.patches = []
                     ctx.project_inpaint_checkpoint_status = "skipped"
                     if (
                         checkpoint_store is not None
                         and ctx.source_decoded_sha256
                         and ctx.detection_fingerprint
                     ):
+                        ctx.project_translation_fingerprint = (
+                            build_skipped_stage_fingerprint(
+                                stage="translation",
+                                source_sha256=ctx.source_decoded_sha256,
+                                detection_fingerprint=ctx.detection_fingerprint,
+                                reason="no_text_detected",
+                            )
+                        )
+                        ctx.project_translation_checkpoint_status = "skipped"
                         ctx.project_inpaint_fingerprint = (
                             build_skipped_stage_fingerprint(
                                 stage="inpaint",
                                 source_sha256=ctx.source_decoded_sha256,
-                                detection_fingerprint=(
-                                    ctx.detection_fingerprint
-                                ),
-                                reason="no_translate_inpaint_blocks",
+                                detection_fingerprint=ctx.detection_fingerprint,
+                                reason="no_text_detected",
                             )
                         )
-                    ctx.project_inpaint_artifact_sha256 = (
-                        decoded_image_sha256(ctx.inpaint_input_img)
+                        ctx.project_inpaint_artifact_sha256 = (
+                            decoded_image_sha256(ctx.image)
+                        )
+                    self.main_page.image_ctrl.mark_processing_stage(
+                        ctx.image_path,
+                        "inpaint",
+                        "skipped",
+                        reason="no_text_detected",
+                        patch_count=0,
                     )
-                    self._finish_inpaint_page(
-                        ctx,
-                        index=index,
+                    self._emit_benchmark_event(
+                        "inpaint_end",
+                        image_path=ctx.image_path,
+                        image_index=index,
                         total_images=total_images,
-                        runtime=runtime,
-                        hd_strategy=hd_strategy,
-                        export_settings=export_settings,
+                        block_count=0,
+                        patch_count=0,
+                        skip_reason="no_text_detected",
+                        project_checkpoint_status="skipped",
                     )
+                    # 인페인팅은 건너뛰어도 **출력은 반드시 나가야 한다.** 이 분기가
+                    # 렌더 제출 없이 넘어가는 바람에, 텍스트가 없다고 판정된 페이지는
+                    # 정상 경로로 파일을 남기지 못했다. 실측 366장에서 15장이 여기로
+                    # 빠져 배치 끝 폴백이 대신 저장했고, 실패가 아닌데도 실패 경로로
+                    # 처리됐다. 글자가 없으면 렌더할 텍스트가 없을 뿐, 페이지 자체는
+                    # 그대로 내보내면 된다.
                     self._submit_or_inline_render(
                         ctx,
                         index=index,
@@ -4569,16 +4479,316 @@ class StageBatchedProcessor(BatchProcessor):
                         export_settings=export_settings,
                     )
                     continue
+                self._emit_benchmark_event(
+                    "inpaint_start",
+                    image_path=ctx.image_path,
+                    image_index=index,
+                    total_images=total_images,
+                    block_count=len(ctx.blk_list or []),
+                )
+                try:
+                    inpaint_blocks, protected_blocks = (
+                        split_inpaint_protected_ocr_blocks(ctx.blk_list)
+                    )
+                    page_state = self._ensure_page_state(ctx.image_path)
+                    brush_strokes = list(
+                        page_state.get("brush_strokes", []) or []
+                    )
 
-                project_hit = None
-                if (
-                    checkpoint_store is not None
-                    and ctx.project_checkpoint_page_key
-                    and ctx.source_decoded_sha256
-                    and ctx.detection_fingerprint
-                    and ctx.project_ocr_fingerprint
+                    if not inpaint_blocks and not brush_strokes:
+                        zero_mask = np.zeros(
+                            ctx.image.shape[:2],
+                            dtype=np.uint8,
+                        )
+                        ctx.inpaint_input_img = np.ascontiguousarray(
+                            ctx.image.copy(),
+                            dtype=np.uint8,
+                        )
+                        ctx.raw_mask = zero_mask.copy()
+                        ctx.mask = zero_mask
+                        protected_reasons = [
+                            str(
+                                getattr(
+                                    block,
+                                    "_inpaint_protected_reason",
+                                    "",
+                                )
+                                or ""
+                            )
+                            for block in protected_blocks
+                        ]
+                        ctx.mask_details = {
+                            "raw_mask": ctx.raw_mask,
+                            "final_mask": ctx.mask,
+                            "processing_action_skipped": True,
+                            "inpaint_protected_block_count": len(
+                                protected_blocks
+                            ),
+                            "inpaint_protected_reasons": protected_reasons,
+                        }
+                        ctx.cleanup_stats = {
+                            "applied": False,
+                            "component_count": 0,
+                            "block_count": 0,
+                            "reason": "no_translate_inpaint_blocks",
+                        }
+                        ctx.inpaint_diagnostics = {
+                            "status": "processing_action_skipped",
+                            "reason": "no_translate_inpaint_blocks",
+                            "inference_call_count": 0,
+                            "cpu_fallback_used": False,
+                        }
+                        ctx.project_inpaint_checkpoint_status = "skipped"
+                        if (
+                            checkpoint_store is not None
+                            and ctx.source_decoded_sha256
+                            and ctx.detection_fingerprint
+                        ):
+                            ctx.project_inpaint_fingerprint = (
+                                build_skipped_stage_fingerprint(
+                                    stage="inpaint",
+                                    source_sha256=ctx.source_decoded_sha256,
+                                    detection_fingerprint=(
+                                        ctx.detection_fingerprint
+                                    ),
+                                    reason="no_translate_inpaint_blocks",
+                                )
+                            )
+                        ctx.project_inpaint_artifact_sha256 = (
+                            decoded_image_sha256(ctx.inpaint_input_img)
+                        )
+                        self._finish_inpaint_page(
+                            ctx,
+                            index=index,
+                            total_images=total_images,
+                            runtime=runtime,
+                            hd_strategy=hd_strategy,
+                            export_settings=export_settings,
+                        )
+                        self._submit_or_inline_render(
+                            ctx,
+                            index=index,
+                            total_images=total_images,
+                            export_settings=export_settings,
+                        )
+                        continue
+
+                    project_hit = None
+                    if (
+                        checkpoint_store is not None
+                        and ctx.project_checkpoint_page_key
+                        and ctx.source_decoded_sha256
+                        and ctx.detection_fingerprint
+                        and ctx.project_ocr_fingerprint
+                    ):
+                        try:
+                            ctx.project_inpaint_identity = self._with_run_settings_identity(
+                                build_inpaint_identity(
+                                    source_sha256=ctx.source_decoded_sha256,
+                                    detection_fingerprint=ctx.detection_fingerprint,
+                                    ocr_fingerprint=ctx.project_ocr_fingerprint,
+                                    blocks=inpaint_blocks,
+                                    brush_strokes=brush_strokes,
+                                    runtime=runtime,
+                                    model_identity=model_identity,
+                                    hd_strategy=hd_strategy_settings,
+                                    mask_settings=mask_settings,
+                                ),
+                                "inpaint",
+                            )
+                            ctx.project_inpaint_fingerprint = (
+                                build_inpaint_fingerprint(
+                                    ctx.project_inpaint_identity
+                                )
+                            )
+                            project_hit = lookup_inpaint_checkpoint(
+                                checkpoint_store,
+                                page_key=ctx.project_checkpoint_page_key,
+                                fingerprint=ctx.project_inpaint_fingerprint,
+                                identity=ctx.project_inpaint_identity,
+                                source_shape=tuple(
+                                    int(item) for item in ctx.image.shape
+                                ),
+                                current_blocks=ctx.blk_list,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Inpaint checkpoint lookup failed open for %s.",
+                                ctx.image_name,
+                                exc_info=True,
+                            )
+                            ctx.project_inpaint_identity = {}
+                            ctx.project_inpaint_fingerprint = ""
+                            project_hit = None
+                    if project_hit is not None:
+                        restore_inpaint_block_state(
+                            ctx.blk_list,
+                            project_hit.block_states,
+                        )
+                        ctx.inpaint_input_img = project_hit.cleaned_image
+                        ctx.raw_mask = project_hit.raw_mask
+                        ctx.mask = project_hit.final_mask
+                        ctx.mask_details = {
+                            "raw_mask": ctx.raw_mask,
+                            "final_mask": ctx.mask,
+                            "project_checkpoint_restored": True,
+                        }
+                        if protected_blocks:
+                            ctx.mask_details[
+                                "inpaint_protected_block_count"
+                            ] = len(protected_blocks)
+                            ctx.mask_details[
+                                "inpaint_protected_reasons"
+                            ] = [
+                                getattr(
+                                    block,
+                                    "_inpaint_protected_reason",
+                                    "",
+                                )
+                                for block in protected_blocks
+                            ]
+                        ctx.cleanup_stats = project_hit.cleanup_stats
+                        ctx.inpaint_diagnostics = {
+                            "status": "project_checkpoint_hit",
+                            "inference_call_count": 0,
+                            "cpu_fallback_used": False,
+                        }
+                        ctx.project_inpaint_artifact_sha256 = (
+                            project_hit.cleaned_decoded_sha256
+                        )
+                        ctx.project_inpaint_checkpoint_status = "hit"
+                        self._finish_inpaint_page(
+                            ctx,
+                            index=index,
+                            total_images=total_images,
+                            runtime=runtime,
+                            hd_strategy=hd_strategy,
+                            export_settings=export_settings,
+                        )
+                        self._submit_or_inline_render(
+                            ctx,
+                            index=index,
+                            total_images=total_images,
+                            export_settings=export_settings,
+                        )
+                        continue
+
+                    with self._measure_performance(
+                        stage="inpaint",
+                        operation="mask_generation",
+                        workload={
+                            "block_count": len(inpaint_blocks),
+                            "page_pixel_count": int(ctx.image.shape[0])
+                            * int(ctx.image.shape[1]),
+                        },
+                    ):
+                        ctx.mask_details = generate_mask(
+                            ctx.image,
+                            inpaint_blocks,
+                            settings=mask_settings,
+                            return_details=True,
+                            precomputed_mask_details=ctx.precomputed_mask_details,
+                        )
+                    if protected_blocks:
+                        ctx.mask_details["inpaint_protected_block_count"] = len(
+                            protected_blocks
+                        )
+                        ctx.mask_details["inpaint_protected_reasons"] = [
+                            getattr(block, "_inpaint_protected_reason", "")
+                            for block in protected_blocks
+                        ]
+                    ctx.mask = np.ascontiguousarray(
+                        ctx.mask_details["final_mask"]
+                    )
+                    ctx.raw_mask = np.ascontiguousarray(
+                        ctx.mask_details["raw_mask"]
+                    )
+                    if brush_strokes:
+                        automatic_mask = np.ascontiguousarray(ctx.mask.copy())
+                        merged_mask = (
+                            self.inpainting._generate_mask_from_saved_strokes(
+                                brush_strokes,
+                                ctx.image,
+                                base_mask=ctx.mask,
+                            )
+                        )
+                        if merged_mask is not None:
+                            ctx.mask = np.ascontiguousarray(
+                                merged_mask,
+                                dtype=np.uint8,
+                            )
+                            ctx.mask_details["final_mask"] = ctx.mask
+                            (
+                                ctx.mask_details["protected_corner_mask"],
+                                released_protected_pixels,
+                            ) = release_protected_mask_for_explicit_additions(
+                                ctx.mask_details.get("protected_corner_mask"),
+                                automatic_mask,
+                                ctx.mask,
+                                ctx.image.shape,
+                            )
+                            ctx.mask_details[
+                                "project_brush_strokes_applied"
+                            ] = True
+                            ctx.mask_details[
+                                "protected_corner_brush_override_pixel_count"
+                            ] = int(released_protected_pixels)
+
+                    ctx.project_inpaint_checkpoint_status = (
+                        "miss" if checkpoint_store is not None else "disabled"
+                    )
+                    automatic_mask = merged_mask = None
+                    protected_blocks = page_state = brush_strokes = None
+                    yield index, ctx, inpaint_blocks
+                    inpaint_blocks = None
+                except _PriorRenderBookkeepingError:
+                    raise
+                except OperationCancelledError:
+                    raise
+                except Exception as exc:
+                    detail = (
+                        f"{type(exc).__name__}: {exc}\n\n"
+                        f"{traceback.format_exc()}"
+                    )
+                    self._mark_page_failed(
+                        ctx,
+                        index=index,
+                        total_images=total_images,
+                        stage="inpaint",
+                        reason=str(exc),
+                        detail=detail,
+                        extra={
+                            **ctx.page_ocr_metrics,
+                            **ctx.page_translation_metrics,
+                        },
+                    )
+
+        for index, ctx, inpaint_blocks in _iter_prepared_pages():
+            if ctx.failed_stage:
+                continue
+            self._raise_if_cancelled()
+            self._drain_render_futures(block=False)
+            if not runtime_loaded:
+                with self._measure_performance(
+                    stage="inpaint",
+                    operation="model_load",
+                    workload={"page_count": 1},
+                    service="inpainter",
                 ):
-                    try:
+                    self._ensure_inpainter()
+                self._sample_performance_resources("inpainter_model_ready")
+                runtime_loaded = True
+                refreshed_model_identity = registered_inpainter_model_identity(
+                    str(runtime.get("key", "") or ""),
+                    str(runtime.get("backend", "") or ""),
+                )
+                if refreshed_model_identity != model_identity:
+                    model_identity = refreshed_model_identity
+                    if ctx.project_inpaint_identity:
+                        page_state = self._ensure_page_state(ctx.image_path)
+                        brush_strokes = list(
+                            page_state.get("brush_strokes", []) or []
+                        )
                         ctx.project_inpaint_identity = self._with_run_settings_identity(
                             build_inpaint_identity(
                                 source_sha256=ctx.source_decoded_sha256,
@@ -4593,220 +4803,12 @@ class StageBatchedProcessor(BatchProcessor):
                             ),
                             "inpaint",
                         )
-                        ctx.project_inpaint_fingerprint = (
-                            build_inpaint_fingerprint(
-                                ctx.project_inpaint_identity
-                            )
-                        )
-                        project_hit = lookup_inpaint_checkpoint(
-                            checkpoint_store,
-                            page_key=ctx.project_checkpoint_page_key,
-                            fingerprint=ctx.project_inpaint_fingerprint,
-                            identity=ctx.project_inpaint_identity,
-                            source_shape=tuple(
-                                int(item) for item in ctx.image.shape
-                            ),
-                            current_blocks=ctx.blk_list,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Inpaint checkpoint lookup failed open for %s.",
-                            ctx.image_name,
-                            exc_info=True,
-                        )
-                        ctx.project_inpaint_identity = {}
-                        ctx.project_inpaint_fingerprint = ""
-                        project_hit = None
-                if project_hit is not None:
-                    restore_inpaint_block_state(
-                        ctx.blk_list,
-                        project_hit.block_states,
-                    )
-                    ctx.inpaint_input_img = project_hit.cleaned_image
-                    ctx.raw_mask = project_hit.raw_mask
-                    ctx.mask = project_hit.final_mask
-                    ctx.mask_details = {
-                        "raw_mask": ctx.raw_mask,
-                        "final_mask": ctx.mask,
-                        "project_checkpoint_restored": True,
-                    }
-                    if protected_blocks:
-                        ctx.mask_details[
-                            "inpaint_protected_block_count"
-                        ] = len(protected_blocks)
-                        ctx.mask_details[
-                            "inpaint_protected_reasons"
-                        ] = [
-                            getattr(
-                                block,
-                                "_inpaint_protected_reason",
-                                "",
-                            )
-                            for block in protected_blocks
-                        ]
-                    ctx.cleanup_stats = project_hit.cleanup_stats
-                    ctx.inpaint_diagnostics = {
-                        "status": "project_checkpoint_hit",
-                        "inference_call_count": 0,
-                        "cpu_fallback_used": False,
-                    }
-                    ctx.project_inpaint_artifact_sha256 = (
-                        project_hit.cleaned_decoded_sha256
-                    )
-                    ctx.project_inpaint_checkpoint_status = "hit"
-                    self._finish_inpaint_page(
-                        ctx,
-                        index=index,
-                        total_images=total_images,
-                        runtime=runtime,
-                        hd_strategy=hd_strategy,
-                        export_settings=export_settings,
-                    )
-                    self._submit_or_inline_render(
-                        ctx,
-                        index=index,
-                        total_images=total_images,
-                        export_settings=export_settings,
-                    )
-                    continue
-
-                with self._measure_performance(
-                    stage="inpaint",
-                    operation="mask_generation",
-                    workload={
-                        "block_count": len(inpaint_blocks),
-                        "page_pixel_count": int(ctx.image.shape[0])
-                        * int(ctx.image.shape[1]),
-                    },
-                ):
-                    ctx.mask_details = generate_mask(
-                        ctx.image,
-                        inpaint_blocks,
-                        settings=mask_settings,
-                        return_details=True,
-                        precomputed_mask_details=ctx.precomputed_mask_details,
-                    )
-                if protected_blocks:
-                    ctx.mask_details["inpaint_protected_block_count"] = len(
-                        protected_blocks
-                    )
-                    ctx.mask_details["inpaint_protected_reasons"] = [
-                        getattr(block, "_inpaint_protected_reason", "")
-                        for block in protected_blocks
-                    ]
-                ctx.mask = np.ascontiguousarray(
-                    ctx.mask_details["final_mask"]
-                )
-                ctx.raw_mask = np.ascontiguousarray(
-                    ctx.mask_details["raw_mask"]
-                )
-                if brush_strokes:
-                    automatic_mask = np.ascontiguousarray(ctx.mask.copy())
-                    merged_mask = (
-                        self.inpainting._generate_mask_from_saved_strokes(
-                            brush_strokes,
-                            ctx.image,
-                            base_mask=ctx.mask,
-                        )
-                    )
-                    if merged_mask is not None:
-                        ctx.mask = np.ascontiguousarray(
-                            merged_mask,
-                            dtype=np.uint8,
-                        )
-                        ctx.mask_details["final_mask"] = ctx.mask
-                        (
-                            ctx.mask_details["protected_corner_mask"],
-                            released_protected_pixels,
-                        ) = release_protected_mask_for_explicit_additions(
-                            ctx.mask_details.get("protected_corner_mask"),
-                            automatic_mask,
-                            ctx.mask,
-                            ctx.image.shape,
-                        )
-                        ctx.mask_details[
-                            "project_brush_strokes_applied"
-                        ] = True
-                        ctx.mask_details[
-                            "protected_corner_brush_override_pixel_count"
-                        ] = int(released_protected_pixels)
-
-                ctx.project_inpaint_checkpoint_status = (
-                    "miss" if checkpoint_store is not None else "disabled"
-                )
-                pending.append((index, ctx, inpaint_blocks))
-            except _PriorRenderBookkeepingError:
-                raise
-            except OperationCancelledError:
-                raise
-            except Exception as exc:
-                detail = (
-                    f"{type(exc).__name__}: {exc}\n\n"
-                    f"{traceback.format_exc()}"
-                )
-                self._mark_page_failed(
-                    ctx,
-                    index=index,
-                    total_images=total_images,
-                    stage="inpaint",
-                    reason=str(exc),
-                    detail=detail,
-                    extra={
-                        **ctx.page_ocr_metrics,
-                        **ctx.page_translation_metrics,
-                    },
-                )
-
-        runtime_loaded = False
-        if pending:
-            self._raise_if_cancelled()
-            self._drain_render_futures(block=False)
-            with self._measure_performance(
-                stage="inpaint",
-                operation="model_load",
-                workload={"page_count": len(pending)},
-                service="inpainter",
-            ):
-                self._ensure_inpainter()
-            self._sample_performance_resources("inpainter_model_ready")
-            runtime_loaded = True
-            refreshed_model_identity = registered_inpainter_model_identity(
-                str(runtime.get("key", "") or ""),
-                str(runtime.get("backend", "") or ""),
-            )
-            if refreshed_model_identity != model_identity:
-                model_identity = refreshed_model_identity
-                for _index, ctx, inpaint_blocks in pending:
-                    if not ctx.project_inpaint_identity:
-                        continue
-                    page_state = self._ensure_page_state(ctx.image_path)
-                    ctx.project_inpaint_identity = self._with_run_settings_identity(
-                        build_inpaint_identity(
-                            source_sha256=ctx.source_decoded_sha256,
-                            detection_fingerprint=ctx.detection_fingerprint,
-                            ocr_fingerprint=ctx.project_ocr_fingerprint,
-                            blocks=inpaint_blocks,
-                            brush_strokes=list(
-                                page_state.get("brush_strokes", []) or []
-                            ),
-                            runtime=runtime,
-                            model_identity=model_identity,
-                            hd_strategy=hd_strategy_settings,
-                            mask_settings=mask_settings,
-                        ),
-                        "inpaint",
-                    )
-                    ctx.project_inpaint_fingerprint = (
-                        build_inpaint_fingerprint(
+                        ctx.project_inpaint_fingerprint = build_inpaint_fingerprint(
                             ctx.project_inpaint_identity
                         )
-                    )
-
-        for index, ctx, inpaint_blocks in pending:
-            if ctx.failed_stage:
-                continue
-            self._raise_if_cancelled()
-            self._drain_render_futures(block=False)
+                        page_state = brush_strokes = None
+                self._raise_if_cancelled()
+                self._drain_render_futures(block=False)
             try:
                 with self._measure_performance(
                     stage="inpaint",
@@ -4976,6 +4978,8 @@ class StageBatchedProcessor(BatchProcessor):
                         **ctx.page_translation_metrics,
                     },
                 )
+            cleanup = routing_evidence = None
+            inpaint_blocks = page_state = brush_strokes = None
         return runtime_loaded
 
     def _release_gemma_before_inpainter(self) -> None:
