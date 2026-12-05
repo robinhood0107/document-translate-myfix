@@ -711,6 +711,34 @@ class SettingsToolsRuntimeTests(unittest.TestCase):
             },
         )
 
+    def test_paddleocr_managed_loopback_aliases_use_the_compose_endpoint(self) -> None:
+        page = self._make_page()
+        managed_url = "http://127.0.0.1:18000/v1/chat/completions"
+        for host in ("127.0.0.1", "localhost", "[::1]", "[0:0:0:0:0:0:0:1]"):
+            url = f"http://{host}:18000/v1/chat/completions"
+            with self.subTest(url=url):
+                page.ui.paddleocr_vl_server_url_input.setText(url)
+                self.assertEqual(page.get_paddleocr_vl_settings(migrate=False)["server_url"], managed_url)
+
+        for url in (
+            "http://[::1]:18001/v1/chat/completions",
+            "http://[::1]:18000/layout-parsing",
+            "http://[::1]:18000/v1/chat/completions/",
+            "http://[::1]:18000/v1/chat/completions?custom=1",
+            "http://user@localhost:18000/v1/chat/completions",
+            "https://localhost:18000/v1/chat/completions",
+            "http://[::2]:18000/v1/chat/completions",
+        ):
+            with self.subTest(url=url):
+                page.ui.paddleocr_vl_server_url_input.setText(url)
+                self.assertEqual(page.get_paddleocr_vl_settings(migrate=False)["server_url"], url)
+
+        page.ui.paddleocr_vl_server_url_input.setText("http://[::1]:18000/v1/chat/completions")
+        page.save_settings()
+        reloaded = self._make_page()
+        reloaded.load_settings()
+        self.assertEqual(reloaded.ui.paddleocr_vl_server_url_input.text(), managed_url)
+
     def test_paddleocr_persistent_cache_settings_are_saved_and_reloaded(self) -> None:
         page = self._make_page()
         page.load_settings()

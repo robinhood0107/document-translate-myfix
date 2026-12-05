@@ -11,6 +11,8 @@
 `paddleocr-llamacpp`은 OpenAI 호환 API로
 `PaddleOCR-VL-1.6-0.9B` GGUF와 vision projector를 실행합니다. 관리형
 endpoint는 `http://127.0.0.1:18000/v1/chat/completions`입니다.
+같은 포트와 경로에 `localhost` 또는 IPv6 루프백 주소를 지정해도 앱은
+Compose가 게시하는 기본 IPv4 주소를 사용합니다.
 
 ## 최초 모델 준비
 

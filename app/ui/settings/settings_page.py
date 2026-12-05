@@ -3,6 +3,7 @@ import os
 import shutil
 import json
 from dataclasses import asdict, is_dataclass
+from ipaddress import IPv6Address
 from typing import Mapping
 
 from PySide6 import QtWidgets
@@ -142,6 +143,28 @@ PADDLE_SERVER_URL_KEY = "paddleocr_vl/server_url"
 PADDLE_LEGACY_RELAY_SERVER_URL = (
     "http://127.0.0.1:28118/layout-parsing"
 )
+
+
+def _normalize_paddle_crop_url(value: str) -> str:
+    url = value.strip()
+    default_url = PaddleOCRVLPage.DEFAULT_SERVER_URL
+    if not url:
+        return default_url
+    suffix = default_url.removeprefix("http://127.0.0.1")
+    if not url.startswith("http://") or not url.endswith(suffix):
+        return url
+    host = url[len("http://"):-len(suffix)]
+    if host.lower() == "localhost":
+        return default_url
+    if host.startswith("[") and host.endswith("]"):
+        try:
+            if IPv6Address(host[1:-1]) == IPv6Address("::1"):
+                return default_url
+        except ValueError:
+            pass
+    return url
+
+
 TEXT_RENDERING_COLOR_KEY = "text_rendering/color"
 TEXT_RENDERING_OUTLINE_COLOR_KEY = "text_rendering/outline_color"
 # 설정 페이지에 존재하지 않는 위젯(`color_button`/`outline_color_button`)을 읽던 버그가
@@ -1162,9 +1185,9 @@ class SettingsPage(QtWidgets.QWidget):
         if migrate:
             persisted_settings = QSettings("ComicLabs", "ComicTranslate")
             migrate_paddle_crop_direct_transport(persisted_settings)
-        server_url = self.ui.paddleocr_vl_server_url_input.text().strip()
-        if not server_url:
-            server_url = self.ui.paddleocr_vl_page.DEFAULT_SERVER_URL
+        server_url = _normalize_paddle_crop_url(
+            self.ui.paddleocr_vl_server_url_input.text()
+        )
 
         return {
             "server_url": server_url,
@@ -2096,11 +2119,11 @@ class SettingsPage(QtWidgets.QWidget):
 
         settings.beginGroup("paddleocr_vl")
         self.ui.paddleocr_vl_server_url_input.setText(
-            settings.value(
+            _normalize_paddle_crop_url(settings.value(
                 "server_url",
                 self.ui.paddleocr_vl_page.DEFAULT_SERVER_URL,
                 type=str,
-            )
+            ))
         )
         self.ui.paddleocr_vl_prettify_checkbox.setChecked(
             settings.value("prettify_markdown", False, type=bool)
