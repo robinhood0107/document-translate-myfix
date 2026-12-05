@@ -711,6 +711,34 @@ class SettingsToolsRuntimeTests(unittest.TestCase):
             },
         )
 
+    def test_paddleocr_managed_loopback_aliases_use_the_compose_endpoint(self) -> None:
+        page = self._make_page()
+        managed_url = "http://127.0.0.1:18000/v1/chat/completions"
+        for host in ("127.0.0.1", "localhost", "[::1]", "[0:0:0:0:0:0:0:1]"):
+            url = f"http://{host}:18000/v1/chat/completions"
+            with self.subTest(url=url):
+                page.ui.paddleocr_vl_server_url_input.setText(url)
+                self.assertEqual(page.get_paddleocr_vl_settings(migrate=False)["server_url"], managed_url)
+
+        for url in (
+            "http://[::1]:18001/v1/chat/completions",
+            "http://[::1]:18000/layout-parsing",
+            "http://[::1]:18000/v1/chat/completions/",
+            "http://[::1]:18000/v1/chat/completions?custom=1",
+            "http://user@localhost:18000/v1/chat/completions",
+            "https://localhost:18000/v1/chat/completions",
+            "http://[::2]:18000/v1/chat/completions",
+        ):
+            with self.subTest(url=url):
+                page.ui.paddleocr_vl_server_url_input.setText(url)
+                self.assertEqual(page.get_paddleocr_vl_settings(migrate=False)["server_url"], url)
+
+        page.ui.paddleocr_vl_server_url_input.setText("http://[::1]:18000/v1/chat/completions")
+        page.save_settings()
+        reloaded = self._make_page()
+        reloaded.load_settings()
+        self.assertEqual(reloaded.ui.paddleocr_vl_server_url_input.text(), managed_url)
+
     def test_paddleocr_persistent_cache_settings_are_saved_and_reloaded(self) -> None:
         page = self._make_page()
         page.load_settings()
@@ -727,6 +755,27 @@ class SettingsToolsRuntimeTests(unittest.TestCase):
         reloaded_settings = reloaded.get_paddleocr_vl_settings()
         self.assertFalse(reloaded_settings["persistent_cache_enabled"])
         self.assertEqual(reloaded_settings["persistent_cache_limit"], 72_000)
+
+    def test_other_managed_endpoints_use_the_compose_loopback(self) -> None:
+        page = self._make_page()
+        gemma_url = page.ui.credential_widgets["Custom Local Server(Gemma)_api_url"]
+        cases = (
+            (page.ui.paddleocr_vl_spotting_server_url_input, page.get_paddleocr_vl_spotting_settings, "server_url"),
+            (page.ui.hunyuan_ocr_server_url_input, page.get_hunyuan_ocr_settings, "server_url"),
+            (page.ui.mangalmm_ocr_server_url_input, page.get_mangalmm_ocr_settings, "server_url"),
+            (gemma_url, lambda: page.get_credentials("Custom Local Server(Gemma)"), "api_url"),
+        )
+        page.load_settings()
+        for widget, getter, field in cases:
+            default_url = getter()[field]
+            self.assertIn("127.0.0.1", default_url)
+            for host in ("localhost", "[::1]", "[0:0:0:0:0:0:0:1]"):
+                with self.subTest(default_url=default_url, host=host):
+                    alias = default_url.replace("127.0.0.1", host)
+                    widget.setText(alias)
+                    self.assertEqual(getter()[field], default_url)
+                    widget.setText(f"{alias}?custom=1")
+                    self.assertEqual(getter()[field], f"{alias}?custom=1")
 
     def test_spotting_settings_are_separate_from_crop_ocr_settings(
         self,

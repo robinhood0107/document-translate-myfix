@@ -3,6 +3,7 @@ import os
 import shutil
 import json
 from dataclasses import asdict, is_dataclass
+from ipaddress import IPv6Address
 from typing import Mapping
 
 from PySide6 import QtWidgets
@@ -142,6 +143,25 @@ PADDLE_SERVER_URL_KEY = "paddleocr_vl/server_url"
 PADDLE_LEGACY_RELAY_SERVER_URL = (
     "http://127.0.0.1:28118/layout-parsing"
 )
+
+
+def _normalize_managed_endpoint(value: str, default_url: str) -> str:
+    url = value.strip()
+    suffix = default_url.removeprefix("http://127.0.0.1")
+    if not url.startswith("http://") or not url.endswith(suffix):
+        return url
+    host = url[len("http://"):-len(suffix)]
+    if host.lower() == "localhost":
+        return default_url
+    if host.startswith("[") and host.endswith("]"):
+        try:
+            if IPv6Address(host[1:-1]) == IPv6Address("::1"):
+                return default_url
+        except ValueError:
+            pass
+    return url
+
+
 TEXT_RENDERING_COLOR_KEY = "text_rendering/color"
 TEXT_RENDERING_OUTLINE_COLOR_KEY = "text_rendering/outline_color"
 # 설정 페이지에 존재하지 않는 위젯(`color_button`/`outline_color_button`)을 읽던 버그가
@@ -1162,9 +1182,10 @@ class SettingsPage(QtWidgets.QWidget):
         if migrate:
             persisted_settings = QSettings("ComicLabs", "ComicTranslate")
             migrate_paddle_crop_direct_transport(persisted_settings)
-        server_url = self.ui.paddleocr_vl_server_url_input.text().strip()
-        if not server_url:
-            server_url = self.ui.paddleocr_vl_page.DEFAULT_SERVER_URL
+        default_url = PaddleOCRVLPage.DEFAULT_SERVER_URL
+        server_url = _normalize_managed_endpoint(
+            self.ui.paddleocr_vl_server_url_input.text(), default_url
+        ) or default_url
 
         return {
             "server_url": server_url,
@@ -1186,11 +1207,10 @@ class SettingsPage(QtWidgets.QWidget):
         }
 
     def get_paddleocr_vl_spotting_settings(self):
-        server_url = (
-            self.ui.paddleocr_vl_spotting_server_url_input.text().strip()
-        )
-        if not server_url:
-            server_url = PaddleOCRVLSpottingPage.DEFAULT_SERVER_URL
+        default_url = PaddleOCRVLSpottingPage.DEFAULT_SERVER_URL
+        server_url = _normalize_managed_endpoint(
+            self.ui.paddleocr_vl_spotting_server_url_input.text(), default_url
+        ) or default_url
         return {
             "server_url": server_url,
             "max_completion_tokens": int(
@@ -1226,9 +1246,10 @@ class SettingsPage(QtWidgets.QWidget):
         }
 
     def get_hunyuan_ocr_settings(self):
-        server_url = self.ui.hunyuan_ocr_server_url_input.text().strip()
-        if not server_url:
-            server_url = self.ui.hunyuan_ocr_page.DEFAULT_SERVER_URL
+        default_url = HunyuanOCRPage.DEFAULT_SERVER_URL
+        server_url = _normalize_managed_endpoint(
+            self.ui.hunyuan_ocr_server_url_input.text(), default_url
+        ) or default_url
 
         return {
             "server_url": server_url,
@@ -1239,9 +1260,10 @@ class SettingsPage(QtWidgets.QWidget):
         }
 
     def get_mangalmm_ocr_settings(self):
-        server_url = self.ui.mangalmm_ocr_server_url_input.text().strip()
-        if not server_url:
-            server_url = self.ui.mangalmm_ocr_page.DEFAULT_SERVER_URL
+        default_url = MangaLMMOCRPage.DEFAULT_SERVER_URL
+        server_url = _normalize_managed_endpoint(
+            self.ui.mangalmm_ocr_server_url_input.text(), default_url
+        ) or default_url
 
         return {
             "server_url": server_url,
@@ -1739,6 +1761,10 @@ class SettingsPage(QtWidgets.QWidget):
             creds = {"save_key": save_keys}
             for field in self.CREDENTIAL_FIELDS.get(normalized, ("api_key",)):
                 creds[field] = _text_or_none(f"{normalized}_{field}")
+            if normalized == "Custom Local Server(Gemma)" and creds.get("api_url"):
+                creds["api_url"] = _normalize_managed_endpoint(
+                    creds["api_url"], GemmaLocalServerPage.DEFAULT_ENDPOINT_URL
+                )
             return creds
 
         return {service_name: self.get_credentials(service_name) for service_name in self.ui.credential_services}
@@ -2096,10 +2122,9 @@ class SettingsPage(QtWidgets.QWidget):
 
         settings.beginGroup("paddleocr_vl")
         self.ui.paddleocr_vl_server_url_input.setText(
-            settings.value(
-                "server_url",
-                self.ui.paddleocr_vl_page.DEFAULT_SERVER_URL,
-                type=str,
+            _normalize_managed_endpoint(
+                settings.value("server_url", PaddleOCRVLPage.DEFAULT_SERVER_URL, type=str),
+                PaddleOCRVLPage.DEFAULT_SERVER_URL,
             )
         )
         self.ui.paddleocr_vl_prettify_checkbox.setChecked(
