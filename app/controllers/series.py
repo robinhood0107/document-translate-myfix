@@ -357,12 +357,20 @@ class SeriesController(QtCore.QObject):
         failed_item_id = str(queue_runtime.get("failed_item_id") or "").strip() or None
         if failed_item_id and self._find_item(failed_item_id) is None:
             failed_item_id = None
+        active_item_id = str(queue_runtime.get("active_item_id") or "").strip() or None
+        if active_item_id:
+            active_item = self._find_item(active_item_id)
+            if active_item is None or str(active_item.get("status") or "").lower() != "pending":
+                active_item_id = None
+        if active_item_id in pending_ids:
+            pending_ids.remove(active_item_id)
+            pending_ids.insert(0, active_item_id)
         self.series_manifest = update_series_queue_runtime(
             self.series_file,
             queue_state="paused",
             pause_requested=False,
             pending_item_ids=pending_ids,
-            active_item_id=None,
+            active_item_id=active_item_id,
             failed_item_ids=queue_runtime.get("failed_item_ids") or [],
             skipped_item_ids=queue_runtime.get("skipped_item_ids") or [],
             failed_item_id=failed_item_id,
@@ -1832,6 +1840,10 @@ class SeriesController(QtCore.QObject):
             for item_id in pending_series_item_ids(self.series_items)
             if str(item_id or "").strip()
         ]
+        active_item_id = str(queue_runtime.get("active_item_id") or "").strip()
+        if active_item_id and active_item_id in pending_ids:
+            pending_ids.remove(active_item_id)
+            pending_ids.insert(0, active_item_id)
         completed_ids = list(queue_runtime.get("completed_item_ids") or [])
         failed_ids = list(queue_runtime.get("failed_item_ids") or [])
         skipped_ids = list(queue_runtime.get("skipped_item_ids") or [])
@@ -1924,8 +1936,15 @@ class SeriesController(QtCore.QObject):
         failed: bool,
         was_paused: bool = False,
         retry_allowed: bool = True,
+        series_item_id: str | None = None,
     ) -> None:
-        if not self.is_child_project_active():
+        if (
+            not self.is_child_project_active()
+            or (
+                series_item_id is not None
+                and str(self.active_child_item_id or "") != str(series_item_id)
+            )
+        ):
             return
 
         try:
@@ -1939,6 +1958,49 @@ class SeriesController(QtCore.QObject):
                 "written back to the series project yet.",
                 exc_info=True,
             )
+            if self._queue_active:
+                current_item_id = str(self.active_child_item_id or "")
+                if current_item_id:
+                    try:
+                        self.series_items = update_series_item_status(
+                            self.series_file,
+                            series_item_id=current_item_id,
+                            status="pending",
+                        )
+                        loaded = load_series_project(self.series_file)
+                        self.series_manifest = dict(loaded["manifest"])
+                        self.series_items = list(loaded["items"])
+                    except Exception:
+                        for item in self.series_items:
+                            if str(item.get("series_item_id") or "") == current_item_id:
+                                item["status"] = "pending"
+                        logger.warning(
+                            "Could not persist the pending status after child sync failed.",
+                            exc_info=True,
+                        )
+                pending_ids = pending_series_item_ids(self.series_items)
+                if current_item_id and current_item_id in pending_ids:
+                    pending_ids.remove(current_item_id)
+                    pending_ids.insert(0, current_item_id)
+                self._queue_active = False
+                self._pause_requested = False
+                self.main.pipeline_status_panel.set_series_queue_pause_visible(
+                    False,
+                    pause_requested=False,
+                )
+                try:
+                    self._update_queue_runtime(
+                        queue_state="paused",
+                        pause_requested=False,
+                        pending_item_ids=pending_ids,
+                        active_item_id=current_item_id or None,
+                    )
+                    self._apply_workspace_state()
+                except Exception:
+                    logger.warning(
+                        "Could not persist the paused series queue after child sync failed.",
+                        exc_info=True,
+                    )
             self._warn_child_sync_failed(self.active_child_temp_dir)
             return
 
@@ -1960,6 +2022,9 @@ class SeriesController(QtCore.QObject):
                 self.series_manifest = dict(loaded["manifest"])
                 self.series_items = list(loaded["items"])
             pending_ids = pending_series_item_ids(self.series_items)
+            if current_item_id and current_item_id in pending_ids:
+                pending_ids.remove(current_item_id)
+                pending_ids.insert(0, current_item_id)
             self._queue_pending_ids = list(pending_ids)
             self._queue_active = False
             self._pause_requested = False
@@ -1968,7 +2033,7 @@ class SeriesController(QtCore.QObject):
                 queue_state="paused",
                 pause_requested=False,
                 pending_item_ids=list(self._queue_pending_ids),
-                active_item_id=None,
+                active_item_id=current_item_id or None,
                 failed_item_ids=list(self._queue_failed_ids),
                 skipped_item_ids=list(self._queue_skipped_ids),
                 failed_item_id=queue_runtime.get("failed_item_id"),
@@ -1979,7 +2044,6 @@ class SeriesController(QtCore.QObject):
                 last_run_summary=queue_runtime.get("last_run_summary") or {},
             )
             self._apply_workspace_state()
-            QtCore.QTimer.singleShot(0, self.main, lambda: self._show_board(push_history=False))
             return
 
         if was_cancelled:
@@ -2029,7 +2093,13 @@ class SeriesController(QtCore.QObject):
                     last_run_finished_at=None,
                     last_run_summary=queue_runtime.get("last_run_summary") or {},
                 )
-                QtCore.QTimer.singleShot(0, self.main, self._start_batch_for_active_child)
+                QtCore.QTimer.singleShot(
+                    0,
+                    self.main,
+                    lambda: self._start_batch_for_active_child(
+                        expected_item_id=current_item_id
+                    ),
+                )
                 return
 
             self.series_items = update_series_item_status(
@@ -2278,15 +2348,33 @@ class SeriesController(QtCore.QObject):
             last_run_finished_at=None,
             last_run_summary=queue_runtime.get("last_run_summary") or {},
         )
-        self._open_item(
-            next_item_id,
-            push_history=False,
-            after_loaded=self._start_batch_for_active_child,
-            draft_guard_passed=True,
-        )
+        if (
+            self.is_child_project_active()
+            and str(self.active_child_item_id or "") == next_item_id
+        ):
+            self._start_batch_for_active_child(expected_item_id=next_item_id)
+        else:
+            self._open_item(
+                next_item_id,
+                push_history=False,
+                after_loaded=lambda: self._start_batch_for_active_child(
+                    expected_item_id=next_item_id
+                ),
+                draft_guard_passed=True,
+            )
 
-    def _start_batch_for_active_child(self) -> None:
-        if not self.is_child_project_active():
+    def _start_batch_for_active_child(
+        self,
+        *,
+        expected_item_id: str | None = None,
+    ) -> None:
+        if (
+            not self.is_child_project_active()
+            or (
+                expected_item_id is not None
+                and str(self.active_child_item_id or "") != expected_item_id
+            )
+        ):
             return
         self._apply_series_globals_to_main()
         source_label = self.main.reverse_lang_mapping.get(

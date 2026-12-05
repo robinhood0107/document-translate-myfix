@@ -227,6 +227,8 @@ class SeriesControllerBusyTests(unittest.TestCase):
             controller._queue_skipped_ids = []
             controller._queue_retry_remaining = {"item-1": 1}
             controller.active_child_item_id = "item-1"
+            controller.active_child_project_path = os.path.join(temp_dir, "child.ctpr")
+            controller.active_child_temp_dir = os.path.join(temp_dir, "child-work")
             controller.is_child_project_active = mock.Mock(return_value=True)
             controller.sync_active_child_to_series = mock.Mock()
             controller._apply_workspace_state = mock.Mock()
@@ -243,10 +245,84 @@ class SeriesControllerBusyTests(unittest.TestCase):
             self.assertEqual(state["items"][0]["status"], "pending")
             self.assertEqual(runtime["queue_state"], "paused")
             self.assertEqual(runtime["pending_item_ids"], ["item-1"])
-            self.assertIsNone(runtime["active_item_id"])
+            self.assertEqual(runtime["active_item_id"], "item-1")
             self.assertFalse(runtime["pause_requested"])
             self.assertFalse(controller._queue_active)
             self.assertFalse(controller._pause_requested)
+            self.assertEqual(controller.active_child_item_id, "item-1")
+            self.assertEqual(controller.active_child_temp_dir, os.path.join(temp_dir, "child-work"))
+            controller._show_board.assert_not_called()
+
+    def test_stale_batch_callback_cannot_sync_a_different_active_child(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller = self._controller(self._series_file(temp_dir, status="running"))
+            controller.active_child_item_id = "item-2"
+            controller.active_child_project_path = "child-2.ctpr"
+            controller.active_child_temp_dir = temp_dir
+            controller.is_child_project_active = mock.Mock(return_value=True)
+            controller.sync_active_child_to_series = mock.Mock()
+
+            controller.on_batch_process_finished(
+                was_cancelled=False,
+                failed=False,
+                series_item_id="item-1",
+            )
+
+            controller.sync_active_child_to_series.assert_not_called()
+
+    def test_resume_reuses_the_paused_child_without_materializing_it_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller = self._controller(self._series_file(temp_dir, status="pending"))
+            controller.active_child_item_id = "item-1"
+            controller.active_child_project_path = os.path.join(temp_dir, "child.ctpr")
+            controller.active_child_temp_dir = os.path.join(temp_dir, "child-work")
+            controller._queue_active = True
+            controller._queue_pending_ids = ["item-1"]
+            controller._queue_completed_ids = []
+            controller._queue_failed_ids = []
+            controller._queue_skipped_ids = []
+            controller._queue_retry_remaining = {}
+            controller._apply_workspace_state = mock.Mock()
+            controller._open_item = mock.Mock()
+            controller._start_batch_for_active_child = mock.Mock()
+
+            with mock.patch("app.controllers.series.QtCore.QTimer.singleShot"):
+                controller._run_next_queue_item()
+
+            controller._open_item.assert_not_called()
+            controller._start_batch_for_active_child.assert_called_once_with(
+                expected_item_id="item-1"
+            )
+            runtime = load_series_project(controller.series_file)["manifest"]["series_queue_runtime"]
+            self.assertEqual(runtime["active_item_id"], "item-1")
+            self.assertEqual(runtime["queue_state"], "running")
+
+    def test_sync_failure_pauses_at_the_active_child_and_preserves_its_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller = self._controller(self._series_file(temp_dir, status="running"))
+            work_dir = os.path.join(temp_dir, "child-work")
+            os.makedirs(work_dir)
+            controller.active_child_item_id = "item-1"
+            controller.active_child_project_path = os.path.join(work_dir, "child.ctpr")
+            controller.active_child_temp_dir = work_dir
+            controller._queue_active = True
+            controller._queue_pending_ids = []
+            controller.is_child_project_active = mock.Mock(return_value=True)
+            controller.sync_active_child_to_series = mock.Mock(side_effect=OSError("busy"))
+            controller._apply_workspace_state = mock.Mock()
+            controller._warn_child_sync_failed = mock.Mock()
+            controller._run_next_queue_item = mock.Mock()
+
+            controller.on_batch_process_finished(was_cancelled=False, failed=False)
+
+            runtime = load_series_project(controller.series_file)["manifest"]["series_queue_runtime"]
+            self.assertEqual(runtime["queue_state"], "paused")
+            self.assertEqual(runtime["active_item_id"], "item-1")
+            self.assertEqual(controller.active_child_temp_dir, work_dir)
+            self.assertTrue(os.path.isdir(work_dir))
+            self.assertFalse(controller._queue_active)
+            controller._run_next_queue_item.assert_not_called()
+            controller._warn_child_sync_failed.assert_called_once_with(work_dir)
 
     def test_unreportable_child_failure_does_not_consume_model_retry(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

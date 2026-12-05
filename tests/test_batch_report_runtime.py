@@ -1761,6 +1761,86 @@ class BatchReportRuntimeTests(unittest.TestCase):
             telemetry_data["stage_details"].get("translate", {}),
         )
 
+    def test_webtoon_decode_retries_host_memory_and_fails_without_skipping(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import numpy as np
+        from modules.utils.image_safety import HostMemorySnapshot, HostMemoryWaitResult
+        from pipeline.webtoon_batch.flow import FlowMixin
+        from pipeline.webtoon_batch.processor import WebtoonBatchProcessor
+
+        vpage = SimpleNamespace(
+            physical_width=8,
+            physical_height=12,
+            virtual_id="example-virtual-page",
+        )
+        successful_record = {
+            "path": "example_source_page.png",
+            "selected_index": 0,
+            "vpage": vpage,
+            "skip_only": False,
+            "image": None,
+        }
+        processor = object.__new__(WebtoonBatchProcessor)
+        processor._emit_benchmark_event = mock.Mock()
+        processor._is_cancelled = mock.Mock(return_value=False)
+        processor._read_virtual_image = mock.Mock(
+            side_effect=[MemoryError("decode pressure"), np.zeros((12, 8, 3), dtype=np.uint8)]
+        )
+        processor._detect_blocks_for_page = mock.Mock(return_value=[])
+        processor._record_webtoon_source_unit_outcomes = mock.Mock()
+
+        with mock.patch(
+            "pipeline.webtoon_batch.flow.gc.collect"
+        ), mock.patch(
+            "pipeline.webtoon_batch.flow.wait_for_host_memory_headroom",
+            return_value=HostMemoryWaitResult(
+                True,
+                2,
+                0.25,
+                HostMemorySnapshot(2_000, 4_000),
+            ),
+        ) as wait:
+            result = FlowMixin._load_virtual_record(
+                processor,
+                successful_record,
+                total_images=1,
+                emit_progress=False,
+            )
+
+        self.assertIs(result, successful_record)
+        self.assertEqual(processor._read_virtual_image.call_count, 2)
+        self.assertEqual(wait.call_args.args[0], int(8 * 12 * 15 / 0.70))
+        self.assertEqual(processor._emit_benchmark_event.call_args.args[0], "decode_memory_retry")
+
+        failed_record = {**successful_record, "image": None, "skip_only": False}
+        processor._emit_benchmark_event.reset_mock()
+        processor._read_virtual_image = mock.Mock(
+            side_effect=[MemoryError("decode pressure"), MemoryError("decode pressure")]
+        )
+        with mock.patch(
+            "pipeline.webtoon_batch.flow.gc.collect"
+        ), mock.patch(
+            "pipeline.webtoon_batch.flow.wait_for_host_memory_headroom",
+            return_value=HostMemoryWaitResult(
+                False,
+                3,
+                30.0,
+                HostMemorySnapshot(100, 4_000),
+            ),
+        ):
+            with self.assertRaises(MemoryError):
+                FlowMixin._load_virtual_record(
+                    processor,
+                    failed_record,
+                    total_images=1,
+                    emit_progress=False,
+                )
+
+        self.assertFalse(failed_record["skip_only"])
+        self.assertEqual(processor._emit_benchmark_event.call_args.args[0], "page_failed")
+
     def test_webtoon_lookahead_source_units_survive_cancel_and_mid_exception(self) -> None:
         from types import SimpleNamespace
         from unittest import mock
@@ -1827,11 +1907,13 @@ class BatchReportRuntimeTests(unittest.TestCase):
             )
             processor._detect_blocks_for_page = lambda _image: [next(detections)]
             processor._can_pair_for_seam = lambda _current, _next: False
-            processor._build_extended_ocr_image_for_pair = (
-                lambda current_record, next_record, split_owned_blocks: current_record[
-                    "image"
-                ]
-            )
+            processed_records = []
+
+            def build_ocr_image(current_record, next_record, split_owned_blocks):
+                processed_records.append(current_record)
+                return current_record["image"]
+
+            processor._build_extended_ocr_image_for_pair = build_ocr_image
             processor._run_ocr_on_blocks = mock.Mock()
             processor._inpaint_image_with_blocks = mock.Mock(
                 return_value=(None, None, None, {}, [], {})
@@ -1850,6 +1932,8 @@ class BatchReportRuntimeTests(unittest.TestCase):
             processor._finalize_physical_page = mock.Mock()
 
             processor.webtoon_batch_process(paths)
+            self.assertIsNone(processed_records[0]["image"])
+            self.assertEqual(processed_records[0]["detected_blocks"], [])
             cancelled_rows_by_path = {
                 call.args[0]: {row["source_unit_id"]: row for row in call.args[1]}
                 for call in registered.call_args_list
