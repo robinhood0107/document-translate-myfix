@@ -31,6 +31,7 @@ from .contracts import (
     ROUTER_PAIR_LABEL,
     ROUTER_PROJECT_NAME,
     ROUTER_PROJECT_LABEL,
+    ROUTER_SERVICE_LABEL,
     ROUTER_SERVICE_NAME,
     RouterPair,
     RouterPairKind,
@@ -76,13 +77,13 @@ class RouterContainerInspection:
     configured_ports: Mapping[str, Any] | None = None
 
     def owned_by_router(self) -> bool:
+        pair = self.labels.get(ROUTER_PAIR_LABEL, "")
         return bool(
             str(self.labels.get(ROUTER_OWNER_LABEL, "")) == ROUTER_OWNER_VALUE
-            and str(self.labels.get(ROUTER_PROJECT_LABEL, ""))
-            == ROUTER_PROJECT_NAME
-            # 허용 pair label을 pair 열거형에서 파생시켜, 새 pair의 컨테이너가
-            # 외부 컨테이너로 잘못 읽히지 않게 한다.
-            and str(self.labels.get(ROUTER_PAIR_LABEL, "")) in _ROUTER_PAIR_LABEL_VALUES
+            and pair in _ROUTER_PAIR_LABEL_VALUES
+            and self.labels.get(ROUTER_SERVICE_LABEL) == ROUTER_SERVICE_NAME
+            and self.labels.get(ROUTER_PROJECT_LABEL)
+            in {ROUTER_PROJECT_NAME, RouterPairKind(pair).compose_project}
         )
 
     def owned_by(self, contract: RouterRuntimeContract) -> bool:
@@ -255,8 +256,10 @@ class DockerRouterCommandAdapter:
             fingerprint="<computed>",
             preset_sha256=preset_sha256,
         )
+        project = self._compose_project(pair, self._inspect_container(pair.container_name))
         provisional_config = self._resolved_compose_config(
             pair,
+            project=project,
             environment=provisional_env,
             cancel_checker=cancel_checker,
         )
@@ -290,6 +293,7 @@ class DockerRouterCommandAdapter:
         effective_env = router_environment(contract)
         resolved_actual = self._resolved_compose_config(
             pair,
+            project=project,
             environment=effective_env,
             cancel_checker=cancel_checker,
         )
@@ -315,10 +319,7 @@ class DockerRouterCommandAdapter:
         self._prepare_fingerprint = None
         self._reuse_container_id = None
         previous = self._inspect_container(contract.pair.container_name)
-        if previous.exists and not previous.owned_by_router():
-            raise RouterAdapterOwnershipError(
-                f"Router name is held by a foreign container: {previous.name}."
-            )
+        self._assert_project_selection(contract, previous, cancel_checker=cancel_checker)
 
         reuse_stopped = self._can_reuse_stopped_container(previous, contract)
 
@@ -339,13 +340,18 @@ class DockerRouterCommandAdapter:
             )
         else:
             environment = router_environment(contract)
+            current = self._inspect_container(contract.pair.container_name)
+            if current.container_id != previous.container_id:
+                raise RouterAdapterOwnershipError("Router target changed before Compose startup.")
+            self._assert_project_selection(contract, current, cancel_checker=cancel_checker)
             self._raise_if_cancelled(cancel_checker, "before Router Compose startup")
             on_start()
             self._pre_start_container_id = previous.container_id
             self._prepare_fingerprint = contract.fingerprint
             self._run_compose(
                 contract.pair,
-                ("up", "-d", "--force-recreate", "--pull", "never"),
+                ("up", "-d", "--no-deps", "--force-recreate", "--pull", "never", ROUTER_SERVICE_NAME),
+                project=contract.compose_project,
                 environment=environment,
                 cancel_checker=cancel_checker,
             )
@@ -361,6 +367,42 @@ class DockerRouterCommandAdapter:
             inspection = self._inspect_prepared_container(contract)
             self._assert_container_contract(inspection, contract)
         return inspection
+
+    @staticmethod
+    def _compose_project(pair: RouterPair, inspection: RouterContainerInspection) -> str:
+        if not inspection.exists:
+            return pair.kind.compose_project
+        if (
+            inspection.name != pair.container_name
+            or not inspection.owned_by_router()
+            or inspection.labels.get(ROUTER_PAIR_LABEL) != pair.kind.value
+        ):
+            raise RouterAdapterOwnershipError("Router name is held by a different Compose target.")
+        return inspection.labels[ROUTER_PROJECT_LABEL]
+
+    def _assert_project_selection(
+        self,
+        contract: RouterRuntimeContract,
+        inspection: RouterContainerInspection,
+        *,
+        cancel_checker: Callable[[], bool] | None,
+    ) -> None:
+        project = contract.compose_project
+        if self._compose_project(contract.pair, inspection) != project:
+            raise RouterAdapterOwnershipError("Router Compose project changed before startup.")
+        # Compose가 기존의 다른 객체를 함께 바꾸지 못하도록 프로젝트의 전체 ID를 확인한다.
+        result = run_docker_command(
+            [
+                "docker", "ps", "--all", "--no-trunc",
+                "--filter", f"label={ROUTER_PROJECT_LABEL}={project}", "--format", "{{.ID}}",
+            ],
+            check=False,
+            cancel_checker=cancel_checker,
+        )
+        ids = (result.stdout or "").split()
+        expected = [inspection.container_id] if inspection.exists else []
+        if result.returncode != 0 or ids != expected or any(_CONTAINER_ID.fullmatch(i) is None for i in ids):
+            raise RouterAdapterOwnershipError("Router Compose project contains an unexpected object.")
 
     def _can_reuse_stopped_container(
         self, inspection: RouterContainerInspection, contract: RouterRuntimeContract,
@@ -624,6 +666,7 @@ class DockerRouterCommandAdapter:
             cancel_checker=cancel_checker,
             on_stop_failure=on_stop_failure,
             require_pair_stopped=require_pair_stopped,
+            protect_legacy_peers=True,
         )
 
     def stop_owned_pair_ports(
@@ -635,6 +678,7 @@ class DockerRouterCommandAdapter:
         require_ports_free: bool = True,
         on_stop_failure: Callable[[RouterContainerInspection], None] | None = None,
         require_pair_stopped: bool = False,
+        protect_legacy_peers: bool = False,
     ) -> tuple[str, ...]:
         """Router pair의 호스트 포트를 비우되 Router 소유 컨테이너만 정지한다.
 
@@ -656,6 +700,12 @@ class DockerRouterCommandAdapter:
         target = occupants.get(pair.container_name)
         if require_pair_stopped and target is not None and target.running:
             raise RouterAdapterOwnershipError("Stopped Router changed during port cleanup.")
+        if protect_legacy_peers and any(
+            item.running and item.name != pair.container_name
+            and item.labels.get(ROUTER_PROJECT_LABEL) == ROUTER_PROJECT_NAME
+            for item in occupants.values()
+        ):
+            raise RouterAdapterOwnershipError("A legacy Compose peer holds a Router port.")
         for inspection in occupants.values():
             if not inspection.running:
                 # An exited container does not own a host port. Compose can
@@ -1131,13 +1181,14 @@ class DockerRouterCommandAdapter:
         self,
         pair: RouterPair,
         *,
+        project: str,
         environment: Mapping[str, str],
         cancel_checker: Callable[[], bool] | None,
     ) -> Mapping[str, Any]:
         command = [
             *self._resolve_compose_command(cancel_checker=cancel_checker),
             "--project-name",
-            ROUTER_PROJECT_NAME,
+            project,
             "-f",
             str(pair.compose_file),
             "config",
@@ -1158,8 +1209,8 @@ class DockerRouterCommandAdapter:
             payload = json.loads(completed.stdout or "{}")
         except json.JSONDecodeError as exc:
             raise RouterAdapterError("Docker Compose did not return JSON configuration.") from exc
-        if not isinstance(payload, Mapping):
-            raise RouterAdapterError("Docker Compose returned an invalid configuration object.")
+        if not isinstance(payload, Mapping) or payload.get("name") != project:
+            raise RouterAdapterError("Docker Compose configuration did not match the expected project.")
         return copy.deepcopy(payload)
 
     def _run_compose(
@@ -1167,13 +1218,14 @@ class DockerRouterCommandAdapter:
         pair: RouterPair,
         args: Sequence[str],
         *,
+        project: str,
         environment: Mapping[str, str],
         cancel_checker: Callable[[], bool] | None,
     ) -> None:
         command = [
             *self._resolve_compose_command(cancel_checker=cancel_checker),
             "--project-name",
-            ROUTER_PROJECT_NAME,
+            project,
             "-f",
             str(pair.compose_file),
             *args,
@@ -1284,6 +1336,8 @@ class DockerRouterCommandAdapter:
 
         pair = spec.pair
         service = cls._service_config(config)
+        if set(config["services"]) != {ROUTER_SERVICE_NAME} or service.get("container_name") != pair.container_name:
+            raise RouterAdapterError("Router Compose must select only the exact named service.")
         labels = service.get("labels")
         if not isinstance(labels, Mapping) or (
             str(labels.get(ROUTER_OWNER_LABEL, "")) != ROUTER_OWNER_VALUE
