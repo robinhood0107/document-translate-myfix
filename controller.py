@@ -1655,9 +1655,21 @@ class ComicTranslate(ComicTranslateUI):
             event.pop("preview_path", None)
             preview_path = ""
         if preview_path:
-            self._last_runtime_preview_path = preview_path
-            self._last_runtime_preview_kind = preview_kind
-            self._last_runtime_preview_page_index = page_index
+            if (
+                preview_kind == "source_fallback"
+                and preview_path == self._last_runtime_preview_path
+                and preview_kind == self._last_runtime_preview_kind
+                and page_index == self._last_runtime_preview_page_index
+            ):
+                event.pop("preview_path", None)
+            else:
+                self._last_runtime_preview_path = preview_path
+                self._last_runtime_preview_kind = preview_kind
+                self._last_runtime_preview_page_index = page_index
+        elif event.get("clear_preview") and "preview_path" in event:
+            self._last_runtime_preview_path = ""
+            self._last_runtime_preview_kind = ""
+            self._last_runtime_preview_page_index = None
         self._follow_runtime_page(event)
         self._ensure_automatic_progress_dialog().update_event(event)
         self._log_runtime_progress(event)

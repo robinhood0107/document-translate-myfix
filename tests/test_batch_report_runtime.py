@@ -50,6 +50,101 @@ class BatchReportRuntimeTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
+    def test_runtime_progress_reuses_the_same_preview_without_skipping_events(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from controller import ComicTranslate
+
+        class _Tracker:
+            def enrich(self, payload):
+                return dict(payload)
+
+        panel = SimpleNamespace(update_event=mock.Mock())
+        controller = SimpleNamespace(
+            _is_shutting_down=False,
+            _batch_cancel_requested=False,
+            _automatic_progress_tracker=_Tracker(),
+            _last_runtime_preview_path="",
+            _last_runtime_preview_kind="",
+            _last_runtime_preview_page_index=None,
+            _follow_runtime_page=mock.Mock(),
+            _ensure_automatic_progress_dialog=lambda: panel,
+            _log_runtime_progress=mock.Mock(),
+        )
+        base_event = {
+            "phase": "pipeline",
+            "service": "batch",
+            "status": "running",
+            "step_key": "detection",
+            "stage_name": "detection",
+            "page_index": 0,
+            "page_total": 2,
+            "image_name": "page-001.png",
+            "preview_path": "example_source_chapter/page-001.png",
+            "preview_kind": "source_fallback",
+        }
+
+        ComicTranslate.on_runtime_progress_update(controller, base_event)
+        ComicTranslate.on_runtime_progress_update(
+            controller,
+            {**base_event, "step_key": "ocr", "stage_name": "ocr", "message": "OCR"},
+        )
+        ComicTranslate.on_runtime_progress_update(
+            controller,
+            {**base_event, "page_index": 1, "image_name": "page-002.png"},
+        )
+        ComicTranslate.on_runtime_progress_update(
+            controller,
+            {
+                **base_event,
+                "page_index": 1,
+                "preview_path": "",
+                "clear_preview": True,
+            },
+        )
+        ComicTranslate.on_runtime_progress_update(
+            controller,
+            {
+                **base_event,
+                "page_index": 1,
+                "image_name": "page-002.png",
+                "message": "latest progress",
+            },
+        )
+        for status, step_key in (
+            ("completed", "page_done"),
+            ("cancelled", "done"),
+            ("failed", "failure"),
+        ):
+            ComicTranslate.on_runtime_progress_update(
+                controller,
+                {
+                    **base_event,
+                    "page_index": 1,
+                    "status": status,
+                    "step_key": step_key,
+                    "message": f"{step_key} event",
+                },
+            )
+
+        events = [call.args[0] for call in panel.update_event.call_args_list]
+        self.assertEqual(len(events), 8)
+        self.assertIn("preview_path", events[0])
+        self.assertNotIn("preview_path", events[1])
+        self.assertIn("preview_path", events[2])
+        self.assertEqual(events[3]["preview_path"], "")
+        self.assertIn("preview_path", events[4])
+        self.assertEqual(events[1]["message"], "OCR")
+        self.assertEqual(events[4]["message"], "latest progress")
+        self.assertEqual(
+            [(event["status"], event["step_key"]) for event in events[-3:]],
+            [("completed", "page_done"), ("cancelled", "done"), ("failed", "failure")],
+        )
+        controller._follow_runtime_page.assert_has_calls(
+            [mock.call(event) for event in events]
+        )
+        self.assertEqual(controller._log_runtime_progress.call_count, 8)
+
     def test_project_dirty_can_skip_render_dirty_without_changing_default(self) -> None:
         from types import SimpleNamespace
         from unittest import mock
