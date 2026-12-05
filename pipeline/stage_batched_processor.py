@@ -2590,12 +2590,14 @@ class StageBatchedProcessor(BatchProcessor):
             max(0, int(getattr(job, "buffer_bytes", 0) or 0))
             for job in pending
         )
+        reserved_bytes = required_bytes + render_owner_bytes
         self._host_memory_admission_count = int(
             getattr(self, "_host_memory_admission_count", 0)
         ) + 1
-        self._host_memory_estimated_peak_bytes = int(
-            getattr(self, "_host_memory_estimated_peak_bytes", 0)
-        ) + required_bytes
+        self._host_memory_estimated_peak_bytes = max(
+            int(getattr(self, "_host_memory_estimated_peak_bytes", 0)),
+            reserved_bytes,
+        )
         self._host_memory_render_owner_count_peak = max(
             int(getattr(self, "_host_memory_render_owner_count_peak", 0)),
             len(pending),
@@ -2610,7 +2612,7 @@ class StageBatchedProcessor(BatchProcessor):
         ) + 1
         assessment = classify_memory_pressure(
             snapshot,
-            required_bytes + render_owner_bytes,
+            reserved_bytes,
         )
         if assessment.pressure == "insufficient" and pending:
             self._drain_render_futures(block=True)

@@ -66,6 +66,7 @@ class StageMemoryAdmissionTests(unittest.TestCase):
             (
                 HostMemorySnapshot(1_000_000, 16_000_000, 1_000_000, 16_000_000),
                 HostMemorySnapshot(10_000_000, 16_000_000, 10_000_000, 16_000_000),
+                HostMemorySnapshot(10_000_000, 16_000_000, 10_000_000, 16_000_000),
             )
         )
 
@@ -74,13 +75,23 @@ class StageMemoryAdmissionTests(unittest.TestCase):
             side_effect=lambda: next(snapshots),
         ):
             processor._admit_source_image(_page())
+            processor._admit_source_image(_page())
 
         processor._drain_render_futures.assert_called_once_with(block=True)
         processor._wait_for_page_headroom.assert_not_called()
-        self.assertEqual(processor._host_memory_admission_count, 1)
-        self.assertEqual(processor._host_memory_admission_probe_count, 2)
+        self.assertEqual(processor._host_memory_admission_count, 2)
+        self.assertEqual(processor._host_memory_admission_probe_count, 3)
         self.assertEqual(processor._host_memory_render_owner_count_peak, 1)
         self.assertEqual(processor._host_memory_render_owner_bytes_considered, 2_000_000)
+        required_bytes = processor._source_page_peak_bytes(_page())
+        self.assertEqual(
+            processor._host_memory_estimated_peak_bytes,
+            required_bytes + 2_000_000,
+        )
+        self.assertNotEqual(
+            processor._host_memory_estimated_peak_bytes,
+            2 * required_bytes,
+        )
 
     def test_host_allocation_failure_releases_and_retries_the_same_unit_once(self) -> None:
         processor = _processor()
