@@ -32,6 +32,7 @@ from modules.translation.local_runtime import (  # noqa: E402
     _volume_model_size_bytes,
 )
 from modules.utils.exceptions import OperationCancelledError  # noqa: E402
+from modules.utils.image_safety import HostMemorySnapshot  # noqa: E402
 from pipeline.stage_batched_processor import StageBatchedProcessor  # noqa: E402
 
 
@@ -293,6 +294,14 @@ class GemmaNamedContainerCleanupTests(unittest.TestCase):
                 ), mock.patch(
                     "modules.translation.local_runtime._volume_model_size_bytes",
                     return_value=100,
+                ), mock.patch(
+                    "modules.translation.local_runtime.host_memory_snapshot",
+                    return_value=HostMemorySnapshot(
+                        8 * 1024**3,
+                        16 * 1024**3,
+                        32 * 1024**3,
+                        48 * 1024**3,
+                    ),
                 ):
                     result, created = self._run_with_fake_container(
                         lambda: manager.prefetch_model_into_page_cache(
@@ -389,6 +398,14 @@ class PrefetchRuntimeContractTests(unittest.TestCase):
             "modules.translation.local_runtime._volume_model_size_bytes",
             return_value=14_585_439_872,
         ), mock.patch(
+            "modules.translation.local_runtime.host_memory_snapshot",
+            return_value=HostMemorySnapshot(
+                8 * 1024**3,
+                16 * 1024**3,
+                32 * 1024**3,
+                48 * 1024**3,
+            ),
+        ), mock.patch(
             "modules.translation.local_runtime.run_docker_command",
             return_value=SimpleNamespace(returncode=1, stdout="", stderr="nope"),
         ), mock.patch(
@@ -419,6 +436,14 @@ class PrefetchRuntimeContractTests(unittest.TestCase):
             "modules.translation.local_runtime._volume_model_size_bytes",
             return_value=14_585_439_872,
         ), mock.patch(
+            "modules.translation.local_runtime.host_memory_snapshot",
+            return_value=HostMemorySnapshot(
+                8 * 1024**3,
+                16 * 1024**3,
+                32 * 1024**3,
+                48 * 1024**3,
+            ),
+        ), mock.patch(
             "modules.translation.local_runtime.run_docker_command",
         ) as docker:
             result = manager.prefetch_model_into_page_cache(object())
@@ -426,6 +451,83 @@ class PrefetchRuntimeContractTests(unittest.TestCase):
         self.assertFalse(result["performed"])
         self.assertEqual(result["reason"], "insufficient-memory")
         docker.assert_not_called()
+
+    def test_reclaimable_cache_prefetch_uses_wsl_and_commit_headroom(self) -> None:
+        manager = object.__new__(LocalGemmaRuntimeManager)
+        manager._lock = __import__("threading").RLock()
+        manager.router_credentials = staticmethod(
+            lambda _page: ("http://127.0.0.1:18080/v1", "gemma-4-26B-IQ4_NL.gguf")
+        )
+        manager._configured_volume_name = lambda: "comic-translate-gemma-models-v2"
+
+        with mock.patch(
+            "modules.translation.local_runtime._available_page_cache_bytes",
+            return_value=16 * 1024**3,
+        ), mock.patch(
+            "modules.translation.local_runtime._volume_model_size_bytes",
+            return_value=13 * 1024**3,
+        ), mock.patch(
+            "modules.translation.local_runtime.host_memory_snapshot",
+            return_value=HostMemorySnapshot(
+                physical_available_bytes=12 * 1024**3,
+                physical_total_bytes=64 * 1024**3,
+                commit_available_bytes=20 * 1024**3,
+                commit_limit_bytes=64 * 1024**3,
+            ),
+        ), mock.patch(
+            "modules.translation.local_runtime.run_docker_command",
+            return_value=SimpleNamespace(returncode=0, stdout="", stderr=""),
+        ), mock.patch(
+            "modules.utils.llama_cpp_runtime.remove_named_container",
+        ):
+            result = manager.prefetch_model_into_page_cache(object())
+
+        self.assertTrue(result["performed"])
+        self.assertEqual(result["host_physical_available_bytes"], 12 * 1024**3)
+        self.assertEqual(result["host_commit_available_bytes"], 20 * 1024**3)
+
+    def test_prefetch_aborts_when_host_pressure_turns_critical(self) -> None:
+        manager = object.__new__(LocalGemmaRuntimeManager)
+        manager._lock = __import__("threading").RLock()
+        manager.router_credentials = staticmethod(
+            lambda _page: ("http://127.0.0.1:18080/v1", "gemma-4-26B-IQ4_NL.gguf")
+        )
+        manager._configured_volume_name = lambda: "comic-translate-gemma-models-v2"
+        snapshots = iter(
+            (
+                HostMemorySnapshot(12 * 1024**3, 64 * 1024**3, 20 * 1024**3, 64 * 1024**3),
+                HostMemorySnapshot(512 * 1024**2, 64 * 1024**3, 20 * 1024**3, 64 * 1024**3),
+            )
+        )
+
+        def stop_when_cancelled(_command, **kwargs):
+            if kwargs["cancel_checker"]():
+                raise OperationCancelledError("memory pressure")
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        with mock.patch(
+            "modules.translation.local_runtime._available_page_cache_bytes",
+            return_value=16 * 1024**3,
+        ), mock.patch(
+            "modules.translation.local_runtime._volume_model_size_bytes",
+            return_value=13 * 1024**3,
+        ), mock.patch(
+            "modules.translation.local_runtime.host_memory_snapshot",
+            side_effect=lambda: next(snapshots),
+        ), mock.patch(
+            "modules.translation.local_runtime.time.monotonic",
+            side_effect=(0.0, 2.0),
+        ), mock.patch(
+            "modules.translation.local_runtime.run_docker_command",
+            side_effect=stop_when_cancelled,
+        ), mock.patch(
+            "modules.utils.llama_cpp_runtime.remove_named_container",
+        ):
+            result = manager.prefetch_model_into_page_cache(object())
+
+        self.assertFalse(result["performed"])
+        self.assertEqual(result["reason"], "host-physical-pressure")
+        self.assertEqual(result["host_memory_sample_count"], 2)
 
 
 class DeadPrewarmHookIsGoneTests(unittest.TestCase):

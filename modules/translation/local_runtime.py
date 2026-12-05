@@ -59,6 +59,10 @@ from modules.utils.llama_cpp_runtime import (
     run_docker_command,
 )
 from modules.utils.windows_installation import active_windows_install_state
+from modules.utils.image_safety import (
+    classify_memory_pressure,
+    host_memory_snapshot,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -515,6 +519,33 @@ class LocalGemmaRuntimeManager:
                 logger.info("Gemma 페이지 캐시 프리페치를 건너뜁니다: %s", exc)
                 return {"performed": False, "reason": "contract-unavailable"}
 
+            if self._is_cancelled(cancel_checker):
+                raise OperationCancelledError("Cancelled before Gemma page-cache prefetch.")
+            host_memory = host_memory_snapshot()
+            host_floor = max(1024**3, int(host_memory.physical_total_bytes * 0.10))
+            host_pressure = classify_memory_pressure(host_memory, host_floor)
+            host_memory_sample_count = 1
+            if host_pressure.pressure == "insufficient":
+                reason = f"host-{host_pressure.limiting_resource}-pressure"
+                logger.info("Gemma 페이지 캐시 프리페치를 건너뜁니다: %s", reason)
+                return {
+                    "performed": False,
+                    "reason": reason,
+                    "host_physical_available_bytes": host_memory.physical_available_bytes,
+                    "host_commit_available_bytes": host_memory.commit_available_bytes,
+                    "host_required_bytes": host_floor,
+                    "host_memory_sample_count": host_memory_sample_count,
+                }
+            if os.name == "nt" and host_memory.commit_available_bytes is None:
+                logger.info("Gemma 페이지 캐시 프리페치를 건너뜁니다: Windows commit 여유를 확인할 수 없습니다.")
+                return {
+                    "performed": False,
+                    "reason": "host-commit-unavailable",
+                    "host_physical_available_bytes": host_memory.physical_available_bytes,
+                    "host_commit_available_bytes": None,
+                    "host_memory_sample_count": host_memory_sample_count,
+                }
+
             headroom = _available_page_cache_bytes(cancel_checker=cancel_checker)
             model_bytes = _volume_model_size_bytes(
                 volume_name=volume_name,
@@ -522,7 +553,19 @@ class LocalGemmaRuntimeManager:
                 image_ref=image_ref,
                 cancel_checker=cancel_checker,
             )
-            if model_bytes and headroom and headroom < model_bytes:
+            if not headroom or not model_bytes:
+                reason = "wsl-memory-unavailable" if not headroom else "model-size-unavailable"
+                logger.info("Gemma 페이지 캐시 프리페치를 건너뜁니다: %s", reason)
+                return {
+                    "performed": False,
+                    "reason": reason,
+                    "available_bytes": headroom,
+                    "model_bytes": model_bytes,
+                    "host_physical_available_bytes": host_memory.physical_available_bytes,
+                    "host_commit_available_bytes": host_memory.commit_available_bytes,
+                    "host_memory_sample_count": host_memory_sample_count,
+                }
+            if headroom < model_bytes:
                 # 여유보다 큰 파일을 읽어 캐시를 채우면 다른 단계가 쓰던 캐시를
                 # 밀어낸다. 이득보다 손해가 크다.
                 logger.info(
@@ -535,6 +578,28 @@ class LocalGemmaRuntimeManager:
                     "reason": "insufficient-memory",
                     "available_bytes": headroom,
                     "model_bytes": model_bytes,
+                    "host_physical_available_bytes": host_memory.physical_available_bytes,
+                    "host_commit_available_bytes": host_memory.commit_available_bytes,
+                    "host_memory_sample_count": host_memory_sample_count,
+                }
+            if (
+                os.name == "nt"
+                and host_memory.commit_available_bytes is not None
+                and host_memory.commit_available_bytes < model_bytes
+            ):
+                logger.info(
+                    "Gemma 페이지 캐시 프리페치를 건너뜁니다: Windows commit 여유 %.1f GB < 모델 %.1f GB",
+                    host_memory.commit_available_bytes / 1e9,
+                    model_bytes / 1e9,
+                )
+                return {
+                    "performed": False,
+                    "reason": "insufficient-host-commit",
+                    "available_bytes": headroom,
+                    "model_bytes": model_bytes,
+                    "host_physical_available_bytes": host_memory.physical_available_bytes,
+                    "host_commit_available_bytes": host_memory.commit_available_bytes,
+                    "host_memory_sample_count": host_memory_sample_count,
                 }
 
             from modules.utils.llama_cpp_runtime import remove_named_container
@@ -542,6 +607,34 @@ class LocalGemmaRuntimeManager:
             prefetch_container = GEMMA_PAGE_CACHE_PREFETCH_CONTAINER
             remove_named_container(prefetch_container)
             started_at = time.perf_counter()
+            last_memory_sample_at = time.monotonic()
+            pressure_cancel_reason = ""
+
+            def prefetch_cancel_checker() -> bool:
+                nonlocal host_memory, host_pressure, host_memory_sample_count
+                nonlocal last_memory_sample_at, pressure_cancel_reason
+                if self._is_cancelled(cancel_checker):
+                    return True
+                now = time.monotonic()
+                if now - last_memory_sample_at < 1.0:
+                    return False
+                last_memory_sample_at = now
+                host_memory = host_memory_snapshot()
+                host_memory_sample_count += 1
+                host_pressure = classify_memory_pressure(host_memory, host_floor)
+                if host_pressure.pressure == "insufficient":
+                    pressure_cancel_reason = f"host-{host_pressure.limiting_resource}-pressure"
+                elif os.name == "nt" and (
+                    host_memory.commit_available_bytes is None
+                    or host_memory.commit_available_bytes < model_bytes
+                ):
+                    pressure_cancel_reason = (
+                        "host-commit-unavailable"
+                        if host_memory.commit_available_bytes is None
+                        else "insufficient-host-commit"
+                    )
+                return bool(pressure_cancel_reason)
+
             try:
                 completed = run_docker_command(
                     [
@@ -564,8 +657,24 @@ class LocalGemmaRuntimeManager:
                         'cat "/models/$MODEL_FILE" > /dev/null',
                     ],
                     check=False,
-                    cancel_checker=cancel_checker,
+                    cancel_checker=prefetch_cancel_checker,
                 )
+            except OperationCancelledError:
+                if pressure_cancel_reason and not self._is_cancelled(cancel_checker):
+                    logger.info(
+                        "Gemma 페이지 캐시 프리페치를 중단합니다: %s",
+                        pressure_cancel_reason,
+                    )
+                    return {
+                        "performed": False,
+                        "reason": pressure_cancel_reason,
+                        "available_bytes": headroom,
+                        "model_bytes": model_bytes,
+                        "host_physical_available_bytes": host_memory.physical_available_bytes,
+                        "host_commit_available_bytes": host_memory.commit_available_bytes,
+                        "host_memory_sample_count": host_memory_sample_count,
+                    }
+                raise
             finally:
                 remove_named_container(prefetch_container)
             elapsed_sec = time.perf_counter() - started_at
@@ -579,6 +688,9 @@ class LocalGemmaRuntimeManager:
                     "performed": False,
                     "reason": "docker-failed",
                     "elapsed_sec": elapsed_sec,
+                    "host_physical_available_bytes": host_memory.physical_available_bytes,
+                    "host_commit_available_bytes": host_memory.commit_available_bytes,
+                    "host_memory_sample_count": host_memory_sample_count,
                 }
             logger.info(
                 "Gemma 페이지 캐시 프리페치 완료: %.2f초, %.1f GB",
@@ -589,6 +701,10 @@ class LocalGemmaRuntimeManager:
                 "performed": True,
                 "elapsed_sec": elapsed_sec,
                 "model_bytes": model_bytes,
+                "available_bytes": headroom,
+                "host_physical_available_bytes": host_memory.physical_available_bytes,
+                "host_commit_available_bytes": host_memory.commit_available_bytes,
+                "host_memory_sample_count": host_memory_sample_count,
             }
 
     def _configured_volume_name(self) -> str:
