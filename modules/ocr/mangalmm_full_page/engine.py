@@ -162,10 +162,10 @@ class MangaLMMOCREngine(OCREngine):
         self.last_shadow_regions: list[dict[str, object]] = []
         self.last_merge_split_diagnostics: list[dict[str, object]] = []
         self.last_transport_metadata: dict[str, object] = {}
-        self._inference_lease_factory: Callable[[], AbstractContextManager[None]] = nullcontext
+        self._inference_lease_factory: Callable[[], AbstractContextManager[str | None]] = nullcontext
 
     def set_inference_lease_factory(
-        self, factory: Callable[[], AbstractContextManager[None]] | None
+        self, factory: Callable[[], AbstractContextManager[str | None]] | None
     ) -> None:
         self._inference_lease_factory = factory if factory is not None else nullcontext
 
