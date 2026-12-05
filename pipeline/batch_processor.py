@@ -5,6 +5,7 @@ import json
 import requests
 import logging
 import traceback
+import gc
 import imkit as imk
 import numpy as np
 import time
@@ -105,6 +106,12 @@ from modules.rendering.render import (
     should_use_strict_render_symbols,
 )
 from modules.utils.device import resolve_device
+from modules.utils.image_safety import (
+    ESTIMATED_PEAK_BYTES_PER_PIXEL,
+    classify_memory_error,
+    inspect_image_dimensions,
+    wait_for_host_memory_headroom,
+)
 from app.path_materialization import ensure_path_materialized
 from app.ui.canvas.save_renderer import ImageSaveRenderer
 from app.ui.canvas.text_item import OutlineInfo, OutlineType
@@ -583,10 +590,18 @@ class BatchProcessor:
     ) -> None:
         err_msg = str(error)
         detail = f"{type(error).__name__}: {error}\n\n{traceback.format_exc()}"
+        memory_error_kind = classify_memory_error(error)
         logger.exception("Inpaint processing failed: %s", err_msg)
         self.main_page.image_ctrl.update_processing_summary(
             image_path,
-            {"last_failure_reason": err_msg},
+            {
+                "last_failure_reason": err_msg,
+                **(
+                    {"last_failure_kind": f"{memory_error_kind}-memory"}
+                    if memory_error_kind
+                    else {}
+                ),
+            },
         )
         self.main_page.image_ctrl.mark_processing_stage(
             image_path,
@@ -601,6 +616,7 @@ class BatchProcessor:
             total_images=total_images,
             failed_stage="inpaint",
             reason=err_msg,
+            memory_error_kind=memory_error_kind,
             **(page_ocr_metrics or {}),
             **(page_translation_metrics or {}),
         )
@@ -1437,10 +1453,99 @@ class BatchProcessor:
                 },
             )
 
-            image = self.main_page.image_ctrl.load_image(image_path)
-            if image is None:
-                ensure_path_materialized(image_path)
-                image = imk.read_image(image_path)
+            image = None
+            blk_list = source_blocks = []
+            precomputed_mask_details = None
+            raw_mask = mask = inpaint_input_img = inpaint_edit_mask = None
+            patches = cleanup_stats = mask_details = None
+
+            def load_page_image():
+                loaded_image = self.main_page.image_ctrl.load_image(image_path)
+                if loaded_image is None:
+                    ensure_path_materialized(image_path)
+                    loaded_image = imk.read_image(image_path)
+                return loaded_image
+
+            decode_memory_error_type = None
+            try:
+                image = load_page_image()
+            except Exception as decode_error:
+                if classify_memory_error(decode_error) != "host":
+                    raise
+                decode_memory_error_type = type(decode_error).__name__
+            if decode_memory_error_type:
+                try:
+                    width, height = inspect_image_dimensions(image_path)
+                    required_bytes = int(
+                        width * height * ESTIMATED_PEAK_BYTES_PER_PIXEL / 0.70
+                    )
+                except Exception:
+                    required_bytes = 1
+                gc.collect()
+                recovery = wait_for_host_memory_headroom(
+                    required_bytes,
+                    cancel_checker=self._is_cancelled,
+                )
+                retry_error_type = decode_memory_error_type
+                if recovery.ready:
+                    try:
+                        image = load_page_image()
+                    except Exception as error:
+                        if classify_memory_error(error) != "host":
+                            raise
+                        retry_error_type = type(error).__name__
+                    else:
+                        retry_error_type = None
+                if retry_error_type:
+                    failure_reason = (
+                        "Host memory remained insufficient while decoding this page."
+                    )
+                    self.main_page.image_ctrl.update_processing_summary(
+                        image_path,
+                        {
+                            "last_failure_reason": failure_reason,
+                            "last_failure_kind": "host-memory",
+                        },
+                    )
+                    self.main_page.image_ctrl.mark_processing_stage(
+                        image_path,
+                        "decode",
+                        "failed",
+                        reason=failure_reason,
+                    )
+                    self._publish_source_unit_outcomes(
+                        image_path,
+                        [],
+                        default_status="failed",
+                        default_reason_code="host_memory_decode_failed",
+                    )
+                    self._emit_benchmark_event(
+                        "page_failed",
+                        image_path=image_path,
+                        image_index=index,
+                        total_images=total_images,
+                        failed_stage="decode",
+                        reason=failure_reason,
+                        memory_error_kind="host",
+                        memory_error_type=retry_error_type,
+                        memory_retry_count=int(recovery.ready),
+                        memory_wait_checks=recovery.checks,
+                        memory_wait_seconds=round(recovery.waited_seconds, 3),
+                        memory_required_bytes=required_bytes,
+                        memory_headroom_bytes=recovery.snapshot.admission_available_bytes,
+                    )
+                    raise MemoryError(failure_reason) from None
+                self._emit_benchmark_event(
+                    "decode_memory_retry",
+                    image_path=image_path,
+                    image_index=index,
+                    total_images=total_images,
+                    memory_retry_count=1,
+                    memory_wait_checks=recovery.checks,
+                    memory_wait_seconds=round(recovery.waited_seconds, 3),
+                    memory_required_bytes=required_bytes,
+                    memory_headroom_bytes=recovery.snapshot.admission_available_bytes,
+                )
 
             # skip UI-skipped images
             if page_state.get('skip', False):

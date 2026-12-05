@@ -5,6 +5,8 @@ import tempfile
 import unittest
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 from modules.utils import image_safety
 
 
@@ -71,4 +73,93 @@ class ImageSafetyTests(unittest.TestCase):
             image_safety.build_image_resource_plan(
                 [("page.png", 10_000, 10_000)],
                 available_memory_bytes=2_000_000_000,
+            )
+
+    def test_windows_memory_snapshot_tracks_physical_and_commit_headroom(self) -> None:
+        with mock.patch.object(image_safety.os, "name", "nt"), mock.patch.object(
+            image_safety.psutil,
+            "virtual_memory",
+            return_value=SimpleNamespace(available=12, total=32),
+        ), mock.patch.object(
+            image_safety,
+            "_windows_commit_memory",
+            return_value=(24, 48),
+        ) as commit_memory, mock.patch.object(
+            image_safety,
+            "_cgroup_memory",
+        ) as cgroup_memory:
+            snapshot = image_safety.host_memory_snapshot()
+
+        self.assertEqual(snapshot.physical_available_bytes, 12)
+        self.assertEqual(snapshot.physical_total_bytes, 32)
+        self.assertEqual(snapshot.commit_available_bytes, 24)
+        self.assertEqual(snapshot.commit_limit_bytes, 48)
+        self.assertEqual(snapshot.admission_available_bytes, 12)
+        commit_memory.assert_called_once_with()
+        cgroup_memory.assert_not_called()
+
+    def test_memory_pressure_uses_the_tightest_measured_limit(self) -> None:
+        assessment = image_safety.classify_memory_pressure(
+            image_safety.HostMemorySnapshot(
+                physical_available_bytes=8_000,
+                physical_total_bytes=16_000,
+                commit_available_bytes=5_000,
+                commit_limit_bytes=20_000,
+                cgroup_available_bytes=7_000,
+                cgroup_limit_bytes=10_000,
+            ),
+            required_bytes=6_000,
+        )
+
+        self.assertEqual(assessment.pressure, "insufficient")
+        self.assertEqual(assessment.available_bytes, 5_000)
+        self.assertEqual(assessment.limiting_resource, "commit")
+
+    def test_memory_error_classifier_distinguishes_host_and_cuda(self) -> None:
+        win_error = OSError("commit limit")
+        win_error.winerror = 1455
+
+        self.assertEqual(image_safety.classify_memory_error(MemoryError()), "host")
+        self.assertEqual(image_safety.classify_memory_error(win_error), "host")
+        self.assertEqual(
+            image_safety.classify_memory_error(
+                RuntimeError("CUDA out of memory. Tried to allocate 1 GiB")
+            ),
+            "cuda",
+        )
+        self.assertEqual(
+            image_safety.classify_memory_error(
+                RuntimeError("DefaultCPUAllocator: can't allocate memory")
+            ),
+            "host",
+        )
+        self.assertIsNone(image_safety.classify_memory_error(RuntimeError("unrelated")))
+
+    def test_host_memory_wait_retries_with_bounded_backoff(self) -> None:
+        snapshots = iter(
+            (
+                image_safety.HostMemorySnapshot(available, 8_000)
+                for available in (500, 2_000)
+            )
+        )
+        with mock.patch.object(
+            image_safety,
+            "host_memory_snapshot",
+            side_effect=lambda: next(snapshots),
+        ), mock.patch.object(image_safety.time, "sleep") as sleep:
+            result = image_safety.wait_for_host_memory_headroom(
+                1_000,
+                timeout_seconds=5,
+            )
+
+        self.assertTrue(result.ready)
+        self.assertEqual(result.checks, 2)
+        self.assertGreaterEqual(result.waited_seconds, 0)
+        sleep.assert_called_once_with(mock.ANY)
+
+    def test_host_memory_wait_propagates_cancellation(self) -> None:
+        with self.assertRaises(image_safety.OperationCancelledError):
+            image_safety.wait_for_host_memory_headroom(
+                1,
+                cancel_checker=lambda: True,
             )
