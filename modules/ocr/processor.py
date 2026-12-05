@@ -72,6 +72,11 @@ class OCRProcessor:
     def _runtime_resource_arbiter(self) -> RuntimeResourceArbiter:
         return shared_runtime_resource_arbiter(self.main_page)
 
+    def release_managed_batch_model(self) -> None:
+        runtime = getattr(self.main_page, "local_ocr_runtime_manager", None)
+        if isinstance(runtime, LocalOCRRuntimeManager) and runtime.should_manage_engine(self.ocr_key, self.settings):
+            runtime.release_for_handoff()
+
     def process(self, img: np.ndarray, blk_list: list[TextBlock]) -> list[TextBlock]:
         """
         Process image with appropriate OCR engine.

@@ -7,7 +7,9 @@ from pipeline.segmentation_handler import SegmentationHandler
 from pipeline.batch_processor import BatchProcessor
 from pipeline.stage_batched_processor import StageBatchedProcessor
 from pipeline.webtoon_batch import WebtoonBatchProcessor
+from modules.ocr.local_runtime import LocalOCRRuntimeManager
 from modules.ocr.selection import STAGE_BATCHED_WORKFLOW_MODE
+from modules.translation.local_runtime import LocalGemmaRuntimeManager
 from modules.utils.windows_installation import assert_selected_windows_models_installed
 from PySide6.QtCore import QCoreApplication
 
@@ -202,7 +204,10 @@ class ComicTranslatePipeline:
             self.main_page.settings_page,
             source_lang_english,
         )
-        return self.batch_processor.batch_process(paths)
+        try:
+            return self.batch_processor.batch_process(paths)
+        finally:
+            self._stop_page_batch_runtimes()
     
     def webtoon_batch_process(self, selected_paths=None):
         """Webtoon batch processing with seam-aware virtual-page streaming."""
@@ -211,7 +216,20 @@ class ComicTranslatePipeline:
             self.main_page.settings_page,
             self.main_page.lang_mapping.get(source_lang, source_lang),
         )
-        return self.webtoon_batch_processor.webtoon_batch_process(selected_paths)
+        try:
+            return self.webtoon_batch_processor.webtoon_batch_process(selected_paths)
+        finally:
+            self._stop_page_batch_runtimes()
+
+    def _stop_page_batch_runtimes(self) -> None:
+        gemma = getattr(self.main_page, "local_translation_runtime_manager", None)
+        ocr = getattr(self.main_page, "local_ocr_runtime_manager", None)
+        try:
+            if isinstance(gemma, LocalGemmaRuntimeManager):
+                gemma.shutdown(allow_foreign_owner_teardown=True)
+        finally:
+            if isinstance(ocr, LocalOCRRuntimeManager):
+                ocr.shutdown(allow_foreign_owner_teardown=True)
 
     # Segmentation methods (delegate to segmentation_handler)
     def segment_webtoon_visible_area(self):
