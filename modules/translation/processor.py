@@ -198,6 +198,11 @@ class Translator:
             ),
             runtime_identity_provider=runtime_identity_provider,
             inference_lease_factory=inference_lease_factory,
+            cancel_checker=getattr(
+                self.main_page,
+                "is_current_task_cancelled",
+                None,
+            ),
         )
     
     def _get_translator_key(self, localized_translator: str) -> str:

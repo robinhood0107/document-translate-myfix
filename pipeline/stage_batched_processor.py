@@ -804,6 +804,8 @@ class StageBatchedProcessor(BatchProcessor):
         self._stage_run_lock = threading.Lock()
         self._stage_run_lock_token: object | None = None
         self._stage_factory_cache_scope: str | None = None
+        self._stage_gemma_runtime_ensure_originals: list[tuple[Any, Any]] = []
+        self._stage_gemma_runtime_ensure_metrics: dict[str, int] = {}
 
     def capture_execution_settings(
         self,
@@ -5474,6 +5476,67 @@ class StageBatchedProcessor(BatchProcessor):
             selected.append(copy.deepcopy(item))
         return selected
 
+    def _install_stage_gemma_runtime_guard(
+        self,
+        translators: dict[int, Translator],
+        settings_page: Any,
+        runtime_manager: Any,
+    ) -> None:
+        if self._stage_gemma_runtime_ensure_metrics:
+            return
+        create_guard = getattr(
+            runtime_manager,
+            "stage_run_runtime_ensure",
+            None,
+        )
+        if not callable(create_guard):
+            return
+        run_ensure = create_guard(
+            settings_page,
+            resource_arbiter=self._runtime_resource_arbiter(),
+            runtime_service="gemma",
+            cancel_checker=self._prewarm_cancel_checker,
+            progress_callback=self._runtime_progress_callback(),
+        )
+        if (
+            not isinstance(run_ensure, tuple)
+            or len(run_ensure) != 2
+            or not callable(run_ensure[0])
+            or not isinstance(run_ensure[1], dict)
+        ):
+            return
+        callback, metrics = run_ensure
+        seen_engines: set[int] = set()
+        for translator in translators.values():
+            engine = getattr(translator, "engine", None)
+            setter = getattr(engine, "set_runtime_ensure_callback", None)
+            if not callable(setter) or id(engine) in seen_engines:
+                continue
+            seen_engines.add(id(engine))
+            self._stage_gemma_runtime_ensure_originals.append(
+                (engine, getattr(engine, "_runtime_ensure_callback", None))
+            )
+            setter(callback)
+        if seen_engines:
+            self._stage_gemma_runtime_ensure_metrics = metrics
+
+    def _restore_stage_gemma_runtime_ensure_callbacks(self) -> None:
+        originals = list(
+            getattr(self, "_stage_gemma_runtime_ensure_originals", []) or []
+        )
+        self._stage_gemma_runtime_ensure_originals = []
+        for engine, callback in reversed(originals):
+            setter = getattr(engine, "set_runtime_ensure_callback", None)
+            if not callable(setter):
+                continue
+            try:
+                setter(callback)
+            except Exception:
+                logger.warning(
+                    "Could not restore the Gemma runtime ensure callback.",
+                    exc_info=True,
+                )
+
     def _translate_all(self, pages: list[StagePageContext]) -> None:
         total_images = len(pages)
         settings_page = self._settings_page()
@@ -5652,6 +5715,11 @@ class StageBatchedProcessor(BatchProcessor):
             self._start_gemma_prewarm()
             self._await_gemma_runtime()
             gemma_runtime_started = True
+            self._install_stage_gemma_runtime_guard(
+                prepared_translators,
+                settings_page,
+                runtime_manager,
+            )
 
         for index, ctx in enumerate(pages):
             self._raise_if_cancelled()
@@ -5807,8 +5875,27 @@ class StageBatchedProcessor(BatchProcessor):
                     self._start_gemma_prewarm()
                     self._await_gemma_runtime()
                     gemma_runtime_started = True
-            try:
-                source_image = self._ensure_source_image(ctx)
+                    self._install_stage_gemma_runtime_guard(
+                        prepared_translators,
+                        settings_page,
+                        runtime_manager,
+                    )
+            text_only_gemma = (
+                isinstance(runtime_manager, LocalGemmaRuntimeManager)
+                and translator.uses_persistent_translation_memory
+                and getattr(translator.engine, "img_as_llm_input", None) is False
+            )
+            if text_only_gemma:
+                self._gemma_text_only_image_skip_count = int(
+                    getattr(self, "_gemma_text_only_image_skip_count", 0)
+                ) + 1
+
+            def translate_page():
+                source_image = (
+                    None
+                    if text_only_gemma
+                    else self._ensure_source_image(ctx)
+                )
                 try:
                     with self._measure_performance(
                         stage="translate",
@@ -5817,7 +5904,7 @@ class StageBatchedProcessor(BatchProcessor):
                             "block_count": len(ctx.translation_blocks),
                         },
                     ):
-                        translated_blocks, translation_cache_status = translator.translate_with_cache_manager(
+                        return translator.translate_with_cache_manager(
                             ctx.translation_blocks,
                             source_image,
                             extra_context,
@@ -5825,7 +5912,17 @@ class StageBatchedProcessor(BatchProcessor):
                             project_glossary=raw_project_glossary,
                         )
                 finally:
-                    self._release_source_image(ctx)
+                    if source_image is not None:
+                        self._release_source_image(ctx)
+
+            try:
+                translated_blocks, translation_cache_status = (
+                    self._run_with_host_memory_retry(
+                        ctx,
+                        "translation forward",
+                        translate_page,
+                    )
+                )
                 self._sample_performance_resources("gemma_request_end")
                 self._raise_if_cancelled()
                 with self._measure_performance(
@@ -6227,7 +6324,11 @@ class StageBatchedProcessor(BatchProcessor):
                 total_images=total_images,
                 stage="render",
                 reason=str(exc),
-                extra={**ctx.page_ocr_metrics, **ctx.page_translation_metrics},
+                extra={
+                    **self._memory_exhaustion_metrics(exc),
+                    **ctx.page_ocr_metrics,
+                    **ctx.page_translation_metrics,
+                },
             )
             return
 
@@ -6375,11 +6476,7 @@ class StageBatchedProcessor(BatchProcessor):
                 total_images=total_images,
                 stage="render",
                 reason=str(exc),
-                extra={
-                    **self._memory_exhaustion_metrics(exc),
-                    **ctx.page_ocr_metrics,
-                    **ctx.page_translation_metrics,
-                },
+                extra={**ctx.page_ocr_metrics, **ctx.page_translation_metrics},
             )
             return
 
@@ -7230,6 +7327,23 @@ class StageBatchedProcessor(BatchProcessor):
             source_image_decode_count=int(
                 getattr(self, "_source_image_decode_count", 0)
             ),
+            gemma_text_only_image_skip_count=int(
+                getattr(self, "_gemma_text_only_image_skip_count", 0)
+            ),
+            gemma_run_ensure_verified_skip_count=int(
+                getattr(
+                    self,
+                    "_stage_gemma_runtime_ensure_metrics",
+                    {},
+                ).get("verified_skip_count", 0)
+            ),
+            gemma_run_ensure_fallback_count=int(
+                getattr(
+                    self,
+                    "_stage_gemma_runtime_ensure_metrics",
+                    {},
+                ).get("fallback_ensure_count", 0)
+            ),
         )
         cleanup_exceptions: list[BaseException] = []
         cleanup_errors: list[dict[str, str]] = []
@@ -7249,6 +7363,10 @@ class StageBatchedProcessor(BatchProcessor):
                 logger.warning("Batch cleanup step %s failed.", name, exc_info=True)
 
         run_cleanup_step("persist_stage_rates", self._persist_stage_rates)
+        run_cleanup_step(
+            "restore_stage_gemma_runtime_ensure_callbacks",
+            self._restore_stage_gemma_runtime_ensure_callbacks,
+        )
         run_cleanup_step("shutdown_page_cache_executor", self._shutdown_page_cache_executor)
         run_cleanup_step(
             "shutdown_render_executor",
@@ -7378,16 +7496,19 @@ class StageBatchedProcessor(BatchProcessor):
             )
         finally:
             try:
-                OCRFactory.release_cache_scope(cache_scope)
+                self._restore_stage_gemma_runtime_ensure_callbacks()
             finally:
                 try:
-                    TranslationFactory.release_cache_scope(cache_scope)
+                    OCRFactory.release_cache_scope(cache_scope)
                 finally:
-                    self._stage_factory_cache_scope = None
-                    self._run_settings_snapshot = None
-                    self._ocr_dispatch_identity = None
-                    if owns_reservation:
-                        self.release_execution_reservation(run_lock_token)
+                    try:
+                        TranslationFactory.release_cache_scope(cache_scope)
+                    finally:
+                        self._stage_factory_cache_scope = None
+                        self._run_settings_snapshot = None
+                        self._ocr_dispatch_identity = None
+                        if owns_reservation:
+                            self.release_execution_reservation(run_lock_token)
 
     def _batch_process_owned(
         self,
@@ -7526,6 +7647,9 @@ class StageBatchedProcessor(BatchProcessor):
             self._host_memory_render_owner_count_peak = 0
             self._host_memory_render_owner_bytes_considered = 0
             self._source_image_decode_count = 0
+            self._gemma_text_only_image_skip_count = 0
+            self._stage_gemma_runtime_ensure_metrics = {}
+            self._stage_gemma_runtime_ensure_originals = []
             self._paddleocr_cache_store = None
             self._paddleocr_cache_identity = None
             self._ocr_dispatch_identity = None

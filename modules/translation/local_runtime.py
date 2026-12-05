@@ -426,6 +426,89 @@ class LocalGemmaRuntimeManager:
                 model_alias=DEFAULT_GEMMA_ROUTER_MODEL,
             )
 
+    def stage_run_runtime_ensure(
+        self,
+        settings_page: Any,
+        *,
+        resource_arbiter: Any | None,
+        runtime_service: str,
+        cancel_checker: Callable[[], bool] | None,
+        progress_callback: Callable[[dict[str, Any]], None] | None,
+    ) -> tuple[Callable[[], None], dict[str, int]] | None:
+        """Reuse only the loaded Router generation captured by this Stage run."""
+
+        coordinator = self._router_coordinator
+        if coordinator is None:
+            return None
+        with self._lock:
+            pair = self._router_pair_for_server(settings_page)
+            if pair is None or self._router_pair != pair:
+                return None
+            expected_snapshot = coordinator.snapshot()
+            if (
+                expected_snapshot.pair != pair.kind.value
+                or expected_snapshot.loaded_model != DEFAULT_GEMMA_ROUTER_MODEL
+                or expected_snapshot.state.value != "gemma_loaded"
+                or not expected_snapshot.accepting_requests
+            ):
+                return None
+
+        if self._is_cancelled(cancel_checker):
+            raise OperationCancelledError(
+                "Cancelled before reusing the Stage-Batched Gemma runtime."
+            )
+
+        counts = {"verified_skip_count": 0, "fallback_ensure_count": 0}
+
+        def ensure_runtime() -> None:
+            nonlocal expected_snapshot
+            if self._is_cancelled(cancel_checker):
+                raise OperationCancelledError(
+                    "Cancelled before reusing the Stage-Batched Gemma runtime."
+                )
+            with self._lock:
+                selected_pair = self._router_pair_for_server(settings_page)
+                current = coordinator.snapshot()
+                matches = bool(
+                    selected_pair == pair
+                    and self._router_pair == pair
+                    and current.pair == pair.kind.value
+                    and current.loaded_model == DEFAULT_GEMMA_ROUTER_MODEL
+                    and current.state.value == "gemma_loaded"
+                    and current.accepting_requests
+                    and current.model_generation
+                    == expected_snapshot.model_generation
+                    and current.container_generation
+                    == expected_snapshot.container_generation
+                    and current.fingerprint == expected_snapshot.fingerprint
+                )
+            if matches:
+                counts["verified_skip_count"] += 1
+                return
+
+            counts["fallback_ensure_count"] += 1
+            self.ensure_server(
+                settings_page,
+                progress_callback=progress_callback,
+                cancel_checker=cancel_checker,
+                resource_arbiter=resource_arbiter,
+                runtime_service=runtime_service,
+            )
+            with self._lock:
+                refreshed_pair = self._router_pair_for_server(settings_page)
+                refreshed = coordinator.snapshot()
+                if (
+                    refreshed_pair == pair
+                    and self._router_pair == pair
+                    and refreshed.pair == pair.kind.value
+                    and refreshed.loaded_model == DEFAULT_GEMMA_ROUTER_MODEL
+                    and refreshed.state.value == "gemma_loaded"
+                    and refreshed.accepting_requests
+                ):
+                    expected_snapshot = refreshed
+
+        return ensure_runtime, counts
+
     def validate_server(self, settings_page: Any) -> None:
         api_base_url, _ = self._resolve_credentials(settings_page)
         if not api_base_url:
