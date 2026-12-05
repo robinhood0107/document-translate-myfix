@@ -27,7 +27,6 @@ from app.projects.series_state_v1 import (
     filter_series_candidate_paths,
     load_series_project,
     materialize_series_child_project,
-    merge_series_global_settings,
     normalize_series_global_settings,
     normalize_series_queue_runtime,
     normalize_series_recovery_state,
@@ -37,7 +36,6 @@ from app.projects.series_state_v1 import (
     save_series_manifest,
     scan_series_source_files,
     update_series_child_from_file,
-    update_series_global_settings,
     update_series_item_manual_status,
     update_series_item_status,
     update_series_items_order,
@@ -1531,18 +1529,7 @@ class SeriesController(QtCore.QObject):
             return
         if not self.series_file:
             return
-        normalized = merge_series_global_settings(
-            self.series_manifest.get("global_settings")
-            if isinstance(self.series_manifest.get("global_settings"), dict)
-            else None,
-            values,
-        )
-        self.series_manifest = update_series_global_settings(self.series_file, normalized)
-        loaded = load_series_project(self.series_file)
-        self.series_manifest = dict(loaded["manifest"])
-        self.series_items = list(loaded["items"])
-        self._apply_series_globals_to_main()
-        self._apply_workspace_state()
+        self._save_series_settings(global_settings=values)
 
     def edit_series_settings_dialog(self) -> None:
         if self._queue_change_locked():
@@ -1550,6 +1537,7 @@ class SeriesController(QtCore.QObject):
             return
         if not self.series_file:
             return
+        series_file = self.series_file
         dialog = SeriesSettingsDialog(self.main)
         dialog.configure_options(
             **self._series_workspace_options(),
@@ -1567,14 +1555,62 @@ class SeriesController(QtCore.QObject):
         )
         if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
             return
+        if self.series_file != series_file or self._queue_change_locked():
+            return
         series_settings, next_global_settings = dialog.payload()
-        self.series_manifest = update_series_settings(self.series_file, series_settings)
-        self.series_manifest = update_series_global_settings(self.series_file, next_global_settings)
-        loaded = load_series_project(self.series_file)
-        self.series_manifest = dict(loaded["manifest"])
-        self.series_items = list(loaded["items"])
-        self._apply_series_globals_to_main()
-        self._apply_workspace_state()
+        self._save_series_settings(series_settings, global_settings=next_global_settings)
+
+    def _save_series_settings(
+        self,
+        series_settings: dict[str, object] | None = None,
+        *,
+        global_settings: dict[str, object],
+    ) -> None:
+        series_file = self.series_file
+        busy_dialog = Messages.show_busy(
+            self.main,
+            self.main.tr("Saving series project file..."),
+            title=self.main.tr("Project File"),
+            minimum_visible_ms=0,
+        )
+
+        def restore_summary() -> None:
+            if self.series_file == series_file:
+                self.main.series_workspace.set_global_settings(
+                    normalize_series_global_settings(self.series_manifest.get("global_settings"))
+                )
+
+        def on_result(manifest: dict[str, object]) -> None:
+            if self.series_file != series_file:
+                return
+            changed = self.series_manifest.get("global_settings") != manifest.get("global_settings")
+            self.series_manifest = manifest
+            if changed:
+                self._apply_series_globals_to_main()
+            restore_summary()
+
+        def close_busy() -> None:
+            Messages.close_busy(busy_dialog, force=True)
+
+        def on_error(error_tuple) -> None:
+            close_busy()
+            restore_summary()
+            self.main.default_error_handler(error_tuple)
+
+        def on_discarded() -> None:
+            close_busy()
+            restore_summary()
+
+        self.main.run_threaded(
+            update_series_settings,
+            on_result,
+            on_error,
+            close_busy,
+            series_file,
+            series_settings,
+            global_settings=global_settings,
+            _discarded_callback=on_discarded,
+        )
 
     def sync_active_child_to_series(self) -> None:
         if not self.is_child_project_active() or not self.series_file:

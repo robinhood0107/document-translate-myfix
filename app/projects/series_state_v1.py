@@ -1052,22 +1052,42 @@ def update_series_global_settings(
     file_name: str,
     global_settings: dict[str, object],
 ) -> dict[str, object]:
-    state = load_series_project(file_name)
-    manifest = dict(state["manifest"])
-    manifest["global_settings"] = normalize_series_global_settings(global_settings)
-    save_series_manifest(file_name, manifest=manifest, items=state["items"])
-    return manifest
+    return update_series_settings(file_name, global_settings=global_settings)
 
 
 def update_series_settings(
     file_name: str,
-    series_settings: dict[str, object],
+    series_settings: dict[str, object] | None = None,
+    *,
+    global_settings: dict[str, object] | None = None,
 ) -> dict[str, object]:
-    state = load_series_project(file_name)
-    manifest = dict(state["manifest"])
-    manifest["series_settings"] = normalize_series_settings(series_settings)
-    save_series_manifest(file_name, manifest=manifest, items=state["items"])
-    return manifest
+    conn = sqlite3.connect(file_name, timeout=30.0)
+    try:
+        with conn:
+            # 설정끼리 겹쳐도 최신 매니페스트를 기준으로 합친다.
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT manifest_blob FROM series_manifest WHERE id = 1"
+            ).fetchone()
+            if row is None or row[0] is None:
+                raise ValueError("Invalid .seriesctpr: missing manifest")
+            manifest = msgpack.unpackb(row[0], raw=False)
+            previous = dict(manifest)
+            if series_settings is not None:
+                manifest["series_settings"] = normalize_series_settings(series_settings)
+            if global_settings is not None:
+                manifest["global_settings"] = merge_series_global_settings(
+                    manifest.get("global_settings"), global_settings
+                )
+            if manifest != previous:
+                manifest["updated_at"] = _now_iso()
+                conn.execute(
+                    "UPDATE series_manifest SET manifest_blob = ? WHERE id = 1",
+                    (msgpack.packb(manifest, use_bin_type=True),),
+                )
+        return manifest
+    finally:
+        conn.close()
 
 
 def update_series_item_status(
