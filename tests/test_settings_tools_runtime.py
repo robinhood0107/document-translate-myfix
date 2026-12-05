@@ -756,6 +756,27 @@ class SettingsToolsRuntimeTests(unittest.TestCase):
         self.assertFalse(reloaded_settings["persistent_cache_enabled"])
         self.assertEqual(reloaded_settings["persistent_cache_limit"], 72_000)
 
+    def test_other_managed_endpoints_use_the_compose_loopback(self) -> None:
+        page = self._make_page()
+        gemma_url = page.ui.credential_widgets["Custom Local Server(Gemma)_api_url"]
+        cases = (
+            (page.ui.paddleocr_vl_spotting_server_url_input, page.get_paddleocr_vl_spotting_settings, "server_url"),
+            (page.ui.hunyuan_ocr_server_url_input, page.get_hunyuan_ocr_settings, "server_url"),
+            (page.ui.mangalmm_ocr_server_url_input, page.get_mangalmm_ocr_settings, "server_url"),
+            (gemma_url, lambda: page.get_credentials("Custom Local Server(Gemma)"), "api_url"),
+        )
+        page.load_settings()
+        for widget, getter, field in cases:
+            default_url = getter()[field]
+            self.assertIn("127.0.0.1", default_url)
+            for host in ("localhost", "[::1]", "[0:0:0:0:0:0:0:1]"):
+                with self.subTest(default_url=default_url, host=host):
+                    alias = default_url.replace("127.0.0.1", host)
+                    widget.setText(alias)
+                    self.assertEqual(getter()[field], default_url)
+                    widget.setText(f"{alias}?custom=1")
+                    self.assertEqual(getter()[field], f"{alias}?custom=1")
+
     def test_spotting_settings_are_separate_from_crop_ocr_settings(
         self,
     ) -> None:

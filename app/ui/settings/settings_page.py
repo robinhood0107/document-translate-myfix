@@ -145,11 +145,8 @@ PADDLE_LEGACY_RELAY_SERVER_URL = (
 )
 
 
-def _normalize_paddle_crop_url(value: str) -> str:
+def _normalize_managed_endpoint(value: str, default_url: str) -> str:
     url = value.strip()
-    default_url = PaddleOCRVLPage.DEFAULT_SERVER_URL
-    if not url:
-        return default_url
     suffix = default_url.removeprefix("http://127.0.0.1")
     if not url.startswith("http://") or not url.endswith(suffix):
         return url
@@ -1185,9 +1182,10 @@ class SettingsPage(QtWidgets.QWidget):
         if migrate:
             persisted_settings = QSettings("ComicLabs", "ComicTranslate")
             migrate_paddle_crop_direct_transport(persisted_settings)
-        server_url = _normalize_paddle_crop_url(
-            self.ui.paddleocr_vl_server_url_input.text()
-        )
+        default_url = PaddleOCRVLPage.DEFAULT_SERVER_URL
+        server_url = _normalize_managed_endpoint(
+            self.ui.paddleocr_vl_server_url_input.text(), default_url
+        ) or default_url
 
         return {
             "server_url": server_url,
@@ -1209,11 +1207,10 @@ class SettingsPage(QtWidgets.QWidget):
         }
 
     def get_paddleocr_vl_spotting_settings(self):
-        server_url = (
-            self.ui.paddleocr_vl_spotting_server_url_input.text().strip()
-        )
-        if not server_url:
-            server_url = PaddleOCRVLSpottingPage.DEFAULT_SERVER_URL
+        default_url = PaddleOCRVLSpottingPage.DEFAULT_SERVER_URL
+        server_url = _normalize_managed_endpoint(
+            self.ui.paddleocr_vl_spotting_server_url_input.text(), default_url
+        ) or default_url
         return {
             "server_url": server_url,
             "max_completion_tokens": int(
@@ -1249,9 +1246,10 @@ class SettingsPage(QtWidgets.QWidget):
         }
 
     def get_hunyuan_ocr_settings(self):
-        server_url = self.ui.hunyuan_ocr_server_url_input.text().strip()
-        if not server_url:
-            server_url = self.ui.hunyuan_ocr_page.DEFAULT_SERVER_URL
+        default_url = HunyuanOCRPage.DEFAULT_SERVER_URL
+        server_url = _normalize_managed_endpoint(
+            self.ui.hunyuan_ocr_server_url_input.text(), default_url
+        ) or default_url
 
         return {
             "server_url": server_url,
@@ -1262,9 +1260,10 @@ class SettingsPage(QtWidgets.QWidget):
         }
 
     def get_mangalmm_ocr_settings(self):
-        server_url = self.ui.mangalmm_ocr_server_url_input.text().strip()
-        if not server_url:
-            server_url = self.ui.mangalmm_ocr_page.DEFAULT_SERVER_URL
+        default_url = MangaLMMOCRPage.DEFAULT_SERVER_URL
+        server_url = _normalize_managed_endpoint(
+            self.ui.mangalmm_ocr_server_url_input.text(), default_url
+        ) or default_url
 
         return {
             "server_url": server_url,
@@ -1762,6 +1761,10 @@ class SettingsPage(QtWidgets.QWidget):
             creds = {"save_key": save_keys}
             for field in self.CREDENTIAL_FIELDS.get(normalized, ("api_key",)):
                 creds[field] = _text_or_none(f"{normalized}_{field}")
+            if normalized == "Custom Local Server(Gemma)" and creds.get("api_url"):
+                creds["api_url"] = _normalize_managed_endpoint(
+                    creds["api_url"], GemmaLocalServerPage.DEFAULT_ENDPOINT_URL
+                )
             return creds
 
         return {service_name: self.get_credentials(service_name) for service_name in self.ui.credential_services}
@@ -2119,11 +2122,10 @@ class SettingsPage(QtWidgets.QWidget):
 
         settings.beginGroup("paddleocr_vl")
         self.ui.paddleocr_vl_server_url_input.setText(
-            _normalize_paddle_crop_url(settings.value(
-                "server_url",
-                self.ui.paddleocr_vl_page.DEFAULT_SERVER_URL,
-                type=str,
-            ))
+            _normalize_managed_endpoint(
+                settings.value("server_url", PaddleOCRVLPage.DEFAULT_SERVER_URL, type=str),
+                PaddleOCRVLPage.DEFAULT_SERVER_URL,
+            )
         )
         self.ui.paddleocr_vl_prettify_checkbox.setChecked(
             settings.value("prettify_markdown", False, type=bool)

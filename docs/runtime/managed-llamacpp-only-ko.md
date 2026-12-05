@@ -20,6 +20,9 @@ MangaLMM full-page는 기본 OCR이 아니다. 사용자 화면에서는
 ## Paddle crop direct 계약
 
 관리형 기본 endpoint는 `http://127.0.0.1:18000/v1/chat/completions`이다.
+
+관리형 OCR과 Gemma의 기본 HTTP 포트·경로에 `localhost`나 IPv6 루프백을
+지정하면 앱은 Compose가 게시하는 `127.0.0.1` 주소로 요청한다.
 제품 JPEG crop을 다시 PNG로 인코딩하고 image-first content 뒤에 공식 `OCR:`
 프롬프트를 보낸다. 이 계약은 과거 PaddleX relay와 일본어·영어·중국어
 362/362 block 결과가
