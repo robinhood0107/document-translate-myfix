@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import errno
 import json
+import os
 import threading
 import time
 import unittest
@@ -26,6 +27,7 @@ from modules.utils.exceptions import (
     LocalServiceSetupError,
     OperationCancelledError,
 )
+from modules.utils.gpu_handoff import GPU_RELEASE_ENFORCEMENT_ENV
 from modules.utils.local_llama_router.adapter import (
     DockerRouterCommandAdapter,
     RouterAdapterError,
@@ -41,6 +43,7 @@ from modules.utils.local_llama_router.contracts import (
     ROUTER_OWNER_LABEL,
     ROUTER_OWNER_VALUE,
     ROUTER_PAIR_LABEL,
+    ROUTER_PROJECT_NAME,
     RouterModelMaterial,
     RouterRuntimeSpec,
     build_router_contract,
@@ -148,7 +151,7 @@ def _spec(engine_key: str = "PaddleOCR VL"):
     return RouterRuntimeSpec(pair=pair, ocr_model=ocr, gemma_model=gemma)
 
 
-def _contract(spec: RouterRuntimeSpec):
+def _contract(spec: RouterRuntimeSpec, *, project: str | None = None):
     return build_router_contract(
         spec=spec,
         image_id="sha256:image-id",
@@ -156,6 +159,7 @@ def _contract(spec: RouterRuntimeSpec):
         entrypoint=("/app/llama-server",),
         binary_version="version: b10133",
         resolved_compose_config={
+            "name": project or spec.pair.kind.compose_project,
             "services": {"llama-router": {"ports": [18000, 18080]}},
         },
         effective_environment={"NVIDIA_VISIBLE_DEVICES": "all"},
@@ -523,7 +527,10 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
             "RepoDigests": [expected.repo_digest],
             "Config": {"Entrypoint": list(expected.entrypoint)},
         }
-        config = {"services": {"llama-router": {"command": list(expected.server_args)}}}
+        config = {
+            "name": expected.compose_project,
+            "services": {"llama-router": {"command": list(expected.server_args)}},
+        }
         cancel_checker = mock.Mock(return_value=False)
         with mock.patch(
             "modules.utils.local_llama_router.adapter.run_docker_command",
@@ -535,9 +542,13 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
             return_value=SimpleNamespace(returncode=0, stdout="", stderr=expected.binary_version),
         ) as run, mock.patch.object(
             adapter, "_resolved_compose_config", return_value=config,
-        ), mock.patch.object(adapter, "_assert_resolved_compose_contract"):
+        ) as compose_config, mock.patch.object(adapter, "_assert_resolved_compose_contract"), mock.patch.object(
+            adapter, "_inspect_container", return_value=replace(_FakeAdapter(expected).prepare(expected), exists=False),
+        ):
             contract = adapter.build_contract(spec, cancel_checker=cancel_checker)
 
+        self.assertEqual([call.kwargs["project"] for call in compose_config.call_args_list], [expected.compose_project] * 2)
+        self.assertEqual(contract.compose_project, expected.compose_project)
         inspect.assert_called_once_with(
             ["docker", "image", "inspect", spec.image_ref],
             check=False,
@@ -609,6 +620,168 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
         self.assertIn("setup BAT", str(raised.exception))
         self.assertIsInstance(raised.exception.__cause__, RuntimeError)
 
+    @staticmethod
+    def _stopped_reuse_fixture(adapter, spec, *, project=None):
+        contract = replace(
+            _contract(spec, project=project), preset_sha256=adapter._file_sha256(spec.pair.preset_file),
+        )
+        ports = {"8080/tcp": [
+            {"HostIp": "127.0.0.1", "HostPort": str(port)}
+            for port in (spec.pair.ocr_port, spec.pair.gemma_port)
+        ]}
+        mounts = (
+            {"Destination": "/models/ocr", "Type": "volume", "Name": contract.ocr_model.volume_name, "RW": False},
+            {"Destination": "/models/gemma", "Type": "volume", "Name": contract.gemma_model.volume_name, "RW": False},
+            {"Destination": "/router/models.ini", "Type": "bind", "Source": str(spec.pair.preset_file), "RW": False},
+        )
+        running = replace(
+            _FakeAdapter(contract).prepare(contract), ports=ports, configured_ports=ports,
+            mounts=mounts, device_requests=({"Capabilities": [["gpu"]]},),
+            status="running", started_at="2026-01-01T00:00:02Z",
+        )
+        stopped = replace(
+            running, ports={}, running=False, pid=None, status="exited",
+            started_at="2026-01-01T00:00:01Z",
+        )
+        return contract, stopped, running
+
+    def test_stopped_reuse_starts_and_stops_only_the_proven_lifecycle(self) -> None:
+        adapter = DockerRouterCommandAdapter()
+        contract, stopped, running = self._stopped_reuse_fixture(adapter, _spec(), project=ROUTER_PROJECT_NAME)
+        other_contract = _contract(_spec("HunyuanOCR"))
+        other_pair = replace(_FakeAdapter(other_contract).prepare(other_contract), container_id="2" * 64)
+        other_ended = replace(other_pair, running=False, pid=None)
+        ended = replace(running, running=False, pid=None, status="exited")
+        start = mock.Mock()
+        with mock.patch.object(
+            adapter, "_inspect_container", side_effect=[stopped, other_ended, stopped, *([running] * 4), ended],
+        ) as inspect, mock.patch.object(
+            adapter, "_containers_publishing_port", side_effect=[(), (other_pair,)],
+        ), mock.patch.object(
+            adapter, "_assert_host_port_available",
+        ), mock.patch.object(adapter, "_run_compose") as compose, mock.patch.object(
+            adapter, "_wait_for_health",
+        ), mock.patch.object(
+            adapter, "model_snapshot", return_value=RouterModelSnapshot((), 0, True, (), {}, {}),
+        ), mock.patch(
+            "modules.utils.local_llama_router.adapter.run_docker_command",
+            return_value=SimpleNamespace(returncode=0, stdout=running.container_id),
+        ) as docker:
+            self.assertEqual(adapter.prepare(contract, on_start=start), running)
+            adapter.stop_pair(contract)
+
+        start.assert_called_once_with()
+        compose.assert_not_called()
+        self.assertIn(f"label=com.docker.compose.project={ROUTER_PROJECT_NAME}", docker.call_args_list[0].args[0])
+        self.assertEqual(
+            [
+                (call.args[0][1], call.args[0][-1])
+                for call in docker.call_args_list if call.args[0][1] != "ps"
+            ],
+            [("stop", other_pair.container_id), ("start", stopped.container_id), ("stop", stopped.container_id)],
+        )
+        self.assertEqual(
+            [call.args[0] for call in inspect.call_args_list[1:]],
+            [other_pair.container_id, *([stopped.container_id] * 6)],
+        )
+
+    def test_stopped_reuse_does_not_stop_replacements_or_foreign_port_owners(self) -> None:
+        adapter = DockerRouterCommandAdapter()
+        contract, stopped, running = self._stopped_reuse_fixture(adapter, _spec())
+        replacement = replace(running, container_id="2" * 64)
+        foreign = replace(running, name="foreign", labels={})
+        for occupants, inspections in (
+            ((replacement,), [stopped]),
+            ((foreign,), [stopped]),
+            ((), [stopped, replacement]),
+        ):
+            with self.subTest(occupants=bool(occupants)):
+                start = mock.Mock()
+                with mock.patch.object(
+                    adapter, "_inspect_container", side_effect=inspections,
+                ), mock.patch.object(
+                    adapter, "_containers_publishing_port", return_value=occupants,
+                ), mock.patch.object(
+                    adapter, "_assert_host_port_available",
+                ), mock.patch(
+                    "modules.utils.local_llama_router.adapter.run_docker_command",
+                    return_value=SimpleNamespace(returncode=0, stdout=stopped.container_id),
+                ) as docker:
+                    with self.assertRaises(RouterAdapterOwnershipError):
+                        adapter.prepare(contract, on_start=start)
+                self.assertEqual([call.args[0][1] for call in docker.call_args_list], ["ps"])
+                start.assert_not_called()
+
+    def test_stopped_reuse_requires_exact_fingerprint_image_preset_and_published_ports(self) -> None:
+        adapter = DockerRouterCommandAdapter()
+        contract, stopped, _ = self._stopped_reuse_fixture(adapter, _spec())
+        preset = contract.pair.preset_file
+        wrong_preset = dict(stopped.mounts[-1], Source=str(preset.parent / "other" / preset.name))
+        for case in (
+            replace(stopped, labels={}),
+            replace(stopped, image_id=""),
+            replace(stopped, mounts=(*stopped.mounts[:-1], wrong_preset)),
+            replace(stopped, configured_ports={"8080/tcp": []}),
+            replace(stopped, started_at=""),
+        ):
+            with self.subTest(case=case):
+                self.assertFalse(adapter._can_reuse_stopped_container(case, contract))
+        self.assertTrue(adapter._can_reuse_stopped_container(stopped, contract))
+        if preset.drive:
+            desktop_path = f"/run/desktop/mnt/host/{preset.drive[0].lower()}/{preset.as_posix()[3:]}"
+            desktop_mounts = (*stopped.mounts[:-1], dict(stopped.mounts[-1], Source=desktop_path))
+            self.assertTrue(adapter._can_reuse_stopped_container(replace(stopped, mounts=desktop_mounts), contract))
+
+    def test_unproven_stopped_reuse_retains_lease_without_stopping_a_lifecycle(self) -> None:
+        spec = _spec()
+        for case in ("cancelled", "inspect_failed", "replaced_lifecycle", "port_stop_failed"):
+            with self.subTest(case=case):
+                adapter = DockerRouterCommandAdapter()
+                contract, stopped, running = self._stopped_reuse_fixture(adapter, spec)
+                coordinator = LocalLlamaRouterCoordinator(adapter=adapter, gpu_sampler=lambda: _gpu_snapshot(100, set()))
+                arbiter = RuntimeResourceArbiter()
+                cancel = OperationCancelledError("cancelled after submission")
+                success = SimpleNamespace(returncode=0, stdout=running.container_id)
+                failure = RouterAdapterError("start inspection failed")
+                port_failure = RouterAdapterError("other pair stop failed")
+                other_contract = _contract(_spec("HunyuanOCR"))
+                other_pair = replace(_FakeAdapter(other_contract).prepare(other_contract), container_id="2" * 64)
+                replacement = replace(running, started_at="2026-01-01T00:00:03Z")
+                reusing = [stopped, stopped]
+                outcomes = {
+                    "cancelled": ((), [*reusing, running], cancel),
+                    "inspect_failed": ((), [*reusing, failure, running], success),
+                    "replaced_lifecycle": ((), [*reusing, running, replacement], success),
+                    "port_stop_failed": ((other_pair,), [stopped, failure], port_failure),
+                }
+                occupants, inspections, result = outcomes[case]
+                with mock.patch.object(adapter, "build_contract", return_value=contract), mock.patch.object(
+                    adapter, "_inspect_container", side_effect=inspections,
+                ) as inspect, mock.patch.object(
+                    adapter, "_containers_publishing_port", return_value=occupants,
+                ), mock.patch.object(adapter, "_assert_host_port_available"), mock.patch.object(
+                    adapter, "_run_compose",
+                ) as compose, mock.patch.object(adapter, "_wait_for_health"), mock.patch.object(
+                    adapter, "model_snapshot", return_value=RouterModelSnapshot((), 0, True, (), {}, {}),
+                ), mock.patch(
+                    "modules.utils.local_llama_router.adapter.run_docker_command",
+                    side_effect=[success, result],
+                ) as docker:
+                    with self.assertRaises(RouterReleaseError) as raised:
+                        coordinator.prepare(spec, arbiter=arbiter, service="ocr")
+                compose.assert_not_called()
+                if case == "port_stop_failed":
+                    self.assertIs(raised.exception.__cause__, port_failure)
+                    self.assertIs(raised.exception._cleanup_error, failure)
+                    self.assertEqual(inspect.call_args.args, (other_pair.container_id,))
+                    self.assertEqual(docker.call_count, 2)
+                    self.assertEqual(docker.call_args.args[0][1], "stop")
+                    self.assertEqual(docker.call_args.args[0][-1], other_pair.container_id)
+                else:
+                    self.assertEqual([call.args[0][1] for call in docker.call_args_list], ["ps", "start"])
+                self.assertEqual(arbiter.snapshot().active_model, "ocr")
+                self.assertEqual(coordinator.snapshot().state, RouterState.RELEASE_FAILED)
+
     def test_prepare_starts_with_local_image_only(self) -> None:
         contract = _contract(_spec())
         adapter = DockerRouterCommandAdapter()
@@ -620,7 +793,7 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
         with mock.patch.object(
             adapter, "stop_owned_port_occupants",
         ) as stop, mock.patch.object(
-            adapter, "_inspect_container", side_effect=[before, inspection],
+            adapter, "_inspect_container", side_effect=[before, before, inspection],
         ), mock.patch.object(
             adapter, "_assert_container_contract",
         ), mock.patch.object(
@@ -629,7 +802,7 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
             adapter, "model_snapshot", return_value=RouterModelSnapshot((), 0, True, (), {}, {}),
         ) as snapshot, mock.patch(
             "modules.utils.local_llama_router.adapter.run_docker_command",
-            return_value=SimpleNamespace(returncode=0),
+            return_value=SimpleNamespace(returncode=0, stdout=""),
         ) as run, mock.patch.object(
             adapter, "_merged_environment", side_effect=dict,
         ):
@@ -637,15 +810,45 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
                 contract, on_start=start, cancel_checker=cancel_checker,
             ), inspection)
 
-        self.assertEqual(run.call_count, 1)
+        self.assertEqual([call.args[0][1] for call in run.call_args_list], ["ps", "ps", "compose"])
+        self.assertIn(f"label=com.docker.compose.project={contract.compose_project}", run.call_args_list[0].args[0])
+        self.assertEqual(run.call_args.args[0][2:4], ["--project-name", contract.compose_project])
         self.assertEqual(
-            run.call_args.args[0][-5:], ["up", "-d", "--force-recreate", "--pull", "never"],
+            run.call_args.args[0][-7:], ["up", "-d", "--no-deps", "--force-recreate", "--pull", "never", "llama-router"],
         )
         self.assertIs(run.call_args.kwargs["cancel_checker"], cancel_checker)
         self.assertEqual(stop.call_count, 1)
         self.assertEqual(start.call_count, 1)
         health.assert_called_once_with(contract.pair, cancel_checker=cancel_checker)
         snapshot.assert_called_once_with(contract.pair)
+
+    def test_compose_project_conflicts_block_start_before_claiming_ownership(self) -> None:
+        scoped = _contract(_spec("HunyuanOCR"))
+        legacy = _contract(_spec(), project=ROUTER_PROJECT_NAME)
+        crop = _FakeAdapter(legacy).prepare(legacy)
+        stopped_crop = replace(crop, running=False, pid=None)
+        absent = replace(_FakeAdapter(scoped).prepare(scoped), exists=False, running=False, container_id="")
+        extra = "2" * 64
+        for contract, named, project_rows, occupants in (
+            (legacy, stopped_crop, [f"{crop.container_id}\n{extra}"], ()),
+            (scoped, absent, ["", extra], ()),
+            (scoped, absent, [""], (crop,)),
+        ):
+            with self.subTest(project=contract.compose_project, occupants=bool(occupants)):
+                adapter = DockerRouterCommandAdapter()
+                start = mock.Mock()
+                with mock.patch.object(
+                    adapter, "_inspect_container", return_value=named,
+                ), mock.patch.object(
+                    adapter, "_containers_publishing_port", return_value=occupants,
+                ), mock.patch.object(adapter, "_assert_host_port_available"), mock.patch(
+                    "modules.utils.local_llama_router.adapter.run_docker_command",
+                    side_effect=[SimpleNamespace(returncode=0, stdout=rows) for rows in project_rows],
+                ) as docker:
+                    with self.assertRaisesRegex(RouterAdapterOwnershipError, "unexpected object|legacy Compose peer"):
+                        adapter.prepare(contract, on_start=start)
+                self.assertEqual([call.args[0][1] for call in docker.call_args_list], ["ps"] * len(project_rows))
+                start.assert_not_called()
 
     def test_fingerprint_carries_all_runtime_ownership_inputs(self) -> None:
         contract = _contract(_spec())
@@ -666,6 +869,7 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
         config = {
             "services": {
                 "llama-router": {
+                    "container_name": spec.pair.container_name,
                     "labels": {
                         ROUTER_OWNER_LABEL: ROUTER_OWNER_VALUE,
                         ROUTER_PAIR_LABEL: spec.pair.kind.value,
@@ -992,7 +1196,10 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
             adapter, "_inspect_container", return_value=_FakeAdapter(contract).prepare(contract),
         ), mock.patch.object(adapter, "_run_compose") as compose, mock.patch.object(
             adapter, "_stop_inspection",
-        ) as stop:
+        ) as stop, mock.patch(
+            "modules.utils.local_llama_router.adapter.run_docker_command",
+            return_value=SimpleNamespace(returncode=0, stdout=foreign.container_id),
+        ):
             with self.assertRaises(RouterOwnershipError):
                 coordinator.prepare(spec, arbiter=arbiter, service="ocr")
 
@@ -1020,6 +1227,8 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
 
                 def docker(command, **_kwargs):
                     nonlocal phase
+                    if command[1] == "ps":
+                        return SimpleNamespace(returncode=0, stdout="", stderr="")
                     if command[1] == "compose":
                         phase = "partial"
                         self.assertNotEqual(coordinator.snapshot().state, RouterState.CONTAINER_READY)
@@ -1093,7 +1302,10 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
             adapter, "_run_compose",
         ) as compose, mock.patch.object(
             adapter, "_stop_inspection", side_effect=startup_error,
-        ) as stop:
+        ) as stop, mock.patch(
+            "modules.utils.local_llama_router.adapter.run_docker_command",
+            return_value=SimpleNamespace(returncode=0, stdout=existing.container_id),
+        ):
             with self.assertRaises(RouterReleaseError) as raised:
                 coordinator.prepare(spec, arbiter=arbiter, service="ocr")
             self.assertIs(raised.exception.__cause__, startup_error)
@@ -1128,9 +1340,9 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                 target = original if case != "foreign" else replace(original, labels={})
                 if case == "replacement":
                     # 처음 확인한 ID는 사라졌고 이름은 다른 객체가 가져갔다.
-                    responses = [before, target, released, released, released]
+                    responses = [before, before, target, released, released, released]
                 else:
-                    responses = [before, target, target]
+                    responses = [before, before, target, target]
                 with mock.patch.object(adapter, "build_contract", return_value=contract), mock.patch.object(
                     adapter, "stop_owned_port_occupants",
                 ), mock.patch.object(
@@ -1142,7 +1354,10 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                     adapter, "_assert_container_contract",
                 ), mock.patch.object(
                     adapter, "_wait_for_health", side_effect=RouterAdapterError("synthetic readiness failure"),
-                ), mock.patch.object(adapter, "_stop_inspection") as stop:
+                ), mock.patch.object(adapter, "_stop_inspection") as stop, mock.patch(
+                    "modules.utils.local_llama_router.adapter.run_docker_command",
+                    return_value=SimpleNamespace(returncode=0, stdout=before.container_id),
+                ):
                     clean = case == "replacement"
                     with self.assertRaises(RouterSetupError if clean else RouterReleaseError):
                         coordinator.prepare(spec, arbiter=arbiter, service="ocr")
@@ -1150,7 +1365,7 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                     self.assertEqual(arbiter.snapshot().active_model, None if clean else "ocr")
                     self.assertEqual(
                         [call.args[0] for call in inspect.call_args_list],
-                        [name, name, *([original.container_id] * 3)] if clean else [name, name],
+                        [name, name, name, *([original.container_id] * 3)] if clean else [name, name, name],
                     )
 
     def test_late_prepare_cancellation_keeps_cause_when_cleanup_fails(self) -> None:
@@ -1206,6 +1421,38 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
             gpu_sampler=sampler,
             router_release_timeout_sec=0.0,
         )
+
+    def test_router_gpu_return_respects_explicit_enforcement_for_both_release_paths(self) -> None:
+        for loaded in (True, False):
+            for strict in (False, True):
+                with self.subTest(loaded=loaded, strict=strict):
+                    spec, adapter, coordinator = self._coordinator(stopped=True)
+                    arbiter = RuntimeResourceArbiter()
+                    if loaded:
+                        coordinator.load(spec, spec.ocr_model.alias, arbiter=arbiter, service="ocr")
+                    else:
+                        coordinator.prepare(spec, arbiter=arbiter, service="ocr")
+
+                    absent = {"observed": False, "status": "unavailable"}
+                    with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: "1" if strict else ""}), mock.patch(
+                        "modules.utils.local_llama_router.coordinator.wait_for_router_vram_release",
+                        return_value=absent,
+                    ), mock.patch(
+                        "modules.utils.local_llama_router.coordinator.wait_for_router_container_stop_release",
+                        return_value=absent,
+                    ):
+                        if strict:
+                            with self.assertRaises(RouterReleaseError):
+                                coordinator.finish(arbiter=arbiter, service="ocr", stop_container=True)
+                            self.assertEqual(coordinator.snapshot().state, RouterState.RELEASE_FAILED)
+                            if loaded:
+                                self.assertEqual(arbiter.snapshot().active_model, "ocr")
+                        else:
+                            evidence = coordinator.finish(arbiter=arbiter, service="ocr", stop_container=True)
+                            self.assertFalse(evidence.verified)
+                            self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+                            self.assertIsNone(arbiter.snapshot().active_model)
+                    self.assertFalse(adapter.container_running)
 
     def test_normal_release_keeps_container_at_zero_loaded_models(self) -> None:
         spec, adapter, coordinator = self._coordinator()

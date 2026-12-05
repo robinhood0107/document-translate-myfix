@@ -24,6 +24,7 @@ ROUTER_OWNER_LABEL = "com.comictranslate.local-llama-router-owner"
 ROUTER_PAIR_LABEL = "com.comictranslate.local-llama-router-pair"
 ROUTER_FINGERPRINT_LABEL = "com.comictranslate.local-llama-router-fingerprint"
 ROUTER_PROJECT_LABEL = "com.docker.compose.project"
+ROUTER_SERVICE_LABEL = "com.docker.compose.service"
 ROUTER_OWNER_VALUE = "comic-translate-llamacpp-router-v2"
 ROUTER_PROJECT_NAME = "comic-translate-llama-router-v2"
 ROUTER_SERVICE_NAME = "llama-router"
@@ -45,6 +46,10 @@ class RouterPairKind(str, Enum):
     SPOTTING = "spotting"
     HUNYUAN = "hunyuan"
     MANGALMM = "mangalmm"
+
+    @property
+    def compose_project(self) -> str:
+        return f"{ROUTER_PROJECT_NAME}-{self.value}"
 
 
 @dataclass(frozen=True)
@@ -312,6 +317,10 @@ class RouterRuntimeContract:
     gemma_model: RouterModelMaterial
     ownership_labels: Mapping[str, str]
 
+    @property
+    def compose_project(self) -> str:
+        return self.ownership_labels[ROUTER_PROJECT_LABEL]
+
     def payload(self) -> dict[str, Any]:
         return {
             "contract_schema_version": ROUTER_CONTRACT_SCHEMA_VERSION,
@@ -358,12 +367,16 @@ def expected_router_server_args(pair: RouterPair) -> tuple[str, ...]:
 def router_ownership_labels(
     pair: RouterPair,
     fingerprint: str,
+    compose_project: str = ROUTER_PROJECT_NAME,
 ) -> dict[str, str]:
+    if compose_project not in {ROUTER_PROJECT_NAME, pair.kind.compose_project}:
+        raise ValueError("Router Compose project does not match the selected pair.")
     return {
         ROUTER_OWNER_LABEL: ROUTER_OWNER_VALUE,
         ROUTER_PAIR_LABEL: pair.kind.value,
         ROUTER_FINGERPRINT_LABEL: fingerprint,
-        ROUTER_PROJECT_LABEL: ROUTER_PROJECT_NAME,
+        ROUTER_PROJECT_LABEL: compose_project,
+        ROUTER_SERVICE_LABEL: ROUTER_SERVICE_NAME,
     }
 
 
@@ -388,7 +401,10 @@ def build_router_fingerprint(
     """Fingerprint every dependency that can change a model handoff."""
 
     command_sha256 = canonical_sha256(server_args)
-    labels = router_ownership_labels(pair, "<computed>")
+    project = resolved_compose_config.get("name", ROUTER_PROJECT_NAME)
+    labels = router_ownership_labels(pair, "<computed>", project)
+    # 서비스 이름은 구성에 포함되므로 기존 fingerprint의 라벨 형식을 유지한다.
+    del labels[ROUTER_SERVICE_LABEL]
     contract = RouterRuntimeContract(
         pair=pair,
         fingerprint="<computed>",
@@ -464,7 +480,9 @@ def build_router_contract(
         preset_sha256=preset_sha256,
         ocr_model=spec.ocr_model,
         gemma_model=spec.gemma_model,
-        ownership_labels=router_ownership_labels(spec.pair, fingerprint),
+        ownership_labels=router_ownership_labels(
+            spec.pair, fingerprint, resolved_compose_config.get("name", ROUTER_PROJECT_NAME),
+        ),
     )
 
 
