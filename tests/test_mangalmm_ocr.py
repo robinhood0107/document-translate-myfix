@@ -1007,6 +1007,7 @@ class MangaLMMOCRTests(unittest.TestCase):
 
         self.assertEqual(raw, "[]")
         payload = post.call_args.kwargs["json"]
+        self.assertEqual(payload["model"], "MangaLMM")
         content = payload["messages"][0]["content"]
         self.assertEqual(content[0]["type"], "image_url")
         self.assertTrue(content[0]["image_url"]["url"].startswith("data:image/png;base64,"))
@@ -1020,6 +1021,21 @@ class MangaLMMOCRTests(unittest.TestCase):
         self.assertEqual(payload["repeat_last_n"], 64)
         self.assertEqual(payload["seed"], 42)
         self.assertEqual(post.call_args.kwargs["timeout"], 60.0)
+
+    def test_request_response_text_leaves_custom_stream_model_selection_to_server(self) -> None:
+        engine = MangaLMMOCREngine()
+        engine.server_url = "http://localhost:29081/v1"
+        image = np.zeros((32, 32, 3), dtype=np.uint8)
+        with mock.patch.object(
+            engine, "_send_streaming_request", return_value=("[]", {})
+        ) as send:
+            engine._request_response_text(
+                image,
+                max_completion_tokens=1024,
+                prompt_text=engine.DENSE_PROMPT,
+                enable_repetition_guard=True,
+            )
+        self.assertNotIn("model", send.call_args.args[0])
 
     def test_request_response_text_applies_recovery_repeat_overrides(
         self,

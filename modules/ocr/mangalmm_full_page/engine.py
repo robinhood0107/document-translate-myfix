@@ -42,7 +42,7 @@ from modules.utils.ocr_quality import summarize_ocr_quality
 from modules.utils.textblock import TextBlock, ensure_text_block_id
 
 from ..base import OCREngine
-from .runtime import MANGALMM_MODEL_NAME
+from .runtime import MANGALMM_MODEL_ALIAS, MANGALMM_MODEL_NAME
 from .response_parser import (
     MANGALMM_RESPONSE_SCHEMA_VERSION,
     MangaLMMResponseContractError,
@@ -1860,6 +1860,8 @@ class MangaLMMOCREngine(OCREngine):
             "max_completion_tokens": int(max_completion_tokens),
             "seed": DEFAULT_MANGALMM_SEED,
         }
+        if self.server_url == DEFAULT_MANGALMM_SERVER_URL:
+            payload["model"] = MANGALMM_MODEL_ALIAS
         if enable_repetition_guard:
             response_text, metadata = self._send_streaming_request(payload)
             self.last_transport_metadata = metadata
