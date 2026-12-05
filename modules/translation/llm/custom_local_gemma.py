@@ -21,7 +21,10 @@ from ...utils.project_glossary import (
     normalize_project_glossary,
     project_glossary_sha256,
 )
-from ...utils.exceptions import LocalServiceConnectionError
+from ...utils.exceptions import (
+    LocalServiceConnectionError,
+    OperationCancelledError,
+)
 from ...utils.debug_artifacts import append_active_raw_response
 from ...utils.repetition_guard import guard_severe_repetition
 from ...utils.text_normalization import strip_unsafe_text_control_chars
@@ -209,6 +212,7 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
         self._runtime_ensure_callback: Callable[[], None] | None = None
         self._runtime_identity_provider: Callable[[], dict[str, Any] | None] | None = None
         self._runtime_inference_lease_factory: Callable[[], Any] | None = None
+        self._runtime_cancel_checker: Callable[[], bool] | None = None
         self._runtime_identity_snapshot: dict[str, Any] | None = None
         self._runtime_identity_snapshot_at = 0.0
         self._translation_memory_store: TranslationMemoryStore | None = None
@@ -284,14 +288,31 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
         ensure_runtime: Callable[[], None] | None,
         runtime_identity_provider: Callable[[], dict[str, Any] | None] | None,
         inference_lease_factory: Callable[[], Any] | None = None,
+        cancel_checker: Callable[[], bool] | None = None,
     ) -> None:
         self._runtime_ensure_callback = ensure_runtime
         self._runtime_identity_provider = runtime_identity_provider
         self._runtime_inference_lease_factory = inference_lease_factory
+        self._runtime_cancel_checker = cancel_checker
+
+    def set_runtime_ensure_callback(
+        self,
+        ensure_runtime: Callable[[], None] | None,
+    ) -> None:
+        self._runtime_ensure_callback = ensure_runtime
 
     def _runtime_inference_lease(self) -> Any:
         factory = self._runtime_inference_lease_factory
         return factory() if callable(factory) else nullcontext()
+
+    def _raise_if_runtime_cancelled(self) -> None:
+        checker = self._runtime_cancel_checker
+        try:
+            cancelled = bool(checker()) if callable(checker) else False
+        except Exception:
+            cancelled = False
+        if cancelled:
+            raise OperationCancelledError("Gemma translation was cancelled.")
 
     def configure_translation_memory(
         self,
@@ -1760,6 +1781,7 @@ class CustomLocalGemmaTranslation(BaseLLMTranslation):
             for attempt_index in range(max(1, int(self.request_retry_total_attempts))):
                 self._current_benchmark_stats["gemma_http_attempt_count"] += 1
                 try:
+                    self._raise_if_runtime_cancelled()
                     with self._runtime_inference_lease():
                         response = requests.post(
                             f"{self.api_base_url}/chat/completions",

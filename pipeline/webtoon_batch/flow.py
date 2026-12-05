@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import logging
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
@@ -15,6 +16,11 @@ from modules.utils.block_geometry import (
     map_block_bbox_fields,
 )
 from modules.utils.pipeline_config import get_inpainter_runtime
+from modules.utils.image_safety import (
+    ESTIMATED_PEAK_BYTES_PER_PIXEL,
+    classify_memory_error,
+    wait_for_host_memory_headroom,
+)
 from modules.utils.textblock import (
     sort_blk_list,
     text_block_identity_map,
@@ -239,7 +245,66 @@ class FlowMixin:
             total_images=total_images,
             virtual_id=vpage.virtual_id,
         )
-        image = self._read_virtual_image(vpage)
+        decode_memory_error_type = None
+        try:
+            image = self._read_virtual_image(vpage)
+        except Exception as decode_error:
+            if classify_memory_error(decode_error) != "host":
+                raise
+            decode_memory_error_type = type(decode_error).__name__
+        if decode_memory_error_type:
+            required_bytes = int(
+                vpage.physical_width
+                * vpage.physical_height
+                * ESTIMATED_PEAK_BYTES_PER_PIXEL
+                / 0.70
+            )
+            gc.collect()
+            recovery = wait_for_host_memory_headroom(
+                required_bytes,
+                cancel_checker=self._is_cancelled,
+            )
+            retry_error_type = decode_memory_error_type
+            if recovery.ready:
+                try:
+                    image = self._read_virtual_image(vpage)
+                except Exception as error:
+                    if classify_memory_error(error) != "host":
+                        raise
+                    retry_error_type = type(error).__name__
+                else:
+                    retry_error_type = None
+            if retry_error_type:
+                failure_reason = "Host memory remained insufficient while decoding this page."
+                self._emit_benchmark_event(
+                    "page_failed",
+                    image_path=record["path"],
+                    image_index=record["selected_index"],
+                    total_images=total_images,
+                    failed_stage="decode",
+                    reason=failure_reason,
+                    memory_error_kind="host",
+                    memory_error_type=retry_error_type,
+                    memory_retry_count=int(recovery.ready),
+                    memory_wait_checks=recovery.checks,
+                    memory_wait_seconds=round(recovery.waited_seconds, 3),
+                    memory_required_bytes=required_bytes,
+                    memory_headroom_bytes=recovery.snapshot.admission_available_bytes,
+                    virtual_id=vpage.virtual_id,
+                )
+                raise MemoryError(failure_reason) from None
+            self._emit_benchmark_event(
+                "decode_memory_retry",
+                image_path=record["path"],
+                image_index=record["selected_index"],
+                total_images=total_images,
+                memory_retry_count=1,
+                memory_wait_checks=recovery.checks,
+                memory_wait_seconds=round(recovery.waited_seconds, 3),
+                memory_required_bytes=required_bytes,
+                memory_headroom_bytes=recovery.snapshot.admission_available_bytes,
+                virtual_id=vpage.virtual_id,
+            )
         if image is None:
             logger.error("Failed to load virtual image: %s", vpage.virtual_id)
             record["skip_only"] = True
@@ -443,6 +508,7 @@ class FlowMixin:
             self.final_patches_for_save[image_path] = []
             self.main_page.render_state_ready.emit(image_path)
             self._save_final_rendered_page(selected_index, image_path, timestamp)
+            self.final_patches_for_save.pop(image_path, None)
             self._emit_progress(selected_index, total_images, 10, False)
             self._emit_benchmark_event(
                 "page_done",
@@ -496,6 +562,17 @@ class FlowMixin:
             len(patches),
         )
         self._save_final_rendered_page(selected_index, image_path, timestamp)
+        self.final_patches_for_save.pop(image_path, None)
+        debug_state = page_state.get("inpaint_debug_state")
+        if isinstance(debug_state, dict):
+            for key in ("raw_mask", "final_mask"):
+                if isinstance(debug_state.get(key), np.ndarray):
+                    debug_state[key] = None
+            mask_details = debug_state.get("mask_details")
+            if isinstance(mask_details, dict):
+                for key, value in tuple(mask_details.items()):
+                    if isinstance(value, np.ndarray):
+                        mask_details[key] = None
         self._emit_benchmark_event(
             "render_end",
             image_path=image_path,
@@ -704,6 +781,10 @@ class FlowMixin:
                         total_images=total_images,
                         timestamp=timestamp,
                     )
+                    page_data = page_accum[current_record["path"]]
+                    page_data["blocks"].clear()
+                    page_data["patches"].clear()
+                    page_data["debug"] = None
                     cached_current = next_record
                     continue
 
@@ -827,8 +908,17 @@ class FlowMixin:
                         total_images=total_images,
                         timestamp=timestamp,
                     )
+                    page_data = page_accum[current_record["path"]]
+                    page_data["blocks"].clear()
+                    page_data["patches"].clear()
+                    page_data["debug"] = None
 
                 cached_current = next_record
+                current_record["image"] = None
+                current_record["detected_blocks"] = []
+                current_record["exclude_indices_from_prev"] = set()
+                ocr_image = raw_mask = mask = inpainted = None
+                cleanup_stats = mask_blocks = mask_details = None
 
             logger.info("Seam-aware virtual streaming webtoon batch processing completed.")
             self._emit_benchmark_event("webtoon_run_done", total_images=total_images)

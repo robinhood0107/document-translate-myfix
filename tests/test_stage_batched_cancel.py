@@ -155,7 +155,7 @@ class StageBatchedCancellationTests(unittest.TestCase):
                 processor._finalize_batch_run = mock.Mock()
 
                 with mock.patch(
-                    "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                    "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                     return_value=None,
                 ):
                     if requested:
@@ -836,6 +836,7 @@ class StageBatchedCancellationTests(unittest.TestCase):
             image_name="page.png",
             source_lang="Japanese",
             target_lang="Korean",
+            source_pixel_count=20 * 20,
         )
         identity = {
             "detector": "RT-DETR-v2",
@@ -917,6 +918,7 @@ class StageBatchedCancellationTests(unittest.TestCase):
             image_name="page.png",
             source_lang="Japanese",
             target_lang="Korean",
+            source_pixel_count=20 * 20,
         )
 
         with mock.patch(

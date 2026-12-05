@@ -1858,6 +1858,102 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
 
 
 class LocalLlamaRouterManagerBoundaryTests(unittest.TestCase):
+    def test_stage_gemma_ensure_skips_only_the_captured_router_generation(self) -> None:
+        spec = _spec()
+        first = SimpleNamespace(
+            state=RouterState.GEMMA_LOADED,
+            pair=spec.pair.kind.value,
+            loaded_model=DEFAULT_GEMMA_ROUTER_MODEL,
+            accepting_requests=True,
+            model_generation=4,
+            container_generation=2,
+            fingerprint="example-router-fingerprint",
+        )
+        changed = SimpleNamespace(
+            state=RouterState.GEMMA_LOADED,
+            pair=spec.pair.kind.value,
+            loaded_model=DEFAULT_GEMMA_ROUTER_MODEL,
+            accepting_requests=True,
+            model_generation=5,
+            container_generation=2,
+            fingerprint="example-router-fingerprint",
+        )
+        coordinator = mock.MagicMock()
+        coordinator.current_pair_for_gemma.return_value = spec.pair
+        coordinator.snapshot.side_effect = [first, first, changed, changed, changed]
+        manager = LocalGemmaRuntimeManager(router_coordinator=coordinator)
+        manager.set_router_spec(spec)
+        manager._router_pair = spec.pair
+        manager.ensure_server = mock.Mock()
+        arbiter = object()
+        settings = _RouterSettingsPage()
+        progress = mock.Mock()
+
+        result = manager.stage_run_runtime_ensure(
+            settings,
+            resource_arbiter=arbiter,
+            runtime_service="gemma",
+            cancel_checker=lambda: False,
+            progress_callback=progress,
+        )
+        self.assertIsNotNone(result)
+        ensure, counts = result
+
+        ensure()
+        ensure()
+        ensure()
+
+        self.assertEqual(
+            counts,
+            {"verified_skip_count": 2, "fallback_ensure_count": 1},
+        )
+        manager.ensure_server.assert_called_once_with(
+            settings,
+            progress_callback=progress,
+            cancel_checker=mock.ANY,
+            resource_arbiter=arbiter,
+            runtime_service="gemma",
+        )
+
+    def test_stage_gemma_ensure_checks_cancellation_before_reuse(self) -> None:
+        spec = _spec()
+        snapshot = SimpleNamespace(
+            state=RouterState.GEMMA_LOADED,
+            pair=spec.pair.kind.value,
+            loaded_model=DEFAULT_GEMMA_ROUTER_MODEL,
+            accepting_requests=True,
+            model_generation=4,
+            container_generation=2,
+            fingerprint="example-router-fingerprint",
+        )
+        coordinator = mock.MagicMock()
+        coordinator.current_pair_for_gemma.return_value = spec.pair
+        coordinator.snapshot.return_value = snapshot
+        manager = LocalGemmaRuntimeManager(router_coordinator=coordinator)
+        manager.set_router_spec(spec)
+        manager._router_pair = spec.pair
+        manager.ensure_server = mock.Mock()
+        cancelled = False
+        result = manager.stage_run_runtime_ensure(
+            _RouterSettingsPage(),
+            resource_arbiter=object(),
+            runtime_service="gemma",
+            cancel_checker=lambda: cancelled,
+            progress_callback=None,
+        )
+        self.assertIsNotNone(result)
+        ensure, counts = result
+        cancelled = True
+
+        with self.assertRaises(OperationCancelledError):
+            ensure()
+
+        manager.ensure_server.assert_not_called()
+        self.assertEqual(
+            counts,
+            {"verified_skip_count": 0, "fallback_ensure_count": 0},
+        )
+
     def test_router_owner_service_uses_the_loaded_gemma_lease(self) -> None:
         spec = _spec()
         coordinator = mock.MagicMock()

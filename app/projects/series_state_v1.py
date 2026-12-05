@@ -86,6 +86,15 @@ def _sha256_bytes(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def _hash_stream(handle) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    size = 0
+    for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+        digest.update(chunk)
+        size += len(chunk)
+    return digest.hexdigest(), size
+
+
 def _read_file_bytes(path: str) -> bytes:
     with open(path, "rb") as fh:
         return fh.read()
@@ -498,6 +507,85 @@ def _load_embedded_projects(file_name: str) -> dict[str, dict[str, object]]:
         conn.close()
 
 
+def _update_series_snapshot_metadata(
+    file_name: str,
+    *,
+    manifest: dict[str, object] | None = None,
+    items: list[dict[str, object]] | None = None,
+) -> dict[str, object]:
+    conn = sqlite3.connect(file_name, timeout=30.0)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            manifest_row = conn.execute(
+                "SELECT manifest_blob FROM series_manifest WHERE id = 1"
+            ).fetchone()
+            if manifest_row is None:
+                raise ValueError("Invalid .seriesctpr: missing manifest")
+            next_manifest = msgpack.unpackb(manifest_row[0], raw=False)
+            if manifest is not None:
+                next_manifest.update(dict(manifest))
+            next_manifest["updated_at"] = _now_iso()
+            next_manifest["series_settings"] = normalize_series_settings(
+                next_manifest.get("series_settings")
+                if isinstance(next_manifest.get("series_settings"), dict)
+                else None
+            )
+            next_manifest["global_settings"] = normalize_series_global_settings(
+                next_manifest.get("global_settings")
+                if isinstance(next_manifest.get("global_settings"), dict)
+                else None
+            )
+            next_manifest["series_queue_runtime"] = normalize_series_queue_runtime(
+                next_manifest.get("series_queue_runtime")
+                if isinstance(next_manifest.get("series_queue_runtime"), dict)
+                else None
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO series_manifest(id, manifest_blob) VALUES(1, ?)",
+                (sqlite3.Binary(msgpack.packb(next_manifest, use_bin_type=True)),),
+            )
+            if items is not None:
+                next_items = [dict(item) for item in items]
+                item_ids = {str(item["series_item_id"]) for item in next_items}
+                existing_ids = [
+                    str(row[0])
+                    for row in conn.execute("SELECT series_item_id FROM series_items")
+                ]
+                for item_id in existing_ids:
+                    if item_id not in item_ids:
+                        conn.execute(
+                            "DELETE FROM series_items WHERE series_item_id = ?",
+                            (item_id,),
+                        )
+                for item in next_items:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO series_items(series_item_id, item_blob) VALUES(?, ?)",
+                        (
+                            str(item["series_item_id"]),
+                            sqlite3.Binary(msgpack.packb(item, use_bin_type=True)),
+                        ),
+                    )
+                referenced_hashes = {
+                    str(item.get("embedded_project_blob_hash") or "").strip()
+                    for item in next_items
+                    if str(item.get("embedded_project_blob_hash") or "").strip()
+                }
+                project_hashes = [
+                    str(row[0])
+                    for row in conn.execute("SELECT project_hash FROM embedded_projects")
+                ]
+                for project_hash in project_hashes:
+                    if project_hash not in referenced_hashes:
+                        conn.execute(
+                            "DELETE FROM embedded_projects WHERE project_hash = ?",
+                            (project_hash,),
+                        )
+            return next_manifest
+    finally:
+        conn.close()
+
+
 def _write_series_snapshot(
     file_name: str,
     *,
@@ -745,8 +833,9 @@ def load_series_project(file_name: str) -> dict[str, object]:
 
 
 def load_series_project_blob(file_name: str, project_hash: str) -> bytes:
-    conn = sqlite3.connect(file_name, timeout=30.0)
+    conn: sqlite3.Connection | None = None
     try:
+        conn = sqlite3.connect(file_name, timeout=30.0)
         row = conn.execute(
             "SELECT project_blob FROM embedded_projects WHERE project_hash = ?",
             (project_hash,),
@@ -755,7 +844,8 @@ def load_series_project_blob(file_name: str, project_hash: str) -> bytes:
             raise KeyError(project_hash)
         return bytes(row[0])
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def materialize_series_child_project(
@@ -767,15 +857,56 @@ def materialize_series_child_project(
     blob_hash = str(item.get("embedded_project_blob_hash") or "")
     if not blob_hash:
         raise ValueError("Series item is missing embedded project hash")
-    payload = load_series_project_blob(file_name, blob_hash)
     work_dir = temp_dir or tempfile.mkdtemp(prefix="series_child_materialized_")
     os.makedirs(work_dir, exist_ok=True)
     target_path = os.path.join(
         work_dir,
         f"{os.path.splitext(str(item.get('display_name') or item.get('series_item_id') or 'child'))[0]}{PROJECT_FILE_EXT}",
     )
-    with open(target_path, "wb") as fh:
-        fh.write(payload)
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(target_path)}.",
+        suffix=".partial",
+        dir=work_dir,
+    )
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(file_name, timeout=30.0)
+        row = conn.execute(
+            "SELECT rowid, project_size FROM embedded_projects WHERE project_hash = ?",
+            (blob_hash,),
+        ).fetchone()
+        if row is None:
+            raise KeyError(blob_hash)
+        digest = hashlib.sha256()
+        copied = 0
+        with os.fdopen(fd, "wb") as output, conn.blobopen(
+            "embedded_projects",
+            "project_blob",
+            int(row[0]),
+            readonly=True,
+        ) as blob:
+            for chunk in iter(lambda: blob.read(1024 * 1024), b""):
+                output.write(chunk)
+                digest.update(chunk)
+                copied += len(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        if copied != int(row[1]) or digest.hexdigest() != blob_hash:
+            raise ValueError("Embedded child project failed integrity verification")
+        os.replace(temporary_path, target_path)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.remove(temporary_path)
+        except OSError:
+            pass
+        raise
+    finally:
+        if conn is not None:
+            conn.close()
     return target_path
 
 
@@ -786,33 +917,23 @@ def save_series_manifest(
     items: list[dict[str, object]] | None = None,
     embedded_projects: dict[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
+    if embedded_projects is None:
+        return _update_series_snapshot_metadata(
+            file_name,
+            manifest=manifest,
+            items=items,
+        )
     state = load_series_project(file_name)
     next_manifest = dict(state["manifest"])
     if manifest is not None:
         next_manifest.update(dict(manifest))
     next_manifest["updated_at"] = _now_iso()
-    next_manifest["series_settings"] = normalize_series_settings(
-        next_manifest.get("series_settings")
-        if isinstance(next_manifest.get("series_settings"), dict)
-        else None
-    )
-    next_manifest["global_settings"] = normalize_series_global_settings(
-        next_manifest.get("global_settings")
-        if isinstance(next_manifest.get("global_settings"), dict)
-        else None
-    )
-    next_manifest["series_queue_runtime"] = normalize_series_queue_runtime(
-        next_manifest.get("series_queue_runtime")
-        if isinstance(next_manifest.get("series_queue_runtime"), dict)
-        else None
-    )
     next_items = list(items) if items is not None else list(state["items"])
-    next_projects = embedded_projects or _load_embedded_projects(file_name)
     _write_series_snapshot(
         file_name,
         manifest=next_manifest,
         items=next_items,
-        embedded_projects=next_projects,
+        embedded_projects=embedded_projects,
     )
     return next_manifest
 
@@ -862,13 +983,21 @@ def normalize_series_recovery_state(
         for item_id, item in item_by_id.items()
         if str(item.get("status") or "").strip().lower() == SERIES_QUEUE_STATUS_RUNNING
     ]
+    changed = False
     active_item_id = str(queue_runtime.get("active_item_id") or "").strip() or None
+    if active_item_id:
+        active_item = item_by_id.get(active_item_id)
+        if active_item is None or str(active_item.get("status") or "").lower() not in {
+            SERIES_QUEUE_STATUS_PENDING,
+            SERIES_QUEUE_STATUS_RUNNING,
+        }:
+            active_item_id = None
+            changed = True
     should_pause = bool(
         queue_runtime.get("queue_state") == SERIES_QUEUE_STATE_RUNNING
         or active_item_id
         or running_item_ids
     )
-    changed = False
 
     if should_pause:
         for item_id in running_item_ids:
@@ -897,7 +1026,7 @@ def normalize_series_recovery_state(
         queue_runtime["queue_state"] = SERIES_QUEUE_STATE_PAUSED
         queue_runtime["pause_requested"] = False
         queue_runtime["pending_item_ids"] = pending_ids
-        queue_runtime["active_item_id"] = None
+        queue_runtime["active_item_id"] = active_item_id
         changed = True
 
     next_manifest["series_queue_runtime"] = normalize_series_queue_runtime(queue_runtime)
@@ -947,37 +1076,102 @@ def update_series_child_from_file(
     series_item_id: str,
     child_project_path: str,
 ) -> dict[str, object]:
-    payload = _read_file_bytes(child_project_path)
-    new_hash = _sha256_bytes(payload)
-    state = load_series_project(file_name)
-    items = list(state["items"])
-    target_item = None
-    for item in items:
-        if str(item.get("series_item_id")) == str(series_item_id):
-            target_item = item
-            break
-    if target_item is None:
-        raise KeyError(series_item_id)
+    with open(child_project_path, "rb") as source:
+        new_hash, project_size = _hash_stream(source)
+        source.seek(0)
+        conn = sqlite3.connect(file_name, timeout=30.0)
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                item_row = conn.execute(
+                    "SELECT item_blob FROM series_items WHERE series_item_id = ?",
+                    (str(series_item_id),),
+                ).fetchone()
+                if item_row is None:
+                    raise KeyError(series_item_id)
+                target_item = msgpack.unpackb(item_row[0], raw=False)
+                existing = conn.execute(
+                    "SELECT rowid, project_size FROM embedded_projects WHERE project_hash = ?",
+                    (new_hash,),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "INSERT INTO embedded_projects(project_hash, display_name, project_size, project_blob) VALUES(?, ?, ?, zeroblob(?))",
+                        (
+                            new_hash,
+                            str(target_item.get("display_name") or os.path.basename(child_project_path)),
+                            project_size,
+                            project_size,
+                        ),
+                    )
+                    rowid = conn.execute(
+                        "SELECT rowid FROM embedded_projects WHERE project_hash = ?",
+                        (new_hash,),
+                    ).fetchone()[0]
+                    with conn.blobopen(
+                        "embedded_projects",
+                        "project_blob",
+                        int(rowid),
+                        readonly=False,
+                    ) as blob:
+                        while chunk := source.read(1024 * 1024):
+                            blob.write(chunk)
+                elif int(existing[1]) != project_size:
+                    raise ValueError("Existing embedded child project size does not match its hash")
+                else:
+                    digest = hashlib.sha256()
+                    copied = 0
+                    with conn.blobopen(
+                        "embedded_projects",
+                        "project_blob",
+                        int(existing[0]),
+                        readonly=True,
+                    ) as blob:
+                        for chunk in iter(lambda: blob.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                            copied += len(chunk)
+                    if copied != project_size or digest.hexdigest() != new_hash:
+                        raise ValueError("Existing embedded child project failed integrity verification")
 
-    target_item["embedded_project_blob_hash"] = new_hash
-    target_item["updated_at"] = _now_iso()
-
-    manifest = dict(state["manifest"])
-    manifest["updated_at"] = _now_iso()
-    project_map = _load_embedded_projects(file_name)
-    project_map[new_hash] = {
-        "project_hash": new_hash,
-        "display_name": str(target_item.get("display_name") or os.path.basename(child_project_path)),
-        "project_size": len(payload),
-        "project_blob": payload,
-    }
-    _write_series_snapshot(
-        file_name,
-        manifest=manifest,
-        items=items,
-        embedded_projects=project_map,
-    )
-    return target_item
+                target_item["embedded_project_blob_hash"] = new_hash
+                target_item["updated_at"] = _now_iso()
+                conn.execute(
+                    "UPDATE series_items SET item_blob = ? WHERE series_item_id = ?",
+                    (
+                        sqlite3.Binary(msgpack.packb(target_item, use_bin_type=True)),
+                        str(series_item_id),
+                    ),
+                )
+                manifest_row = conn.execute(
+                    "SELECT manifest_blob FROM series_manifest WHERE id = 1"
+                ).fetchone()
+                if manifest_row is None:
+                    raise ValueError("Invalid .seriesctpr: missing manifest")
+                manifest = msgpack.unpackb(manifest_row[0], raw=False)
+                manifest["updated_at"] = _now_iso()
+                conn.execute(
+                    "UPDATE series_manifest SET manifest_blob = ? WHERE id = 1",
+                    (sqlite3.Binary(msgpack.packb(manifest, use_bin_type=True)),),
+                )
+                referenced_hashes = {
+                    str(item.get("embedded_project_blob_hash") or "").strip()
+                    for (item_blob,) in conn.execute(
+                        "SELECT item_blob FROM series_items"
+                    )
+                    for item in [msgpack.unpackb(item_blob, raw=False)]
+                    if str(item.get("embedded_project_blob_hash") or "").strip()
+                }
+                for (project_hash,) in list(
+                    conn.execute("SELECT project_hash FROM embedded_projects")
+                ):
+                    if str(project_hash) not in referenced_hashes:
+                        conn.execute(
+                            "DELETE FROM embedded_projects WHERE project_hash = ?",
+                            (str(project_hash),),
+                        )
+            return target_item
+        finally:
+            conn.close()
 
 
 def update_series_queue_runtime(
@@ -996,40 +1190,56 @@ def update_series_queue_runtime(
     last_run_finished_at: str | None | object = _UNSET,
     last_run_summary: dict[str, object] | object = _UNSET,
 ) -> dict[str, object]:
-    state = load_series_project(file_name)
-    manifest = dict(state["manifest"])
-    queue_runtime = normalize_series_queue_runtime(manifest.get("series_queue_runtime"))
-    if queue_state is not _UNSET:
-        queue_runtime["queue_state"] = queue_state
-    if pause_requested is not _UNSET:
-        queue_runtime["pause_requested"] = bool(pause_requested)
-    if pending_item_ids is not _UNSET:
-        queue_runtime["pending_item_ids"] = list(pending_item_ids or [])
-    if active_item_id is not _UNSET:
-        queue_runtime["active_item_id"] = active_item_id
-    if failed_item_ids is not _UNSET:
-        queue_runtime["failed_item_ids"] = list(failed_item_ids or [])
-    if skipped_item_ids is not _UNSET:
-        queue_runtime["skipped_item_ids"] = list(skipped_item_ids or [])
-    if failed_item_id is not _UNSET:
-        queue_runtime["failed_item_id"] = failed_item_id
-    if completed_item_ids is not _UNSET:
-        queue_runtime["completed_item_ids"] = list(completed_item_ids or [])
-    if retry_remaining_by_item is not _UNSET:
-        queue_runtime["retry_remaining_by_item"] = dict(retry_remaining_by_item or {})
-    if last_run_started_at is not _UNSET:
-        queue_runtime["last_run_started_at"] = last_run_started_at
-    if last_run_finished_at is not _UNSET:
-        queue_runtime["last_run_finished_at"] = last_run_finished_at
-    if last_run_summary is not _UNSET:
-        queue_runtime["last_run_summary"] = (
-            normalize_series_run_summary(last_run_summary)
-            if isinstance(last_run_summary, dict)
-            else default_series_run_summary()
-        )
-    manifest["series_queue_runtime"] = queue_runtime
-    save_series_manifest(file_name, manifest=manifest, items=state["items"])
-    return manifest
+    conn = sqlite3.connect(file_name, timeout=30.0)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT manifest_blob FROM series_manifest WHERE id = 1"
+            ).fetchone()
+            if row is None:
+                raise ValueError("Invalid .seriesctpr: missing manifest")
+            manifest = msgpack.unpackb(row[0], raw=False)
+            queue_runtime = normalize_series_queue_runtime(
+                manifest.get("series_queue_runtime")
+            )
+            if queue_state is not _UNSET:
+                queue_runtime["queue_state"] = queue_state
+            if pause_requested is not _UNSET:
+                queue_runtime["pause_requested"] = bool(pause_requested)
+            if pending_item_ids is not _UNSET:
+                queue_runtime["pending_item_ids"] = list(pending_item_ids or [])
+            if active_item_id is not _UNSET:
+                queue_runtime["active_item_id"] = active_item_id
+            if failed_item_ids is not _UNSET:
+                queue_runtime["failed_item_ids"] = list(failed_item_ids or [])
+            if skipped_item_ids is not _UNSET:
+                queue_runtime["skipped_item_ids"] = list(skipped_item_ids or [])
+            if failed_item_id is not _UNSET:
+                queue_runtime["failed_item_id"] = failed_item_id
+            if completed_item_ids is not _UNSET:
+                queue_runtime["completed_item_ids"] = list(completed_item_ids or [])
+            if retry_remaining_by_item is not _UNSET:
+                queue_runtime["retry_remaining_by_item"] = dict(retry_remaining_by_item or {})
+            if last_run_started_at is not _UNSET:
+                queue_runtime["last_run_started_at"] = last_run_started_at
+            if last_run_finished_at is not _UNSET:
+                queue_runtime["last_run_finished_at"] = last_run_finished_at
+            if last_run_summary is not _UNSET:
+                queue_runtime["last_run_summary"] = (
+                    normalize_series_run_summary(last_run_summary)
+                    if isinstance(last_run_summary, dict)
+                    else default_series_run_summary()
+                )
+            manifest["series_queue_runtime"] = normalize_series_queue_runtime(queue_runtime)
+            manifest["updated_at"] = _now_iso()
+            conn.execute(
+                "UPDATE series_manifest SET manifest_blob = ? WHERE id = 1",
+                (sqlite3.Binary(msgpack.packb(manifest, use_bin_type=True)),),
+            )
+        return manifest
+    finally:
+        conn.close()
 
 
 def update_series_navigation_history(
@@ -1038,14 +1248,15 @@ def update_series_navigation_history(
     back: list[dict[str, object]],
     forward: list[dict[str, object]],
 ) -> dict[str, object]:
-    state = load_series_project(file_name)
-    manifest = dict(state["manifest"])
-    manifest["series_navigation_history"] = {
-        "back": list(back),
-        "forward": list(forward),
-    }
-    save_series_manifest(file_name, manifest=manifest, items=state["items"])
-    return manifest
+    return save_series_manifest(
+        file_name,
+        manifest={
+            "series_navigation_history": {
+                "back": list(back),
+                "forward": list(forward),
+            }
+        },
+    )
 
 
 def update_series_global_settings(
@@ -1096,17 +1307,45 @@ def update_series_item_status(
     series_item_id: str,
     status: str,
 ) -> list[dict[str, object]]:
-    state = load_series_project(file_name)
-    items = list(state["items"])
-    for item in items:
-        if str(item.get("series_item_id")) == str(series_item_id):
+    conn = sqlite3.connect(file_name, timeout=30.0)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT item_blob FROM series_items WHERE series_item_id = ?",
+                (str(series_item_id),),
+            ).fetchone()
+            if row is None:
+                raise KeyError(series_item_id)
+            item = msgpack.unpackb(row[0], raw=False)
             item["status"] = str(status)
             item["updated_at"] = _now_iso()
-            break
-    else:
-        raise KeyError(series_item_id)
-    save_series_manifest(file_name, manifest=state["manifest"], items=items)
-    return items
+            conn.execute(
+                "UPDATE series_items SET item_blob = ? WHERE series_item_id = ?",
+                (
+                    sqlite3.Binary(msgpack.packb(item, use_bin_type=True)),
+                    str(series_item_id),
+                ),
+            )
+            manifest_row = conn.execute(
+                "SELECT manifest_blob FROM series_manifest WHERE id = 1"
+            ).fetchone()
+            if manifest_row is None:
+                raise ValueError("Invalid .seriesctpr: missing manifest")
+            manifest = msgpack.unpackb(manifest_row[0], raw=False)
+            manifest["updated_at"] = _now_iso()
+            conn.execute(
+                "UPDATE series_manifest SET manifest_blob = ? WHERE id = 1",
+                (sqlite3.Binary(msgpack.packb(manifest, use_bin_type=True)),),
+            )
+            items = [
+                msgpack.unpackb(item_row[0], raw=False)
+                for item_row in conn.execute("SELECT item_blob FROM series_items")
+            ]
+            items.sort(key=lambda current: int(current.get("queue_index", 0)))
+        return items
+    finally:
+        conn.close()
 
 
 def update_series_item_manual_status(
@@ -1199,8 +1438,11 @@ def update_series_item_manual_status(
         }
     )
     manifest["series_queue_runtime"] = normalize_series_queue_runtime(queue_runtime)
-    manifest["updated_at"] = _now_iso()
-    save_series_manifest(file_name, manifest=manifest, items=items)
+    manifest = save_series_manifest(
+        file_name,
+        manifest={"series_queue_runtime": manifest["series_queue_runtime"]},
+        items=items,
+    )
     return {
         "manifest": manifest,
         "items": items,
@@ -1235,7 +1477,7 @@ def update_series_items_order(
         item["updated_at"] = _now_iso()
         ordered_items.append(item)
 
-    save_series_manifest(file_name, manifest=state["manifest"], items=ordered_items)
+    save_series_manifest(file_name, items=ordered_items)
     return ordered_items
 
 
@@ -1249,5 +1491,5 @@ def remove_series_item(file_name: str, series_item_id: str) -> list[dict[str, ob
     for index, item in enumerate(items, start=1):
         item["queue_index"] = index
         item["updated_at"] = _now_iso()
-    save_series_manifest(file_name, manifest=state["manifest"], items=items)
+    save_series_manifest(file_name, items=items)
     return items

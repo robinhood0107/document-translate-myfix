@@ -206,6 +206,7 @@ class ComicTranslate(ComicTranslateUI):
         self._batch_archive_finalizing = False
         self._batch_failed = False
         self._active_batch_callback_token = None
+        self._active_batch_series_item_id = None
         self._active_batch_operation_callback = None
         self._active_stage_run_processor = None
         self._active_stage_run_token = None
@@ -1654,9 +1655,21 @@ class ComicTranslate(ComicTranslateUI):
             event.pop("preview_path", None)
             preview_path = ""
         if preview_path:
-            self._last_runtime_preview_path = preview_path
-            self._last_runtime_preview_kind = preview_kind
-            self._last_runtime_preview_page_index = page_index
+            if (
+                preview_kind == "source_fallback"
+                and preview_path == self._last_runtime_preview_path
+                and preview_kind == self._last_runtime_preview_kind
+                and page_index == self._last_runtime_preview_page_index
+            ):
+                event.pop("preview_path", None)
+            else:
+                self._last_runtime_preview_path = preview_path
+                self._last_runtime_preview_kind = preview_kind
+                self._last_runtime_preview_page_index = page_index
+        elif event.get("clear_preview") and "preview_path" in event:
+            self._last_runtime_preview_path = ""
+            self._last_runtime_preview_kind = ""
+            self._last_runtime_preview_page_index = None
         self._follow_runtime_page(event)
         self._ensure_automatic_progress_dialog().update_event(event)
         self._log_runtime_progress(event)
@@ -2624,6 +2637,7 @@ class ComicTranslate(ComicTranslateUI):
         stage_processor = getattr(self, "_active_stage_run_processor", None)
         stage_token = getattr(self, "_active_stage_run_token", None)
         self._active_batch_callback_token = None
+        self._active_batch_series_item_id = None
         self._active_batch_operation_callback = None
         self._active_stage_run_processor = None
         self._active_stage_run_token = None
@@ -2670,6 +2684,12 @@ class ComicTranslate(ComicTranslateUI):
 
         callback_token = object()
         self._active_batch_callback_token = callback_token
+        self._active_batch_series_item_id = (
+            str(getattr(getattr(self, "series_ctrl", None), "active_child_item_id", "") or "")
+            or None
+            if run_type == "series_queue"
+            else None
+        )
         self._batch_active = True
         self._batch_archive_finalizing = False
         execution_settings = None
@@ -3164,12 +3184,16 @@ class ComicTranslate(ComicTranslateUI):
             ),
         )
         try:
-            self.series_ctrl.on_batch_process_finished(
-                was_cancelled=was_cancelled,
-                failed=queue_failed,
-                was_paused=was_paused,
-                retry_allowed=retry_allowed,
-            )
+            series_finish_kwargs = {
+                "was_cancelled": was_cancelled,
+                "failed": queue_failed,
+                "was_paused": was_paused,
+                "retry_allowed": retry_allowed,
+            }
+            series_item_id = getattr(self, "_active_batch_series_item_id", None)
+            if series_item_id is not None:
+                series_finish_kwargs["series_item_id"] = series_item_id
+            self.series_ctrl.on_batch_process_finished(**series_finish_kwargs)
         except Exception:
             logger.debug("Series queue completion hook failed.", exc_info=True)
 

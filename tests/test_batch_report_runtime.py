@@ -50,6 +50,101 @@ class BatchReportRuntimeTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
+    def test_runtime_progress_reuses_the_same_preview_without_skipping_events(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from controller import ComicTranslate
+
+        class _Tracker:
+            def enrich(self, payload):
+                return dict(payload)
+
+        panel = SimpleNamespace(update_event=mock.Mock())
+        controller = SimpleNamespace(
+            _is_shutting_down=False,
+            _batch_cancel_requested=False,
+            _automatic_progress_tracker=_Tracker(),
+            _last_runtime_preview_path="",
+            _last_runtime_preview_kind="",
+            _last_runtime_preview_page_index=None,
+            _follow_runtime_page=mock.Mock(),
+            _ensure_automatic_progress_dialog=lambda: panel,
+            _log_runtime_progress=mock.Mock(),
+        )
+        base_event = {
+            "phase": "pipeline",
+            "service": "batch",
+            "status": "running",
+            "step_key": "detection",
+            "stage_name": "detection",
+            "page_index": 0,
+            "page_total": 2,
+            "image_name": "page-001.png",
+            "preview_path": "example_source_chapter/page-001.png",
+            "preview_kind": "source_fallback",
+        }
+
+        ComicTranslate.on_runtime_progress_update(controller, base_event)
+        ComicTranslate.on_runtime_progress_update(
+            controller,
+            {**base_event, "step_key": "ocr", "stage_name": "ocr", "message": "OCR"},
+        )
+        ComicTranslate.on_runtime_progress_update(
+            controller,
+            {**base_event, "page_index": 1, "image_name": "page-002.png"},
+        )
+        ComicTranslate.on_runtime_progress_update(
+            controller,
+            {
+                **base_event,
+                "page_index": 1,
+                "preview_path": "",
+                "clear_preview": True,
+            },
+        )
+        ComicTranslate.on_runtime_progress_update(
+            controller,
+            {
+                **base_event,
+                "page_index": 1,
+                "image_name": "page-002.png",
+                "message": "latest progress",
+            },
+        )
+        for status, step_key in (
+            ("completed", "page_done"),
+            ("cancelled", "done"),
+            ("failed", "failure"),
+        ):
+            ComicTranslate.on_runtime_progress_update(
+                controller,
+                {
+                    **base_event,
+                    "page_index": 1,
+                    "status": status,
+                    "step_key": step_key,
+                    "message": f"{step_key} event",
+                },
+            )
+
+        events = [call.args[0] for call in panel.update_event.call_args_list]
+        self.assertEqual(len(events), 8)
+        self.assertIn("preview_path", events[0])
+        self.assertNotIn("preview_path", events[1])
+        self.assertIn("preview_path", events[2])
+        self.assertEqual(events[3]["preview_path"], "")
+        self.assertIn("preview_path", events[4])
+        self.assertEqual(events[1]["message"], "OCR")
+        self.assertEqual(events[4]["message"], "latest progress")
+        self.assertEqual(
+            [(event["status"], event["step_key"]) for event in events[-3:]],
+            [("completed", "page_done"), ("cancelled", "done"), ("failed", "failure")],
+        )
+        controller._follow_runtime_page.assert_has_calls(
+            [mock.call(event) for event in events]
+        )
+        self.assertEqual(controller._log_runtime_progress.call_count, 8)
+
     def test_project_dirty_can_skip_render_dirty_without_changing_default(self) -> None:
         from types import SimpleNamespace
         from unittest import mock
@@ -1440,6 +1535,7 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 ocr=SimpleNamespace(
                     initialize=mock.Mock(),
                     process=mock.Mock(side_effect=process_synthetic_ocr),
+                    release_managed_batch_model=mock.Mock(),
                     last_page_profile={},
                     last_engine_name="synthetic-ocr",
                 )
@@ -1481,6 +1577,9 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 def __init__(self, *_args, project_glossary=None, **_kwargs):
                     self.engine = _SyntheticEngine()
                     self.project_glossary = list(project_glossary or [])
+
+                def release_managed_batch_model(self):
+                    return None
 
                 def translate_with_cache_manager(
                     self, blocks, *_args, project_glossary=None
@@ -1761,6 +1860,89 @@ class BatchReportRuntimeTests(unittest.TestCase):
             telemetry_data["stage_details"].get("translate", {}),
         )
 
+    def test_webtoon_decode_retries_host_memory_and_fails_without_skipping(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import numpy as np
+        from modules.utils.image_safety import HostMemorySnapshot, HostMemoryWaitResult
+        from pipeline.webtoon_batch.flow import FlowMixin
+        from pipeline.webtoon_batch.processor import WebtoonBatchProcessor
+
+        vpage = SimpleNamespace(
+            physical_width=8,
+            physical_height=12,
+            virtual_id="example-virtual-page",
+        )
+        successful_record = {
+            "path": "example_source_page.png",
+            "selected_index": 0,
+            "vpage": vpage,
+            "skip_only": False,
+            "image": None,
+        }
+        processor = object.__new__(WebtoonBatchProcessor)
+        processor._emit_benchmark_event = mock.Mock()
+        processor._is_cancelled = mock.Mock(return_value=False)
+        processor._read_virtual_image = mock.Mock(
+            side_effect=[MemoryError("decode pressure"), np.zeros((12, 8, 3), dtype=np.uint8)]
+        )
+        processor._detect_blocks_for_page = mock.Mock(return_value=[])
+        processor._record_webtoon_source_unit_outcomes = mock.Mock()
+
+        with mock.patch(
+            "pipeline.webtoon_batch.flow.gc.collect"
+        ), mock.patch(
+            "pipeline.webtoon_batch.flow.wait_for_host_memory_headroom",
+            return_value=HostMemoryWaitResult(
+                True,
+                2,
+                0.25,
+                HostMemorySnapshot(2_000, 4_000),
+            ),
+        ) as wait:
+            result = FlowMixin._load_virtual_record(
+                processor,
+                successful_record,
+                total_images=1,
+                emit_progress=False,
+            )
+
+        self.assertIs(result, successful_record)
+        self.assertEqual(processor._read_virtual_image.call_count, 2)
+        self.assertEqual(wait.call_args.args[0], int(8 * 12 * 15 / 0.70))
+        self.assertEqual(
+            [call.args[0] for call in processor._emit_benchmark_event.call_args_list],
+            ["detect_start", "decode_memory_retry", "detect_end"],
+        )
+
+        failed_record = {**successful_record, "image": None, "skip_only": False}
+        processor._emit_benchmark_event.reset_mock()
+        processor._read_virtual_image = mock.Mock(
+            side_effect=[MemoryError("decode pressure"), MemoryError("decode pressure")]
+        )
+        with mock.patch(
+            "pipeline.webtoon_batch.flow.gc.collect"
+        ), mock.patch(
+            "pipeline.webtoon_batch.flow.wait_for_host_memory_headroom",
+            return_value=HostMemoryWaitResult(
+                False,
+                3,
+                30.0,
+                HostMemorySnapshot(100, 4_000),
+            ),
+        ):
+            with self.assertRaises(MemoryError):
+                FlowMixin._load_virtual_record(
+                    processor,
+                    failed_record,
+                    total_images=1,
+                    emit_progress=False,
+                )
+
+        self.assertFalse(failed_record["skip_only"])
+        self.assertEqual(processor._emit_benchmark_event.call_args.args[0], "page_failed")
+
     def test_webtoon_lookahead_source_units_survive_cancel_and_mid_exception(self) -> None:
         from types import SimpleNamespace
         from unittest import mock
@@ -1827,11 +2009,13 @@ class BatchReportRuntimeTests(unittest.TestCase):
             )
             processor._detect_blocks_for_page = lambda _image: [next(detections)]
             processor._can_pair_for_seam = lambda _current, _next: False
-            processor._build_extended_ocr_image_for_pair = (
-                lambda current_record, next_record, split_owned_blocks: current_record[
-                    "image"
-                ]
-            )
+            processed_records = []
+
+            def build_ocr_image(current_record, next_record, split_owned_blocks):
+                processed_records.append(current_record)
+                return current_record["image"]
+
+            processor._build_extended_ocr_image_for_pair = build_ocr_image
             processor._run_ocr_on_blocks = mock.Mock()
             processor._inpaint_image_with_blocks = mock.Mock(
                 return_value=(None, None, None, {}, [], {})
@@ -1850,6 +2034,8 @@ class BatchReportRuntimeTests(unittest.TestCase):
             processor._finalize_physical_page = mock.Mock()
 
             processor.webtoon_batch_process(paths)
+            self.assertIsNone(processed_records[0]["image"])
+            self.assertEqual(processed_records[0]["detected_blocks"], [])
             cancelled_rows_by_path = {
                 call.args[0]: {row["source_unit_id"]: row for row in call.args[1]}
                 for call in registered.call_args_list

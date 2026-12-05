@@ -374,7 +374,12 @@ def test_rrfc003_strip_seam_covers_rows_owns_one_ocr_and_splits_mask() -> None:
         processor._record_webtoon_source_unit_outcomes = lambda *_args, **_kwargs: None
 
         def finalize(page_info, page_accum, **_kwargs):
-            finalized.append(page_accum[page_info["path"]])
+            finalized.append(
+                {
+                    key: list(value) if isinstance(value, list) else value
+                    for key, value in page_accum[page_info["path"]].items()
+                }
+            )
 
         processor._finalize_physical_page = finalize
 

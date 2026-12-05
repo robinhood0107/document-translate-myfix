@@ -26,7 +26,7 @@ from pipeline.stage_batched_processor import StageBatchedProcessor  # noqa: E402
 def _sweep_order() -> list[str]:
     """`batch_process` 안에서 sweep 함수가 호출되는 순서."""
 
-    source = inspect.getsource(StageBatchedProcessor.batch_process)
+    source = inspect.getsource(StageBatchedProcessor._batch_process_owned)
     names = re.findall(
         r"self\._(detect_all|ocr_all|translate_all|inpaint_all|render_all)\(",
         source,
@@ -58,7 +58,7 @@ class StageOrderTests(unittest.TestCase):
     def test_the_router_is_stopped_before_inpainting(self) -> None:
         """열려 있는 Router 컨테이너는 모델이 없어도 VRAM 을 붙든다."""
 
-        source = inspect.getsource(StageBatchedProcessor.batch_process)
+        source = inspect.getsource(StageBatchedProcessor._batch_process_owned)
         gemma_release = source.index("_release_gemma_before_inpainter")
         inpaint_call = source.index("self._inpaint_all(")
         self.assertLess(gemma_release, inpaint_call)
