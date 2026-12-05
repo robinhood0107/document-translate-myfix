@@ -127,6 +127,7 @@ class ChunkMixin:
         self.ocr_handler.ocr.initialize(self.main_page, source_lang)
         try:
             self.ocr_handler.ocr.process(image, blocks)
+            self.ocr_handler.ocr.release_managed_batch_model()
             apply_ocr_result_dictionary(
                 blocks,
                 self.main_page.settings_page.get_ocr_result_dictionary_rules(),
@@ -197,12 +198,15 @@ class ChunkMixin:
             translator_key=self.main_page.settings_page.get_tool_selection("translator"),
         )
         try:
-            translated_blocks = translator.translate(
-                blocks,
-                image,
-                extra_context,
-                project_glossary=project_glossary,
-            )
+            try:
+                translated_blocks = translator.translate(
+                    blocks,
+                    image,
+                    extra_context,
+                    project_glossary=project_glossary,
+                )
+            finally:
+                translator.release_managed_batch_model()
             apply_translation_result_dictionary(
                 blocks,
                 self.main_page.settings_page.get_translation_result_dictionary_rules(),

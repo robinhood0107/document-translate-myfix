@@ -107,6 +107,11 @@ class Translator:
         )
         self._configure_local_gemma_engine()
 
+    def release_managed_batch_model(self) -> None:
+        runtime = self._local_gemma_runtime_manager
+        if runtime is not None and runtime.should_manage_server(self.settings):
+            runtime.shutdown()
+
     def _translation_memory_settings(self) -> dict:
         getter = getattr(self.settings, "get_translation_memory_settings", None)
         if callable(getter):

@@ -312,6 +312,7 @@ def test_rrfc003_strip_seam_covers_rows_owns_one_ocr_and_splits_mask() -> None:
 
         def __init__(self) -> None:
             self.calls = []
+            self.released_after = []
 
         def initialize(self, *_args) -> None:
             pass
@@ -329,6 +330,9 @@ def test_rrfc003_strip_seam_covers_rows_owns_one_ocr_and_splits_mask() -> None:
             )
             for block in blocks:
                 block.text = "synthetic text"
+
+        def release_managed_batch_model(self) -> None:
+            self.released_after.append(len(self.calls))
 
     fake_ocr = FakeOCR()
     finalized = []
@@ -424,6 +428,7 @@ def test_rrfc003_strip_seam_covers_rows_owns_one_ocr_and_splits_mask() -> None:
         FlowMixin.webtoon_batch_process(processor, [path])
 
     assert len(fake_ocr.calls) == 1
+    assert fake_ocr.released_after == [1]
     ocr_image, ocr_block_ids, source_units = fake_ocr.calls[0]
     assert ocr_block_ids == ["source-top"]
     assert ocr_image[:, 0, 0].tolist() == list(range(7, 18))

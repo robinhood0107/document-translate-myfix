@@ -1625,6 +1625,7 @@ class BatchProcessor:
                         self._log_ocr_quality(image_path, quality, attempt_count)
                         cache_status = "refreshed"
 
+                    self.ocr_handler.ocr.release_managed_batch_model()
                     blk_list, rejected_empty_blocks = drop_rejected_empty_ocr_blocks(blk_list)
                     if rejected_empty_blocks:
                         logger.info(
@@ -2433,15 +2434,16 @@ class BatchProcessor:
                     translator_engine = (
                         translator.engine.__class__.__name__
                     )
-                    _, translation_cache_status = (
-                        translator.translate_with_cache_manager(
+                    try:
+                        _, translation_cache_status = translator.translate_with_cache_manager(
                             translation_blocks,
                             image,
                             extra_context,
                             self.cache_manager,
                             project_glossary=project_glossary,
                         )
-                    )
+                    finally:
+                        translator.release_managed_batch_model()
                     apply_translation_result_dictionary(
                         translation_blocks,
                         settings_page.get_translation_result_dictionary_rules(),
