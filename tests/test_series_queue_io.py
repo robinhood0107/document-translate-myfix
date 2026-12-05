@@ -8,7 +8,12 @@ from unittest import mock
 from PySide6 import QtCore
 
 from app.controllers.series import SeriesController
-from app.projects.series_state_v1 import create_series_project, load_series_project
+from app.projects.series_state_v1 import (
+    create_series_project,
+    load_series_project,
+    load_series_project_blob,
+    update_series_settings,
+)
 
 
 class _VisibleStub:
@@ -105,6 +110,51 @@ def _controller(series_path: str) -> SeriesController:
     controller.series_manifest = dict(state["manifest"])
     controller.series_items = list(state["items"])
     return controller
+
+
+class SeriesSettingsSaveTests(unittest.TestCase):
+    def test_settings_update_changes_only_the_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            series_path = _series_file(temp_dir)
+            original = load_series_project(series_path)
+            initial_file_id = os.stat(series_path).st_ino
+            with (
+                mock.patch("app.projects.series_state_v1._load_embedded_projects") as load_blobs,
+                mock.patch("app.projects.series_state_v1._write_series_snapshot") as write_snapshot,
+            ):
+                updated = update_series_settings(
+                    series_path,
+                    {"retry_count": 2},
+                    global_settings={"ocr": "paddleocr_vl", "render_settings": {"font_family": "Arial"}},
+                )
+            load_blobs.assert_not_called()
+            write_snapshot.assert_not_called()
+            state = load_series_project(series_path)
+            self.assertEqual(state["manifest"], updated)
+            self.assertEqual(updated["series_settings"]["retry_count"], 2)
+            self.assertEqual(updated["global_settings"]["render_settings"], {"font_family": "Arial"})
+            self.assertEqual(updated["series_queue_runtime"], original["manifest"]["series_queue_runtime"])
+            self.assertEqual(state["items"], original["items"])
+            self.assertEqual(os.stat(series_path).st_ino, initial_file_id)
+            self.assertEqual(load_series_project_blob(series_path, "hash-1"), b"project")
+
+    def test_quick_settings_apply_only_after_the_queued_save(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller = _controller(_series_file(temp_dir))
+            controller.main.run_threaded = mock.Mock()
+            controller.main.series_workspace.set_global_settings = mock.Mock()
+            controller._apply_series_globals_to_main = mock.Mock()
+            with (
+                mock.patch("app.controllers.series.Messages.show_busy", return_value=None),
+                mock.patch("app.controllers.series.Messages.close_busy"),
+            ):
+                controller.request_global_settings_change({"ocr": "paddleocr_vl"})
+                callback, on_result, _, finished, *args = controller.main.run_threaded.call_args.args
+                controller._apply_series_globals_to_main.assert_not_called()
+                on_result(callback(*args, global_settings={"ocr": "paddleocr_vl"}))
+                finished()
+            controller._apply_series_globals_to_main.assert_called_once()
+            controller.main.series_workspace.set_global_settings.assert_called_once()
 
 
 class ChildSyncPhaseTests(unittest.TestCase):
