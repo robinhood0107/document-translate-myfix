@@ -1860,8 +1860,6 @@ class MangaLMMOCREngine(OCREngine):
             "max_completion_tokens": int(max_completion_tokens),
             "seed": DEFAULT_MANGALMM_SEED,
         }
-        if self.server_url == DEFAULT_MANGALMM_SERVER_URL:
-            payload["model"] = MANGALMM_MODEL_ALIAS
         if enable_repetition_guard:
             response_text, metadata = self._send_streaming_request(payload)
             self.last_transport_metadata = metadata
@@ -1897,6 +1895,11 @@ class MangaLMMOCREngine(OCREngine):
             )
         return regions
 
+    def _with_request_model(self, payload: dict, model_alias: str | None) -> dict:
+        if model_alias is None and self.server_url == DEFAULT_MANGALMM_SERVER_URL:
+            model_alias = MANGALMM_MODEL_ALIAS
+        return dict(payload, model=model_alias) if model_alias else payload
+
     def _send_streaming_request(
         self,
         payload: dict,
@@ -1907,11 +1910,11 @@ class MangaLMMOCREngine(OCREngine):
             "stream_options": {"include_usage": True},
         }
         # 스트림은 POST가 반환된 뒤에도 응답을 닫을 때까지 Router 모델을 사용한다.
-        with self._inference_lease_factory():
+        with self._inference_lease_factory() as model_alias:
             try:
                 response = requests.post(
                     self._chat_completions_url(),
-                    json=stream_payload,
+                    json=self._with_request_model(stream_payload, model_alias),
                     headers={"Content-Type": "application/json"},
                     timeout=self._requests_timeout(),
                     stream=True,
@@ -2088,10 +2091,10 @@ class MangaLMMOCREngine(OCREngine):
 
     def _send_request(self, payload: dict) -> dict:
         try:
-            with self._inference_lease_factory():
+            with self._inference_lease_factory() as model_alias:
                 response = requests.post(
                     self._chat_completions_url(),
-                    json=payload,
+                    json=self._with_request_model(payload, model_alias),
                     headers={"Content-Type": "application/json"},
                     timeout=self._requests_timeout(),
                 )

@@ -1022,20 +1022,34 @@ class MangaLMMOCRTests(unittest.TestCase):
         self.assertEqual(payload["seed"], 42)
         self.assertEqual(post.call_args.kwargs["timeout"], 60.0)
 
-    def test_request_response_text_leaves_custom_stream_model_selection_to_server(self) -> None:
+    def test_request_response_text_uses_the_router_lease_model(self) -> None:
+        from contextlib import nullcontext
+
+        engine = MangaLMMOCREngine()
+        engine.set_inference_lease_factory(lambda: nullcontext("MangaLMM.Q8_0.gguf"))
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {"choices": [{"message": {"content": "[]"}}]}
+        with mock.patch("modules.ocr.mangalmm_ocr.requests.post", return_value=response) as post:
+            engine._request_response_text(
+                np.zeros((32, 32, 3), dtype=np.uint8),
+                max_completion_tokens=1024,
+                prompt_text=engine.DENSE_PROMPT,
+            )
+        self.assertEqual(post.call_args.kwargs["json"]["model"], "MangaLMM.Q8_0.gguf")
+
+    def test_request_response_text_leaves_custom_model_selection_to_server(self) -> None:
         engine = MangaLMMOCREngine()
         engine.server_url = "http://localhost:29081/v1"
         image = np.zeros((32, 32, 3), dtype=np.uint8)
-        with mock.patch.object(
-            engine, "_send_streaming_request", return_value=("[]", {})
-        ) as send:
+        response = mock.Mock(status_code=200)
+        response.json.return_value = {"choices": [{"message": {"content": "[]"}}]}
+        with mock.patch("modules.ocr.mangalmm_ocr.requests.post", return_value=response) as post:
             engine._request_response_text(
                 image,
                 max_completion_tokens=1024,
                 prompt_text=engine.DENSE_PROMPT,
-                enable_repetition_guard=True,
             )
-        self.assertNotIn("model", send.call_args.args[0])
+        self.assertNotIn("model", post.call_args.kwargs["json"])
 
     def test_request_response_text_applies_recovery_repeat_overrides(
         self,

@@ -510,7 +510,7 @@ class LocalLlamaRouterCoordinator:
         *,
         pair: RouterPair,
         model_alias: str,
-    ) -> Iterator[None]:
+    ) -> Iterator[str]:
         """Protect an HTTP request without holding the Router command lock."""
 
         with self._request_condition:
@@ -526,7 +526,7 @@ class LocalLlamaRouterCoordinator:
                 )
             self._active_requests += 1
         try:
-            yield
+            yield model_alias
         finally:
             with self._request_condition:
                 self._active_requests = max(0, self._active_requests - 1)

@@ -1185,7 +1185,7 @@ class StageBatchedProcessor(BatchProcessor):
             settings_page,
             resource_arbiter=self._runtime_resource_arbiter(),
             device=device,
-        ):
+        ) as model_alias:
             identity = runtime_manager.get_ocr_cache_identity(
                 engine_key,
                 settings_page,
@@ -1217,7 +1217,7 @@ class StageBatchedProcessor(BatchProcessor):
                         "ocr_runtime_identity_changed_before_dispatch"
                     )
                 self._record_actual_ocr_dispatch_identity(identity)
-            yield
+            yield model_alias
 
     def _ocr_cache_identity_from_runtime(
         self,
