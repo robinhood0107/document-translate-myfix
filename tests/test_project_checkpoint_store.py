@@ -227,6 +227,30 @@ class ProjectCheckpointStoreTests(unittest.TestCase):
             b"lossless artifact",
         )
 
+    def test_object_capacity_keeps_existing_recovery_and_skips_new_objects(self) -> None:
+        store = ProjectCheckpointStore(
+            self.project_file,
+            self.reference,
+            enabled=True,
+            object_byte_limit=4,
+        )
+        object_hash = store.put_object(b"keep")
+        self.assertIsNotNone(object_hash)
+        self.assertTrue(
+            store.record_stage(
+                "page-1",
+                "detection",
+                _sha("first"),
+                objects={"result": str(object_hash)},
+            )
+        )
+
+        self.assertIsNone(store.put_object(b"more"))
+        self.assertTrue(store.available)
+        self.assertTrue(store.quota_exhausted)
+        self.assertEqual(store.read_object(str(object_hash)), b"keep")
+        self.assertTrue(store.has_stage_record("page-1", "detection"))
+
     def test_changed_upstream_fingerprint_invalidates_only_downstream(self) -> None:
         fingerprints = {
             stage: _sha(stage)

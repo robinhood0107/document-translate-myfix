@@ -355,6 +355,7 @@ class ProjectCheckpointStore:
         *,
         enabled: bool,
         timeout_sec: float = 0.5,
+        object_byte_limit: int | None = None,
     ) -> None:
         self.project_file = Path(project_file).expanduser().absolute()
         normalized = normalize_checkpoint_reference(
@@ -370,6 +371,11 @@ class ProjectCheckpointStore:
         self.object_root = self.sidecar_path.joinpath(*PROJECT_CHECKPOINT_OBJECT_ROOT)
         self.enabled = bool(enabled)
         self.timeout_sec = max(0.0, float(timeout_sec))
+        self.object_byte_limit = (
+            None if object_byte_limit is None else max(0, int(object_byte_limit))
+        )
+        self._object_bytes_used: int | None = None
+        self.quota_exhausted = False
         self.disabled_reason = ""
 
     @property
@@ -581,12 +587,31 @@ class ProjectCheckpointStore:
                         "Existing checkpoint object failed integrity verification."
                     )
                 return object_hash
+            if self.object_byte_limit is not None:
+                if self._object_bytes_used is None:
+                    self._object_bytes_used = self.stats().object_bytes
+                    if not self.available:
+                        return None
+                if self._object_bytes_used + len(raw) > self.object_byte_limit:
+                    self.clean_unused_objects()
+                    if not self.available:
+                        return None
+                    if self._object_bytes_used + len(raw) > self.object_byte_limit:
+                        if not self.quota_exhausted:
+                            logger.warning(
+                                "Project checkpoint object capacity is full; "
+                                "remaining stages will be recomputed if needed."
+                            )
+                        self.quota_exhausted = True
+                        return None
             path.parent.mkdir(parents=True, exist_ok=True)
             if path.parent.is_symlink():
                 raise ProjectCheckpointError(
                     "Symbolic-link object directories are not supported."
                 )
             _atomic_write_bytes(path, raw)
+            if self._object_bytes_used is not None:
+                self._object_bytes_used += len(raw)
             return object_hash
         except (OSError, ValueError, ProjectCheckpointError) as exc:
             self._disable(exc)
@@ -936,6 +961,11 @@ class ProjectCheckpointStore:
                     except OSError:
                         pass
                 connection.commit()
+                if self._object_bytes_used is not None:
+                    self._object_bytes_used = max(
+                        0,
+                        self._object_bytes_used - removed_bytes,
+                    )
                 return {
                     "removed_files": removed_files,
                     "removed_bytes": removed_bytes,
