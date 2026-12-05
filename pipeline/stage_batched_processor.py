@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import copy
+import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -46,7 +48,7 @@ from app.projects.stage_checkpoints import (
     lookup_render_checkpoint,
     lookup_translation_checkpoint,
     materialize_render_checkpoint_output,
-    open_project_stage_checkpoint_store,
+    open_stage_checkpoint_store,
     project_checkpoint_page_key,
     record_inpaint_checkpoint,
     record_detection_checkpoint,
@@ -118,6 +120,14 @@ from modules.utils.export_paths import (
     resolve_export_directory,
 )
 from modules.utils.exceptions import OperationCancelledError
+from modules.utils.image_safety import (
+    ESTIMATED_PEAK_BYTES_PER_PIXEL,
+    classify_memory_error,
+    classify_memory_pressure,
+    host_memory_snapshot,
+    inspect_image_dimensions,
+    wait_for_host_memory_headroom,
+)
 from modules.utils.stage_sweep_eta import StageSweepEtaEstimator
 from modules.utils.gpu_handoff import (
     DEFAULT_MANAGED_SLEEPING_RELEASE_RATIO,
@@ -186,6 +196,21 @@ _SOURCE_IMAGE_FAILURE_REASONS = frozenset(
 
 class _OCRRuntimeIdentityChangedError(RuntimeError):
     pass
+
+
+class _StageHostMemoryRetryExhaustedError(RuntimeError):
+    def __init__(self, stage: str, message: str) -> None:
+        self.stage = stage
+        super().__init__(message)
+
+
+def _clear_exception_tracebacks(error: BaseException) -> None:
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__ or current.__context__
 
 
 def _settings_sha256(value: Any) -> str:
@@ -601,6 +626,8 @@ class _PendingRenderJob:
     file_on_display: bool
     output_root: str
     started_monotonic: float
+    render_job: RenderJobInput
+    retry_count: int = 0
 
 
 class _PriorRenderBookkeepingError(Exception):
@@ -768,6 +795,9 @@ class StageBatchedProcessor(BatchProcessor):
         self._render_executor: QtRenderPool | None = None
         self._render_cancel_event = threading.Event()
         self._pending_render_jobs: list[_PendingRenderJob] = []
+        self._pending_render_memory_retries: list[
+            tuple[_PendingRenderJob, BaseException]
+        ] = []
         self._released_page_buffer_bytes = 0
         self._render_context_cache: tuple[Any, str] | None = None
         self._run_settings_snapshot: StageBatchedExecutionSettings | None = None
@@ -2511,6 +2541,160 @@ class StageBatchedProcessor(BatchProcessor):
         )
         return language_mapping.get(source_lang, source_lang)
 
+    def _source_page_peak_bytes(self, ctx: StagePageContext) -> int:
+        pixels = int(getattr(ctx, "source_pixel_count", 0) or 0)
+        if pixels <= 0:
+            ensure_path_materialized(ctx.image_path)
+            width, height = inspect_image_dimensions(ctx.image_path)
+            pixels = int(width) * int(height)
+            ctx.source_pixel_count = pixels
+        return math.ceil(
+            pixels * ESTIMATED_PEAK_BYTES_PER_PIXEL / 0.70
+        )
+
+    def _record_memory_wait(self, result: Any) -> None:
+        self._host_memory_wait_count = int(
+            getattr(self, "_host_memory_wait_count", 0)
+        ) + 1
+        self._host_memory_wait_checks = int(
+            getattr(self, "_host_memory_wait_checks", 0)
+        ) + int(result.checks)
+        self._host_memory_wait_seconds = float(
+            getattr(self, "_host_memory_wait_seconds", 0.0)
+        ) + float(result.waited_seconds)
+
+    def _wait_for_page_headroom(
+        self,
+        required_bytes: int,
+        *,
+        stage: str,
+    ) -> None:
+        result = wait_for_host_memory_headroom(
+            required_bytes,
+            cancel_checker=self._is_cancelled,
+        )
+        self._record_memory_wait(result)
+        if not result.ready:
+            raise RuntimeError(
+                f"Host memory remained insufficient for {stage} "
+                f"({required_bytes} bytes required; "
+                f"{result.snapshot.admission_available_bytes} bytes available)."
+            )
+
+    def _admit_source_image(self, ctx: StagePageContext) -> None:
+        required_bytes = self._source_page_peak_bytes(ctx)
+        pending = list(getattr(self, "_pending_render_jobs", []) or [])
+        render_owner_bytes = sum(
+            max(0, int(getattr(job, "buffer_bytes", 0) or 0))
+            for job in pending
+        )
+        self._host_memory_admission_count = int(
+            getattr(self, "_host_memory_admission_count", 0)
+        ) + 1
+        self._host_memory_estimated_peak_bytes = int(
+            getattr(self, "_host_memory_estimated_peak_bytes", 0)
+        ) + required_bytes
+        self._host_memory_render_owner_count_peak = max(
+            int(getattr(self, "_host_memory_render_owner_count_peak", 0)),
+            len(pending),
+        )
+        self._host_memory_render_owner_bytes_considered = int(
+            getattr(self, "_host_memory_render_owner_bytes_considered", 0)
+        ) + render_owner_bytes
+
+        snapshot = host_memory_snapshot()
+        self._host_memory_admission_probe_count = int(
+            getattr(self, "_host_memory_admission_probe_count", 0)
+        ) + 1
+        assessment = classify_memory_pressure(
+            snapshot,
+            required_bytes + render_owner_bytes,
+        )
+        if assessment.pressure == "insufficient" and pending:
+            self._drain_render_futures(block=True)
+            pending.clear()
+            gc.collect()
+            snapshot = host_memory_snapshot()
+            self._host_memory_admission_probe_count += 1
+            assessment = classify_memory_pressure(snapshot, required_bytes)
+        if assessment.pressure == "insufficient":
+            try:
+                self._wait_for_page_headroom(
+                    required_bytes,
+                    stage="source image decode",
+                )
+            except OperationCancelledError:
+                raise
+            except Exception as exc:
+                raise _StageHostMemoryRetryExhaustedError(
+                    "source image decode",
+                    str(exc),
+                ) from exc
+
+    def _run_with_host_memory_retry(
+        self,
+        ctx: StagePageContext,
+        stage: str,
+        operation: Callable[[], Any],
+    ) -> Any:
+        try:
+            return operation()
+        except _StageHostMemoryRetryExhaustedError:
+            raise
+        except Exception as error:
+            if classify_memory_error(error) != "host":
+                raise
+            root_error = error
+            _clear_exception_tracebacks(root_error)
+
+        self._drain_render_futures(block=True)
+        self._release_source_image(ctx)
+        gc.collect()
+        required_bytes = self._source_page_peak_bytes(ctx)
+        self._host_memory_retry_count = int(
+            getattr(self, "_host_memory_retry_count", 0)
+        ) + 1
+        try:
+            self._wait_for_page_headroom(required_bytes, stage=stage)
+        except OperationCancelledError:
+            raise
+        except Exception as wait_error:
+            raise _StageHostMemoryRetryExhaustedError(
+                stage,
+                f"Host memory recovery failed during {stage}: {wait_error}; "
+                f"initial failure: {type(root_error).__name__}: {root_error}",
+            ) from root_error
+        try:
+            return operation()
+        except OperationCancelledError:
+            raise
+        except _StageHostMemoryRetryExhaustedError:
+            raise
+        except Exception as retry_error:
+            _clear_exception_tracebacks(retry_error)
+            if classify_memory_error(retry_error) == "host":
+                raise _StageHostMemoryRetryExhaustedError(
+                    stage,
+                    f"Host memory retry failed during {stage}: "
+                    f"{type(retry_error).__name__}: {retry_error}; "
+                    f"initial failure: {type(root_error).__name__}: {root_error}",
+                ) from retry_error
+            raise retry_error from root_error
+
+    def _memory_exhaustion_metrics(
+        self,
+        error: BaseException,
+    ) -> dict[str, Any]:
+        if not isinstance(error, _StageHostMemoryRetryExhaustedError):
+            return {}
+        self._host_memory_retry_exhausted_page_count = int(
+            getattr(self, "_host_memory_retry_exhausted_page_count", 0)
+        ) + 1
+        return {
+            "host_memory_retry_exhausted": True,
+            "host_memory_retry_stage": error.stage,
+        }
+
     def _load_page_contexts(self, image_list: list[str]) -> list[StagePageContext]:
         pages: list[StagePageContext] = []
         self._timestamp = build_export_timestamp()
@@ -2675,25 +2859,49 @@ class StageBatchedProcessor(BatchProcessor):
                 total_images=total_images,
             )
 
-            with self._measure_performance(
-                stage="detect",
-                operation="image_decode",
-            ):
-                ctx.image = self.main_page.image_ctrl.load_image(ctx.image_path)
-                if ctx.image is None:
-                    ensure_path_materialized(ctx.image_path)
-                    ctx.image = imk.read_image(ctx.image_path)
+            try:
+                with self._measure_performance(
+                    stage="detect",
+                    operation="image_decode",
+                ):
+                    self._admit_source_image(ctx)
 
-            ctx.source_pixel_count = int(ctx.image.shape[0]) * int(
-                ctx.image.shape[1]
-            )
-            with self._measure_performance(
-                stage="detect",
-                operation="decoded_hash",
-                workload={"page_pixel_count": ctx.source_pixel_count},
-            ):
-                ctx.source_decoded_sha256 = decoded_image_sha256(ctx.image)
+                    def decode_source_page():
+                        self._source_image_decode_count = int(
+                            getattr(self, "_source_image_decode_count", 0)
+                        ) + 1
+                        image = self.main_page.image_ctrl.load_image(ctx.image_path)
+                        if image is None:
+                            ensure_path_materialized(ctx.image_path)
+                            image = imk.read_image(ctx.image_path)
+                        if image is None:
+                            raise RuntimeError("source_reload_failed")
+                        pixel_count = int(image.shape[0]) * int(image.shape[1])
+                        with self._measure_performance(
+                            stage="detect",
+                            operation="decoded_hash",
+                            workload={"page_pixel_count": pixel_count},
+                        ):
+                            source_sha256 = decoded_image_sha256(image)
+                        return image, pixel_count, source_sha256
 
+                    ctx.image, ctx.source_pixel_count, ctx.source_decoded_sha256 = (
+                        self._run_with_host_memory_retry(
+                            ctx,
+                            "source image decode",
+                            decode_source_page,
+                        )
+                    )
+            except _StageHostMemoryRetryExhaustedError as exc:
+                self._mark_page_failed(
+                    ctx,
+                    index=index,
+                    total_images=total_images,
+                    stage="detect",
+                    reason=str(exc),
+                    extra=self._memory_exhaustion_metrics(exc),
+                )
+                continue
             source_lang_english = self._source_lang_english(ctx.source_lang)
             detection_hit = None
             detection_identity = None
@@ -2748,16 +2956,38 @@ class StageBatchedProcessor(BatchProcessor):
                     detector = TextBlockDetector(settings_page)
                     if snapshot is None:
                         self.block_detection.block_detector_cache = detector
-                with self._measure_performance(
-                    stage="detect",
-                    operation="model_inference",
-                    workload={
-                        "page_pixel_count": int(ctx.image.shape[0])
-                        * int(ctx.image.shape[1]),
-                    },
-                    service="detector",
-                ):
-                    blk_list = detector.detect(ctx.image)
+                def detect_page():
+                    source_image = (
+                        ctx.image
+                        if ctx.image is not None
+                        else self._ensure_source_image(ctx)
+                    )
+                    with self._measure_performance(
+                        stage="detect",
+                        operation="model_inference",
+                        workload={
+                            "page_pixel_count": ctx.source_pixel_count,
+                        },
+                        service="detector",
+                    ):
+                        return detector.detect(source_image)
+
+                try:
+                    blk_list = self._run_with_host_memory_retry(
+                        ctx,
+                        "detector forward",
+                        detect_page,
+                    )
+                except _StageHostMemoryRetryExhaustedError as exc:
+                    self._mark_page_failed(
+                        ctx,
+                        index=index,
+                        total_images=total_images,
+                        stage="detect",
+                        reason=str(exc),
+                        extra=self._memory_exhaustion_metrics(exc),
+                    )
+                    continue
                 self._raise_if_cancelled()
                 ctx.precomputed_mask_details = detector.last_mask_details
                 ctx.detector_key = (
@@ -3942,13 +4172,21 @@ class StageBatchedProcessor(BatchProcessor):
                                         )
                                         if ctx.failed_stage:
                                             continue
-                try:
-                    page_had_ocr_input = bool(ctx.blk_list) or (
-                        ctx.project_ocr_hit is not None
-                    )
-                    result = self._run_primary_ocr(ctx, policy)
-                finally:
-                    self._release_source_image(ctx)
+                page_had_ocr_input = bool(ctx.blk_list) or (
+                    ctx.project_ocr_hit is not None
+                )
+
+                def run_page_ocr():
+                    try:
+                        return self._run_primary_ocr(ctx, policy)
+                    finally:
+                        self._release_source_image(ctx)
+
+                result = self._run_with_host_memory_retry(
+                    ctx,
+                    "OCR forward",
+                    run_page_ocr,
+                )
                 self._raise_if_cancelled()
                 if persistent_cache_requested and runtime_identity is not None and page_had_ocr_input:
                     processed_page_indices.add(index)
@@ -4036,7 +4274,10 @@ class StageBatchedProcessor(BatchProcessor):
                     stage="ocr",
                     reason=reason,
                     detail="" if reason in _SOURCE_IMAGE_FAILURE_REASONS else None,
-                    extra=dict(ctx.page_ocr_metrics or {}),
+                    extra={
+                        **self._memory_exhaustion_metrics(exc),
+                        **dict(ctx.page_ocr_metrics or {}),
+                    },
                 )
             finally:
                 ctx.paddleocr_cache_plan = None
@@ -4758,6 +4999,7 @@ class StageBatchedProcessor(BatchProcessor):
                         reason=str(exc),
                         detail=detail,
                         extra={
+                            **self._memory_exhaustion_metrics(exc),
                             **ctx.page_ocr_metrics,
                             **ctx.page_translation_metrics,
                         },
@@ -4810,30 +5052,42 @@ class StageBatchedProcessor(BatchProcessor):
                 self._raise_if_cancelled()
                 self._drain_render_futures(block=False)
             try:
-                with self._measure_performance(
-                    stage="inpaint",
-                    operation="model_forward",
-                    workload={
-                        "block_count": len(inpaint_blocks),
-                        "mask_pixel_count": int(np.count_nonzero(ctx.mask)),
-                    },
-                    service="inpainter",
-                ):
-                    ctx.inpaint_input_img = self.inpainting.inpaint_with_blocks(
-                        ctx.image,
-                        ctx.mask,
-                        inpaint_blocks,
-                        config=config,
-                        settings_page=settings_page,
-                        raw_source_mask=ctx.raw_mask,
-                        positive_claim_raw_mask=ctx.mask_details.get(
-                            "positive_claim_raw_mask"
-                        ),
-                        protected_corner_mask=ctx.mask_details.get(
-                            "protected_corner_mask"
-                        ),
-                        protect_mask=ctx.mask_details.get("protect_mask"),
+                def run_inpaint_forward():
+                    source_image = (
+                        ctx.image
+                        if ctx.image is not None
+                        else self._ensure_source_image(ctx)
                     )
+                    with self._measure_performance(
+                        stage="inpaint",
+                        operation="model_forward",
+                        workload={
+                            "block_count": len(inpaint_blocks),
+                            "mask_pixel_count": int(np.count_nonzero(ctx.mask)),
+                        },
+                        service="inpainter",
+                    ):
+                        return self.inpainting.inpaint_with_blocks(
+                            source_image,
+                            ctx.mask,
+                            inpaint_blocks,
+                            config=config,
+                            settings_page=settings_page,
+                            raw_source_mask=ctx.raw_mask,
+                            positive_claim_raw_mask=ctx.mask_details.get(
+                                "positive_claim_raw_mask"
+                            ),
+                            protected_corner_mask=ctx.mask_details.get(
+                                "protected_corner_mask"
+                            ),
+                            protect_mask=ctx.mask_details.get("protect_mask"),
+                        )
+
+                ctx.inpaint_input_img = self._run_with_host_memory_retry(
+                    ctx,
+                    "inpainter forward",
+                    run_inpaint_forward,
+                )
                 self._sample_performance_resources("inpainter_forward_end")
                 ctx.inpaint_diagnostics = dict(
                     getattr(
@@ -5689,7 +5943,11 @@ class StageBatchedProcessor(BatchProcessor):
                         if str(exc) in _SOURCE_IMAGE_FAILURE_REASONS
                         else None
                     ),
-                    extra={**ctx.page_ocr_metrics, **ctx.page_translation_metrics},
+                    extra={
+                        **self._memory_exhaustion_metrics(exc),
+                        **ctx.page_ocr_metrics,
+                        **ctx.page_translation_metrics,
+                    },
                 )
 
         if (
@@ -5856,6 +6114,7 @@ class StageBatchedProcessor(BatchProcessor):
     def _wait_for_render_capacity(self, incoming_buffer_bytes: int) -> None:
         """미완료 렌더 입력 배열 추정치를 워커 수와 RAM 예산으로 제한한다."""
         max_pending = max(2, self._render_worker_count())
+        pending_by_future: dict[Future, _PendingRenderJob] = {}
         while self._pending_render_jobs:
             self._raise_if_cancelled()
             try:
@@ -5866,6 +6125,7 @@ class StageBatchedProcessor(BatchProcessor):
             if (
                 len(self._pending_render_jobs) < max_pending
                 and pending_bytes + incoming_buffer_bytes <= buffer_budget
+                and not getattr(self, "_pending_render_memory_retries", [])
             ):
                 return
 
@@ -5887,6 +6147,8 @@ class StageBatchedProcessor(BatchProcessor):
                     raise
                 except Exception as exc:
                     raise _PriorRenderBookkeepingError(exc) from exc
+        pending_by_future.clear()
+        self._retry_queued_render_jobs()
 
     def _submit_or_inline_render(
         self,
@@ -6032,6 +6294,7 @@ class StageBatchedProcessor(BatchProcessor):
                     file_on_display=file_on_display,
                     output_root=output_root,
                     started_monotonic=time.monotonic(),
+                    render_job=job,
                 )
             )
         except OperationCancelledError:
@@ -6112,7 +6375,11 @@ class StageBatchedProcessor(BatchProcessor):
                 total_images=total_images,
                 stage="render",
                 reason=str(exc),
-                extra={**ctx.page_ocr_metrics, **ctx.page_translation_metrics},
+                extra={
+                    **self._memory_exhaustion_metrics(exc),
+                    **ctx.page_ocr_metrics,
+                    **ctx.page_translation_metrics,
+                },
             )
             return
 
@@ -6253,17 +6520,32 @@ class StageBatchedProcessor(BatchProcessor):
         if not ctx.source_decoded_sha256:
             raise RuntimeError("source_identity_missing_after_detect")
 
-        try:
-            image = self.main_page.image_ctrl.load_image(ctx.image_path)
+        self._admit_source_image(ctx)
+
+        def reload_verified_source():
+            try:
+                self._source_image_decode_count = int(
+                    getattr(self, "_source_image_decode_count", 0)
+                ) + 1
+                image = self.main_page.image_ctrl.load_image(ctx.image_path)
+                if image is None:
+                    ensure_path_materialized(ctx.image_path)
+                    image = imk.read_image(ctx.image_path)
+            except Exception as exc:
+                if classify_memory_error(exc) == "host":
+                    raise
+                raise RuntimeError("source_reload_failed") from exc
             if image is None:
-                ensure_path_materialized(ctx.image_path)
-                image = imk.read_image(ctx.image_path)
-        except Exception as exc:
-            raise RuntimeError("source_reload_failed") from exc
-        if image is None:
-            raise RuntimeError("source_reload_failed")
-        if decoded_image_sha256(image) != ctx.source_decoded_sha256:
-            raise RuntimeError("source_changed_after_detect")
+                raise RuntimeError("source_reload_failed")
+            if decoded_image_sha256(image) != ctx.source_decoded_sha256:
+                raise RuntimeError("source_changed_after_detect")
+            return image
+
+        image = self._run_with_host_memory_retry(
+            ctx,
+            "source image reload",
+            reload_verified_source,
+        )
 
         ctx.image = image
         return image
@@ -6340,7 +6622,96 @@ class StageBatchedProcessor(BatchProcessor):
         except OperationCancelledError:
             raise
         except Exception as exc:
+            if (
+                not pending.retry_count
+                and classify_memory_error(exc) == "host"
+                and not os.path.exists(pending.render_job.output_path)
+            ):
+                _clear_exception_tracebacks(exc)
+                retries = getattr(self, "_pending_render_memory_retries", None)
+                if retries is None:
+                    retries = []
+                    self._pending_render_memory_retries = retries
+                retries.append((pending, exc))
+                return
             self._finish_render_page_bookkeeping(pending, result=None, exc=exc)
+            return
+        self._finish_render_page_bookkeeping(pending, result=result, exc=None)
+
+    def _retry_queued_render_jobs(self) -> None:
+        if getattr(self, "_pending_render_jobs", None):
+            return
+        retries = list(
+            getattr(self, "_pending_render_memory_retries", []) or []
+        )
+        if not retries:
+            return
+        self._pending_render_memory_retries = []
+        for pending, root_error in retries:
+            self._retry_render_after_host_memory_error(pending, root_error)
+
+    def _retry_render_after_host_memory_error(
+        self,
+        pending: _PendingRenderJob,
+        root_error: BaseException,
+    ) -> None:
+        gc.collect()
+        required_bytes = max(
+            0,
+            self._source_page_peak_bytes(pending.ctx) - pending.buffer_bytes,
+        )
+        self._host_memory_retry_count = int(
+            getattr(self, "_host_memory_retry_count", 0)
+        ) + 1
+        try:
+            self._wait_for_page_headroom(required_bytes, stage="render")
+        except OperationCancelledError:
+            raise
+        except Exception as wait_error:
+            exhausted = _StageHostMemoryRetryExhaustedError(
+                "render",
+                f"Host memory recovery failed during render: {wait_error}; "
+                f"initial failure: {type(root_error).__name__}: {root_error}",
+            )
+            self._finish_render_page_bookkeeping(
+                pending,
+                result=None,
+                exc=exhausted,
+            )
+            return
+        try:
+            future = self._ensure_render_executor().submit(
+                run_render_job,
+                pending.render_job,
+            )
+            pending.retry_count += 1
+            pending.future = future
+            while not future.done():
+                self._raise_if_cancelled()
+                wait({future}, timeout=0.2)
+            result = future.result()
+        except OperationCancelledError:
+            raise
+        except Exception as retry_error:
+            _clear_exception_tracebacks(retry_error)
+            if classify_memory_error(retry_error) == "host":
+                exhausted = _StageHostMemoryRetryExhaustedError(
+                    "render",
+                    f"Host memory retry failed during render: "
+                    f"{type(retry_error).__name__}: {retry_error}; "
+                    f"initial failure: {type(root_error).__name__}: {root_error}",
+                )
+                self._finish_render_page_bookkeeping(
+                    pending,
+                    result=None,
+                    exc=exhausted,
+                )
+            else:
+                self._finish_render_page_bookkeeping(
+                    pending,
+                    result=None,
+                    exc=retry_error,
+                )
             return
         self._finish_render_page_bookkeeping(pending, result=result, exc=None)
 
@@ -6354,6 +6725,7 @@ class StageBatchedProcessor(BatchProcessor):
         # `object.__new__`로 `__init__`을 거치지 않고 만들어진 인스턴스(단위
         # 테스트의 최소 더블)에서도 안전하도록 속성 존재를 가정하지 않는다.
         if not getattr(self, "_pending_render_jobs", None):
+            self._retry_queued_render_jobs()
             return
         pending_by_future = {p.future: p for p in self._pending_render_jobs}
         if not block:
@@ -6362,6 +6734,9 @@ class StageBatchedProcessor(BatchProcessor):
                 pending = pending_by_future[future]
                 self._pending_render_jobs.remove(pending)
                 self._resolve_render_future(pending)
+            pending_by_future.clear()
+            if not self._pending_render_jobs:
+                self._retry_queued_render_jobs()
             return
 
         remaining = set(pending_by_future)
@@ -6373,6 +6748,8 @@ class StageBatchedProcessor(BatchProcessor):
                 self._pending_render_jobs.remove(pending)
                 self._resolve_render_future(pending)
         self._raise_if_cancelled()
+        pending_by_future.clear()
+        self._retry_queued_render_jobs()
 
     def _fallback_page_image(self, ctx: StagePageContext):
         """폴백 저장에 쓸 최선의 이미지. 없으면 ``None``.
@@ -6818,6 +7195,42 @@ class StageBatchedProcessor(BatchProcessor):
         autosave_deferral_started: bool,
         runtime_cleanup_needed: bool,
     ) -> None:
+        self._record_performance_workload(
+            "pipeline",
+            host_memory_admission_count=int(
+                getattr(self, "_host_memory_admission_count", 0)
+            ),
+            host_memory_admission_probe_count=int(
+                getattr(self, "_host_memory_admission_probe_count", 0)
+            ),
+            host_memory_estimated_peak_bytes=int(
+                getattr(self, "_host_memory_estimated_peak_bytes", 0)
+            ),
+            host_memory_retry_count=int(
+                getattr(self, "_host_memory_retry_count", 0)
+            ),
+            host_memory_retry_exhausted_page_count=int(
+                getattr(self, "_host_memory_retry_exhausted_page_count", 0)
+            ),
+            host_memory_wait_count=int(
+                getattr(self, "_host_memory_wait_count", 0)
+            ),
+            host_memory_wait_checks=int(
+                getattr(self, "_host_memory_wait_checks", 0)
+            ),
+            host_memory_wait_seconds=float(
+                getattr(self, "_host_memory_wait_seconds", 0.0)
+            ),
+            host_memory_render_owner_count_peak=int(
+                getattr(self, "_host_memory_render_owner_count_peak", 0)
+            ),
+            host_memory_render_owner_bytes_considered=int(
+                getattr(self, "_host_memory_render_owner_bytes_considered", 0)
+            ),
+            source_image_decode_count=int(
+                getattr(self, "_source_image_decode_count", 0)
+            ),
+        )
         cleanup_exceptions: list[BaseException] = []
         cleanup_errors: list[dict[str, str]] = []
 
@@ -7102,6 +7515,17 @@ class StageBatchedProcessor(BatchProcessor):
                 reset_output_reservations()
             self._recent_page_durations.clear()
             self._released_page_buffer_bytes = 0
+            self._host_memory_admission_count = 0
+            self._host_memory_admission_probe_count = 0
+            self._host_memory_estimated_peak_bytes = 0
+            self._host_memory_retry_count = 0
+            self._host_memory_retry_exhausted_page_count = 0
+            self._host_memory_wait_count = 0
+            self._host_memory_wait_checks = 0
+            self._host_memory_wait_seconds = 0.0
+            self._host_memory_render_owner_count_peak = 0
+            self._host_memory_render_owner_bytes_considered = 0
+            self._source_image_decode_count = 0
             self._paddleocr_cache_store = None
             self._paddleocr_cache_identity = None
             self._ocr_dispatch_identity = None
@@ -7175,17 +7599,16 @@ class StageBatchedProcessor(BatchProcessor):
             ):
                 pages = self._load_page_contexts(image_list)
                 policy = self._ensure_stage_policy(pages)
-                if self._run_settings_snapshot is None:
-                    self._project_checkpoint_store = open_project_stage_checkpoint_store(
-                        self.main_page,
-                        initialize=True,
-                    )
-                else:
-                    self._project_checkpoint_store = open_project_stage_checkpoint_store(
-                        self.main_page,
-                        initialize=True,
-                        settings_page=self._run_settings_snapshot.settings_page,
-                    )
+                self._project_checkpoint_store = open_stage_checkpoint_store(
+                    self.main_page,
+                    image_paths=image_list,
+                    settings_identity_sha256=str(
+                        getattr(self._run_settings_snapshot, "identity_sha256", "")
+                        or ""
+                    ),
+                    initialize=True,
+                    settings_page=settings_page,
+                )
             self._project_checkpoint_page_keys = (
                 [
                     project_checkpoint_page_key(self.main_page, image_path)

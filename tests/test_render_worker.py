@@ -156,6 +156,7 @@ class RenderWorkerPurityTests(unittest.TestCase):
             target_lang="Korean",
             image=source.copy(),
             source_decoded_sha256=decoded_image_sha256(source),
+            source_pixel_count=source.shape[0] * source.shape[1],
         )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
