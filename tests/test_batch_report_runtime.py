@@ -1535,6 +1535,7 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 ocr=SimpleNamespace(
                     initialize=mock.Mock(),
                     process=mock.Mock(side_effect=process_synthetic_ocr),
+                    release_managed_batch_model=mock.Mock(),
                     last_page_profile={},
                     last_engine_name="synthetic-ocr",
                 )
@@ -1576,6 +1577,9 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 def __init__(self, *_args, project_glossary=None, **_kwargs):
                     self.engine = _SyntheticEngine()
                     self.project_glossary = list(project_glossary or [])
+
+                def release_managed_batch_model(self):
+                    return None
 
                 def translate_with_cache_manager(
                     self, blocks, *_args, project_glossary=None
@@ -1907,7 +1911,10 @@ class BatchReportRuntimeTests(unittest.TestCase):
         self.assertIs(result, successful_record)
         self.assertEqual(processor._read_virtual_image.call_count, 2)
         self.assertEqual(wait.call_args.args[0], int(8 * 12 * 15 / 0.70))
-        self.assertEqual(processor._emit_benchmark_event.call_args.args[0], "decode_memory_retry")
+        self.assertEqual(
+            [call.args[0] for call in processor._emit_benchmark_event.call_args_list],
+            ["detect_start", "decode_memory_retry", "detect_end"],
+        )
 
         failed_record = {**successful_record, "image": None, "skip_only": False}
         processor._emit_benchmark_event.reset_mock()
