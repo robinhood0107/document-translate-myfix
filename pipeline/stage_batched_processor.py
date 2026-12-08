@@ -75,7 +75,9 @@ from modules.ocr.common.result_contract import (
     PROCESSING_ACTION_PRESERVE,
     PROCESSING_ACTION_REVIEW,
     PROCESSING_ACTION_TRANSLATE_INPAINT,
+    assign_ocr_processing_contract,
     canonicalize_exact_duplicate_blocks,
+    finalize_ocr_processing_contract,
     finalize_ocr_processing_contracts,
     select_translate_inpaint_blocks,
 )
@@ -156,7 +158,10 @@ from pipeline.inpaint_cleanup_job import (
     run_inpaint_cleanup,
 )
 from modules.utils.run_report import build_run_report, write_run_report
-from modules.utils.text_normalization import RENDER_NORMALIZABLE_GLYPHS
+from modules.utils.text_normalization import (
+    RENDER_NORMALIZABLE_GLYPHS,
+    remove_invisible_format_chars,
+)
 from modules.utils.textblock import (
     ensure_text_block_id,
     sort_blk_list,
@@ -3243,6 +3248,7 @@ class StageBatchedProcessor(BatchProcessor):
         if records and self._paddleocr_cache_store is not None:
             self._paddleocr_cache_store.store_records(records)
 
+        checkpoint_blocks = ctx.blk_list
         ctx.blk_list, rejected_empty_blocks = drop_rejected_empty_ocr_blocks(ctx.blk_list)
         if rejected_empty_blocks:
             logger.info(
@@ -3264,6 +3270,19 @@ class StageBatchedProcessor(BatchProcessor):
             quality = summarize_ocr_quality(ctx.blk_list)
             page_profile = dict(page_profile or {})
             page_profile["embedded_ui_dropped_block_count"] = len(embedded_ui_blocks)
+
+        for block in ctx.blk_list:
+            if remove_invisible_format_chars(str(getattr(block, "text", "") or "")).strip():
+                continue
+            finalize_ocr_processing_contract(block)
+            if block.processing_action == PROCESSING_ACTION_TRANSLATE_INPAINT:
+                assign_ocr_processing_contract(
+                    block,
+                    semantic_role=block.semantic_role,
+                    processing_action=PROCESSING_ACTION_PRESERVE,
+                    decision_source="ocr_no_translatable_text",
+                    reasons=block.processing_decision_reasons,
+                )
 
         routed_blocks = [
             *ctx.blk_list,
@@ -3385,15 +3404,6 @@ class StageBatchedProcessor(BatchProcessor):
             }
 
         metrics = self._ocr_quality_metrics(quality)
-        retained_ids = {
-            str(getattr(block, "block_id", "") or "")
-            for block in ctx.blk_list
-        }
-        raw_results = {
-            block_id: payload
-            for block_id, payload in raw_results.items()
-            if block_id in retained_ids
-        }
         return {
             "quality": quality,
             "metrics": metrics,
@@ -3401,6 +3411,7 @@ class StageBatchedProcessor(BatchProcessor):
             "attempt_count": attempt_count,
             "page_profile": page_profile,
             "engine_name": engine_name,
+            "checkpoint_blocks": checkpoint_blocks,
             "raw_results": raw_results,
         }
 
@@ -3461,6 +3472,7 @@ class StageBatchedProcessor(BatchProcessor):
                     fingerprint=fingerprint,
                     identity=identity,
                     detection_blocks=ctx.blk_list,
+                    require_all_blocks=True,
                 )
             except Exception:
                 logger.warning(
@@ -3498,7 +3510,7 @@ class StageBatchedProcessor(BatchProcessor):
                 page_key=ctx.project_checkpoint_page_key,
                 fingerprint=ctx.project_ocr_fingerprint,
                 identity=ctx.project_ocr_identity,
-                blocks=ctx.blk_list,
+                blocks=result["checkpoint_blocks"],
                 raw_results=result.get("raw_results") or {},
                 attempt_count=int(result.get("attempt_count", 0) or 0),
                 engine_name=str(result.get("engine_name", "") or ""),

@@ -798,6 +798,7 @@ def lookup_ocr_checkpoint(
     fingerprint: str,
     identity: Mapping[str, Any],
     detection_blocks: list[TextBlock],
+    require_all_blocks: bool = False,
 ) -> OCRCheckpointResult | None:
     if store is None:
         return None
@@ -837,6 +838,12 @@ def lookup_ocr_checkpoint(
             str(getattr(block, "block_id", "") or ""): block
             for block in detection_blocks
         }
+        # 예전 체크포인트는 제외한 블록의 OCR 판정 근거를 저장하지 않았다.
+        if require_all_blocks and (
+            len(retained_ids) != len(detection_blocks)
+            or {str(block_id) for block_id in retained_ids} != detection_by_id.keys()
+        ):
+            return None
         staged_results: list[tuple[str, TextBlock, dict[str, Any]]] = []
         if len(raw_items) != len(retained_ids):
             raise ValueError("OCR checkpoint result count does not match.")

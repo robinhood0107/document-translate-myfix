@@ -3625,13 +3625,15 @@ class StageSourceUnitReportingTests(unittest.TestCase):
             ),
         )
 
-        processor._run_primary_ocr(
+        ocr_result = processor._run_primary_ocr(
             page,
             {
                 "primary_ocr_engine": "PaddleOCR VL",
                 "normalized_ocr_mode": "best_local",
             },
         )
+        self.assertEqual(ocr_result["checkpoint_blocks"], blocks)
+        self.assertEqual(set(ocr_result["raw_results"]), {block.block_id for block in blocks})
         page.output_path = "example-output.png"
 
         units = {
@@ -3678,6 +3680,93 @@ class StageSourceUnitReportingTests(unittest.TestCase):
         self.assertEqual(report["quality"]["status"], "failed")
         self.assertEqual(report["terminal_status"], "failed")
         self.assertEqual(report["pages"][0]["quality_status"], "failed")
+
+    def test_blank_ocr_blocks_are_preserved_before_translation_and_inpaint(self) -> None:
+        from modules.ocr.common.result_contract import select_translate_inpaint_blocks
+        from modules.ocr.persistent_cache import snapshot_raw_ocr_result
+        from modules.utils.ocr_debug import split_inpaint_protected_ocr_blocks
+        from modules.utils.run_report import build_run_report
+
+        processor = object.__new__(StageBatchedProcessor)
+        processor.main_page = SimpleNamespace(
+            lang_mapping={"Japanese": "Japanese"},
+            settings_page=SimpleNamespace(
+                is_gpu_enabled=lambda: False,
+                get_ocr_result_dictionary_rules=lambda: [],
+            ),
+        )
+        processor._paddleocr_cache_store = None
+        processor._paddleocr_cache_identity = None
+        policy = {"primary_ocr_engine": "PaddleOCR VL", "normalized_ocr_mode": "best_local"}
+
+        for source_texts in ((" \t", "example dialogue"), ("",), ("\u200b",)):
+            with self.subTest(source_texts=source_texts):
+                blocks = [
+                    TextBlock(
+                        text_bbox=np.asarray([1 + index * 12, 1, 10 + index * 12, 10]),
+                        text_class="text_bubble",
+                        text=text,
+                        block_id=f"example-{index}",
+                    )
+                    for index, text in enumerate(source_texts)
+                ]
+                page = StagePageContext(
+                    image_path="example-source.png",
+                    image_name="example-source.png",
+                    source_lang="Japanese",
+                    target_lang="Korean",
+                    image=np.zeros((48, 48, 3), dtype=np.uint8),
+                    blk_list=blocks,
+                    project_ocr_hit=SimpleNamespace(
+                        raw_results={
+                            block.block_id: snapshot_raw_ocr_result(block)
+                            for block in blocks
+                        },
+                        page_profile={},
+                        attempt_count=2,
+                        engine_name="PaddleOCRVLEngine",
+                    ),
+                )
+
+                processor._run_primary_ocr(page, policy)
+
+                expected_text = list(source_texts[1:])
+                targets = select_translate_inpaint_blocks(page.blk_list)
+                inpaint, protected = split_inpaint_protected_ocr_blocks(page.blk_list)
+                self.assertEqual([block.text for block in targets], expected_text)
+                self.assertEqual([block.text for block in inpaint], expected_text)
+                self.assertEqual([block.block_id for block in protected], ["example-0"])
+
+                if expected_text:
+                    processor._record_source_unit_translation_results(page, targets, targets)
+                    self.assertEqual(
+                        page.source_unit_outcomes["example-1"]["reason_code"],
+                        "translation_output_missing",
+                    )
+                    targets[0].translation = "example translation"
+                    processor._record_source_unit_translation_results(page, targets, targets)
+                else:
+                    page.blk_list = []
+                    page.no_text_detected = True
+
+                page.output_path = "example-output.png"
+                outcome = processor._page_outcomes([page])[0]
+                units = {row["source_unit_id"]: row for row in outcome["source_units"]}
+                self.assertEqual(units["example-0"]["status"], "preserved")
+                self.assertEqual(units["example-0"]["reason_code"], "ocr_no_translatable_text")
+                report = build_run_report(
+                    telemetry=None,
+                    total_wall_sec=1.0,
+                    page_outcomes=[outcome],
+                    output_summary={"input_count": 1, "output_count": 1},
+                    terminal_status="completed",
+                    processing_status="completed",
+                    report_status="completed",
+                    cleanup_status="completed",
+                )
+                self.assertEqual(report["quality"]["failed_units"]["value"], 0)
+                self.assertEqual(report["quality"]["unjudged_units"]["value"], 0)
+                self.assertEqual(report["terminal_status"], "completed")
 
     def test_translation_failure_is_attributed_only_by_block_id(self) -> None:
         error = RuntimeError("example truncated response")
