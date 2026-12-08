@@ -32,6 +32,7 @@ from .adapter import (
     RouterAdapterOwnershipError,
     RouterCommandAdapter,
     RouterModelSnapshot,
+    RouterTerminalGpuEvidence,
 )
 from .contracts import (
     DEFAULT_GEMMA_ROUTER_MODEL,
@@ -90,6 +91,20 @@ class RouterReleaseEvidence:
             and self.slots_idle
             and self.vram.get("observed", False)
         )
+
+
+@dataclass(frozen=True)
+class _TerminalStopAttempt:
+    fingerprint: str
+    host_before: dict[str, Any] | None
+    gpu: RouterTerminalGpuEvidence | None
+    gpu_correlated: bool
+
+    @property
+    def process_ids(self) -> frozenset[int]:
+        if self.gpu is None or not self.gpu_correlated:
+            return frozenset()
+        return self.gpu.internal_process_ids
 
 
 @dataclass(frozen=True)
@@ -156,6 +171,7 @@ class LocalLlamaRouterCoordinator:
         self._container_generation = 0
         self._model_load_baseline: dict[str, Any] | None = None
         self._container_baseline: dict[str, Any] | None = None
+        self._terminal_stop_attempt: _TerminalStopAttempt | None = None
         self._last_release_evidence: RouterReleaseEvidence | None = None
         self._failure = ""
 
@@ -857,8 +873,17 @@ class LocalLlamaRouterCoordinator:
         if pre_unload.loaded_count != 1 or tuple(pre_unload.loaded_models) != (model_alias,):
             raise RouterReleaseError("Router model API did not confirm the loaded release target.")
         self._wait_for_router_slots_idle(pair)
-        before = self._container_gpu_sample(contract)
-        owned_process_ids = self._adapter.owned_gpu_process_ids(contract)
+        terminal_attempt = self._terminal_stop_attempt_for(contract) if stop_container else None
+        before = (
+            terminal_attempt.host_before or {}
+            if terminal_attempt is not None
+            else self._container_gpu_sample(contract)
+        )
+        owned_process_ids = (
+            terminal_attempt.process_ids
+            if terminal_attempt is not None
+            else self._adapter.owned_gpu_process_ids(contract)
+        )
         self._adapter.unload_model(
             pair,
             model_alias,
@@ -871,19 +896,52 @@ class LocalLlamaRouterCoordinator:
             )
         if stop_container:
             self._adapter.stop_pair(contract, cancel_checker=cancel_checker)
-        vram = wait_for_router_vram_release(
-            before,
-            model_load_baseline=model_baseline,
-            container_baseline=container_baseline,
-            container_kept=not stop_container,
-            owned_router_process_ids=owned_process_ids,
-            timeout_sec=self._router_release_timeout_sec,
-            sampler=(
-                self._gpu_sampler
-                if stop_container
-                else lambda: self._container_gpu_sample(contract)
-            ),
-        )
+            if terminal_attempt.gpu is not None:
+                self._adapter.verify_terminal_stop(
+                    contract,
+                    terminal_attempt.gpu,
+                    require_stopped=True,
+                )
+        try:
+            vram = wait_for_router_vram_release(
+                before,
+                model_load_baseline=model_baseline,
+                container_baseline=container_baseline,
+                container_kept=not stop_container,
+                owned_router_process_ids=owned_process_ids,
+                owned_router_host_process_ids=(
+                    terminal_attempt.gpu.host_process_ids
+                    if terminal_attempt is not None and terminal_attempt.gpu_correlated and terminal_attempt.gpu is not None
+                    else frozenset()
+                ),
+                terminal_worker_evidence=(
+                    terminal_attempt.process_ids
+                    if terminal_attempt is not None and terminal_attempt.gpu_correlated
+                    else frozenset()
+                ),
+                container_stop_verified=bool(
+                    stop_container
+                    and terminal_attempt is not None
+                    and terminal_attempt.gpu is not None
+                    and terminal_attempt.gpu_correlated
+                ),
+                allow_hidden_worker_empty_delta=bool(
+                    terminal_attempt is not None
+                    and terminal_attempt.gpu is not None
+                    and terminal_attempt.gpu_correlated
+                    and terminal_attempt.gpu.pid_namespace_hidden
+                ),
+                timeout_sec=self._router_release_timeout_sec,
+                sampler=(
+                    self._gpu_sampler
+                    if stop_container
+                    else lambda: self._container_gpu_sample(contract)
+                ),
+            )
+        except Exception:
+            if not stop_container:
+                raise
+            vram = {"required": True, "measurement_available": False, "observed": False, "status": "unavailable"}
         evidence = RouterReleaseEvidence(
             model_alias=model_alias,
             container_stopped=stop_container,
@@ -969,16 +1027,48 @@ class LocalLlamaRouterCoordinator:
             raise RouterReleaseError(
                 "Router baseline evidence is missing for forced terminal cleanup."
             )
-        before = self._container_gpu_sample(contract)
-        owned_process_ids = self._adapter.owned_gpu_process_ids(contract)
+        terminal_attempt = self._terminal_stop_attempt_for(contract)
+        if terminal_attempt.gpu is not None:
+            self._adapter.verify_terminal_stop(
+                contract,
+                terminal_attempt.gpu,
+                require_stopped=False,
+            )
         self._adapter.stop_pair(contract, cancel_checker=cancel_checker)
-        vram = wait_for_router_container_stop_release(
-            before,
-            container_baseline=container_baseline,
-            owned_router_process_ids=owned_process_ids,
-            timeout_sec=self._router_release_timeout_sec,
-            sampler=self._gpu_sampler,
-        )
+        if terminal_attempt.gpu is not None:
+            self._adapter.verify_terminal_stop(
+                contract,
+                terminal_attempt.gpu,
+                require_stopped=True,
+            )
+        try:
+            vram = wait_for_router_container_stop_release(
+                terminal_attempt.host_before or {},
+                container_baseline=container_baseline,
+                owned_router_process_ids=terminal_attempt.process_ids,
+                owned_router_host_process_ids=(
+                    terminal_attempt.gpu.host_process_ids
+                    if terminal_attempt.gpu_correlated and terminal_attempt.gpu is not None
+                    else frozenset()
+                ),
+                terminal_worker_evidence=(
+                    terminal_attempt.process_ids
+                    if terminal_attempt.gpu_correlated
+                    else frozenset()
+                ),
+                container_stop_verified=bool(
+                    terminal_attempt.gpu is not None and terminal_attempt.gpu_correlated
+                ),
+                allow_hidden_worker_empty_delta=bool(
+                    terminal_attempt.gpu is not None
+                    and terminal_attempt.gpu_correlated
+                    and terminal_attempt.gpu.pid_namespace_hidden
+                ),
+                timeout_sec=self._router_release_timeout_sec,
+                sampler=self._gpu_sampler,
+            )
+        except Exception:
+            vram = {"required": True, "measurement_available": False, "observed": False, "status": "unavailable"}
         if not bool(vram.get("observed", False)):
             detail = (
                 "Router 컨테이너 정지 후 GPU 반환을 증명하지 못했습니다: "
@@ -998,6 +1088,51 @@ class LocalLlamaRouterCoordinator:
         with self._state_lock:
             self._last_release_evidence = evidence
             self._clear_container_locked()
+
+    def _terminal_stop_attempt_for(
+        self,
+        contract: RouterRuntimeContract,
+    ) -> _TerminalStopAttempt:
+        with self._state_lock:
+            attempt = self._terminal_stop_attempt
+        if attempt is not None:
+            if attempt.fingerprint != contract.fingerprint:
+                raise RouterReleaseError("Router terminal stop evidence belongs to another contract.")
+            if attempt.gpu is not None:
+                self._adapter.verify_terminal_stop(
+                    contract,
+                    attempt.gpu,
+                    require_stopped=False,
+                )
+            return attempt
+
+        try:
+            host_before = self._gpu_sampler()
+        except Exception:
+            host_before = None
+        try:
+            gpu = self._adapter.terminal_gpu_evidence(contract)
+        except RouterAdapterOwnershipError:
+            raise
+        except Exception:
+            gpu = None
+        host_uuid, host_used = self._router_gpu_memory(host_before or {})
+        gpu_correlated = bool(
+            gpu is not None
+            and host_uuid
+            and host_uuid == gpu.gpu_uuid
+            and isinstance(host_used, (int, float))
+            and gpu.internal_process_ids
+        )
+        attempt = _TerminalStopAttempt(
+            fingerprint=contract.fingerprint,
+            host_before=host_before,
+            gpu=gpu,
+            gpu_correlated=gpu_correlated,
+        )
+        with self._state_lock:
+            self._terminal_stop_attempt = attempt
+        return attempt
 
     @contextmanager
     def _model_start(
@@ -1168,6 +1303,7 @@ class LocalLlamaRouterCoordinator:
         self._accepting_requests = False
         self._model_load_baseline = None
         self._container_baseline = None
+        self._terminal_stop_attempt = None
         self._container_generation += 1
 
     def _mark_release_failed(self, exc: BaseException) -> None:

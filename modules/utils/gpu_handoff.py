@@ -350,6 +350,34 @@ def router_gpu_process_set(
     return driver_processes, "driver"
 
 
+def _router_terminal_process_set_ok(
+    before: frozenset[int],
+    baseline: frozenset[int],
+    after: frozenset[int],
+    owned_host_process_ids: frozenset[int],
+    owned_router_process_ids: frozenset[int],
+    internal_worker_evidence: frozenset[int],
+    container_stop_verified: bool,
+    allow_hidden_worker_empty_delta: bool,
+) -> bool:
+    if (
+        not container_stop_verified
+        or not internal_worker_evidence
+        or not internal_worker_evidence.issubset(owned_router_process_ids)
+    ):
+        return False
+    if baseline - before:
+        return False
+    added_before = before - baseline
+    if added_before:
+        return bool(
+            added_before.issubset(owned_host_process_ids)
+            and after == baseline
+            and before - after == added_before
+        )
+    return bool(allow_hidden_worker_empty_delta and before == baseline == after)
+
+
 def wait_for_router_vram_release(
     before: dict[str, Any],
     *,
@@ -357,6 +385,10 @@ def wait_for_router_vram_release(
     container_baseline: dict[str, Any],
     container_kept: bool,
     owned_router_process_ids: frozenset[int],
+    owned_router_host_process_ids: frozenset[int] = frozenset(),
+    terminal_worker_evidence: frozenset[int] = frozenset(),
+    container_stop_verified: bool = False,
+    allow_hidden_worker_empty_delta: bool = False,
     timeout_sec: float = DEFAULT_ROUTER_VRAM_RELEASE_TIMEOUT_SEC,
     poll_interval_sec: float = DEFAULT_VRAM_RELEASE_POLL_SEC,
     sampler: Callable[[], dict[str, Any]] = query_cuda_handoff_metrics,
@@ -507,13 +539,15 @@ def wait_for_router_vram_release(
             if not process_set_ok:
                 process_set_reason = "container-kept-process-set-not-attributable"
         else:
-            removed = before_processes - after_processes
-            added = after_processes - before_processes
-            process_set_ok = bool(
-                after_processes == required_processes
-                and not added
-                and removed
-                and removed.issubset(owned_router_process_ids)
+            process_set_ok = _router_terminal_process_set_ok(
+                before_processes,
+                required_processes,
+                after_processes,
+                owned_router_host_process_ids,
+                owned_router_process_ids,
+                terminal_worker_evidence,
+                container_stop_verified,
+                allow_hidden_worker_empty_delta,
             )
             if not process_set_ok:
                 process_set_reason = "container-stop-process-set-not-attributable"
@@ -558,6 +592,10 @@ def wait_for_router_container_stop_release(
     *,
     container_baseline: dict[str, Any],
     owned_router_process_ids: frozenset[int],
+    owned_router_host_process_ids: frozenset[int] = frozenset(),
+    terminal_worker_evidence: frozenset[int] = frozenset(),
+    container_stop_verified: bool = False,
+    allow_hidden_worker_empty_delta: bool = False,
     timeout_sec: float = DEFAULT_ROUTER_VRAM_RELEASE_TIMEOUT_SEC,
     poll_interval_sec: float = DEFAULT_VRAM_RELEASE_POLL_SEC,
     sampler: Callable[[], dict[str, Any]] = query_cuda_handoff_metrics,
@@ -675,12 +713,15 @@ def wait_for_router_container_stop_release(
         if after_processes is None:
             process_set_reason = "process-set-unavailable"
         else:
-            removed = before_processes - after_processes
-            added = after_processes - before_processes
-            process_set_ok = bool(
-                after_processes == baseline_processes
-                and not added
-                and removed.issubset(owned_router_process_ids)
+            process_set_ok = _router_terminal_process_set_ok(
+                before_processes,
+                baseline_processes,
+                after_processes,
+                owned_router_host_process_ids,
+                owned_router_process_ids,
+                terminal_worker_evidence,
+                container_stop_verified,
+                allow_hidden_worker_empty_delta,
             )
             if not process_set_ok:
                 process_set_reason = "container-stop-process-set-not-attributable"
