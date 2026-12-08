@@ -104,3 +104,8 @@ and unrun checks. The contract is enforced by the required
 ready-for-review events. See
 `docs/repo/workflow-reporting-contract-ko.md` for the sanitized report fields,
 private-run lifecycle, and limits of current app reports.
+
+Use `[영역] 대상과 증상 또는 작업명` for issue titles and end with a noun.
+Keep one independently reviewable issue per PR by default. Put `Closes #N` on
+its own line for a complete fix and use `Refs #N` for partial work. Verify issue
+closure after merge and keep unresolved issues open after an unmerged PR closes.

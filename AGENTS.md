@@ -95,6 +95,11 @@ that wait.
   required `validate-pr-metadata` workflow on open, reopen, synchronize, edit, and
   ready-for-review events. CI reporting details and its app-report coverage limit are documented in
   `docs/repo/workflow-reporting-contract-ko.md`.
+- Use `[영역] 대상과 증상 또는 작업명` for issue titles and end with a noun.
+  Keep one independently reviewable issue per PR by default. Put `Closes #N` on
+  its own line for a complete fix, and use `Refs #N` for partial work. Verify
+  issue closure after merge. Leave unresolved issues open when a PR is closed
+  without merging.
 
 ## Instruction-harness synchronization
 

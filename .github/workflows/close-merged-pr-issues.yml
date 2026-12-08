@@ -1,0 +1,26 @@
+name: Close issues after merge
+
+on:
+  push:
+    branches:
+      - develop
+      - benchmarking/lab
+
+permissions:
+  contents: read
+  pull-requests: read
+  issues: write
+
+jobs:
+  close-issues:
+    if: ${{ !github.event.created && !github.event.deleted && !github.event.forced }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 고정
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Close issues named by merged pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -m scripts.close_merged_pr_issues

@@ -1,6 +1,6 @@
 name: Bug
 description: Record one reproducible defect and its evidence state.
-title: "bug: "
+title: "[영역] "
 body:
   - type: markdown
     attributes:

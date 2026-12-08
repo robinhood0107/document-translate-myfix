@@ -1,6 +1,6 @@
 name: Troubleshooting
 description: Record a repeatable environment or tooling problem and its verified recovery.
-title: "troubleshooting: "
+title: "[영역] "
 body:
   - type: markdown
     attributes:
