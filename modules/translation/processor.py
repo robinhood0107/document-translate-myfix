@@ -166,19 +166,24 @@ class Translator:
                 return None
             return runtime_manager.get_translation_cache_identity(self.settings)
 
-        def inference_lease_factory():
+        def inference_lease_factory(api_base_url: str, model_name: str):
             if observer is None:
-                return runtime_manager.router_inference_lease(self.settings)
+                return runtime_manager.router_inference_lease(
+                    self.settings,
+                    expected_api_base_url=api_base_url,
+                    expected_model=model_name,
+                )
 
             @contextmanager
             def observed_lease():
-                with runtime_manager.router_inference_lease(self.settings):
-                    identity = runtime_manager.get_translation_cache_identity(
-                        self.settings
-                    )
+                with runtime_manager.router_inference_lease(
+                    self.settings,
+                    expected_api_base_url=api_base_url,
+                    expected_model=model_name,
+                ) as identity:
                     if isinstance(identity, dict):
                         observer(identity)
-                    yield
+                    yield identity
 
             return observed_lease()
 
@@ -197,7 +202,15 @@ class Translator:
                 ),
             ),
             runtime_identity_provider=runtime_identity_provider,
+            runtime_instance_provider=lambda: runtime_manager.get_managed_runtime_instance_identity(
+                self.settings
+            ),
             inference_lease_factory=inference_lease_factory,
+            cancel_checker=getattr(
+                self.main_page,
+                "is_current_task_cancelled",
+                None,
+            ),
         )
     
     def _get_translator_key(self, localized_translator: str) -> str:

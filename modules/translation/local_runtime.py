@@ -9,7 +9,7 @@ import queue
 import re
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable
 from urllib.error import URLError
@@ -226,6 +226,9 @@ class LocalGemmaRuntimeManager:
         router_coordinator: LocalLlamaRouterCoordinator | None = None,
     ) -> None:
         self._lock = threading.RLock()
+        self._lifecycle_condition = threading.Condition(self._lock)
+        self._lifecycle_transition_pending = False
+        self._managed_inference_count = 0
         self._compose_command: tuple[str, ...] | None = None
         self._managed_active = False
         self._managed_start_attempted = False
@@ -242,6 +245,34 @@ class LocalGemmaRuntimeManager:
         self._router_coordinator = router_coordinator
         self._router_spec: RouterRuntimeSpec | None = None
         self._router_pair: RouterPair | None = None
+
+    @contextmanager
+    def _managed_inference_lease(self) -> Any:
+        with self._lifecycle_condition:
+            while self._lifecycle_transition_pending:
+                self._lifecycle_condition.wait()
+            self._managed_inference_count += 1
+        try:
+            yield
+        finally:
+            with self._lifecycle_condition:
+                self._managed_inference_count -= 1
+                self._lifecycle_condition.notify_all()
+
+    @contextmanager
+    def _managed_lifecycle_transition(self) -> Any:
+        with self._lifecycle_condition:
+            while self._lifecycle_transition_pending:
+                self._lifecycle_condition.wait()
+            self._lifecycle_transition_pending = True
+            while self._managed_inference_count:
+                self._lifecycle_condition.wait()
+        try:
+            yield
+        finally:
+            with self._lifecycle_condition:
+                self._lifecycle_transition_pending = False
+                self._lifecycle_condition.notify_all()
 
     def set_router_spec(self, spec: RouterRuntimeSpec | None) -> None:
         self._router_spec = spec
@@ -309,7 +340,7 @@ class LocalGemmaRuntimeManager:
         쥔다. Docker가 소유권과 실행 상태를 확인한 제품 컨테이너만 정지한다.
         """
 
-        with self._lock:
+        with self._managed_lifecycle_transition(), self._lock:
             if self._router_pair is not None:
                 return False
             if not self._stop_managed_container():
@@ -399,28 +430,106 @@ class LocalGemmaRuntimeManager:
         self._router_pair = None
         self._readiness_cache.clear()
 
-    def router_inference_lease(self, settings_page: Any) -> Any:
-        """Return the Gemma Router request lease without holding manager state.
+    @contextmanager
+    def router_inference_lease(
+        self,
+        settings_page: Any,
+        *,
+        expected_api_base_url: str | None = None,
+        expected_model: str | None = None,
+    ) -> Any:
+        """실제 라우트 정체성을 확인하고 해당 런타임 수명 lease를 유지한다.
 
-        Standalone Gemma and custom endpoints continue through their existing
-        separate-server paths.  Once the shared pair is selected, a missing
-        Gemma load is a setup failure rather than permission to issue an
-        unprotected HTTP request to the Router port.
+        Router는 coordinator model lease를, standalone managed runtime은 manager
+        lifecycle lease를 사용한다. Router pair가 선택됐는데 Gemma가 로드되지
+        않았다면 보호되지 않은 Router 포트 요청으로 대신하지 않는다.
         """
 
         with self._lock:
             pair = self._router_pair_for_server(settings_page)
+            managed_route = pair is not None or self.should_manage_server(settings_page)
             if pair is None:
-                return nullcontext()
-            coordinator = self._router_coordinator
-            if coordinator is None or self._router_pair != pair:
-                raise self._build_setup_error(
-                    "Router inference was requested before the matching Gemma model lease was loaded."
+                lease = nullcontext()
+            else:
+                coordinator = self._router_coordinator
+                if coordinator is None or self._router_pair != pair:
+                    raise self._build_setup_error(
+                        "Router inference was requested before the matching Gemma model lease was loaded."
+                    )
+                lease = coordinator.inference_lease(
+                    pair=pair,
+                    model_alias=DEFAULT_GEMMA_ROUTER_MODEL,
                 )
-            return coordinator.inference_lease(
-                pair=pair,
-                model_alias=DEFAULT_GEMMA_ROUTER_MODEL,
+            lifecycle_lease = (
+                self._managed_inference_lease() if managed_route else nullcontext()
             )
+
+        with lifecycle_lease, lease:
+            with self._lock:
+                identity = self.get_translation_cache_identity(settings_page)
+                if pair is None and identity is not None:
+                    if identity.get("router") is True or (
+                        not self._managed_active
+                        or self._active_contract is None
+                        or self._active_contract.fingerprint
+                        != identity.get("runtime_fingerprint")
+                    ):
+                        identity = None
+                elif pair is not None and (
+                    self._router_pair != pair
+                    or identity is None
+                    or identity.get("router") is not True
+                    or identity.get("router_pair") != pair.kind.value
+                ):
+                    identity = None
+                if managed_route and identity is None:
+                    raise self._build_setup_error(
+                        "Managed Gemma inference has no active matching runtime identity."
+                    )
+                if managed_route and (
+                    (
+                        expected_api_base_url is not None
+                        and identity.get("api_base_url") != expected_api_base_url
+                    )
+                    or (
+                        expected_model is not None
+                        and identity.get("model_name") != expected_model
+                    )
+                ):
+                    raise self._build_setup_error(
+                        "Managed Gemma inference route changed before request dispatch."
+                    )
+            yield identity
+
+    def get_managed_runtime_instance_identity(
+        self,
+        settings_page: Any,
+    ) -> tuple[str, str] | None:
+        with self._lock:
+            if self._router_pair is not None or not self.should_manage_server(
+                settings_page
+            ):
+                return None
+            contract = self._active_contract
+            if not self._managed_active or contract is None:
+                return None
+            try:
+                state = self._inspect_managed_container_state(contract)
+            except RuntimeError as exc:
+                raise self._build_setup_error(
+                    f"Unable to verify the active managed Gemma runtime instance.\n{exc}"
+                ) from exc
+            if not state["exists"] or not state["matches"] or not state["running"]:
+                raise self._build_setup_error(
+                    "The managed Gemma runtime stopped or changed outside the application."
+                )
+            container_id = str(state.get("container_id", ""))
+            started_at = str(state.get("started_at", ""))
+            if not container_id or not started_at:
+                raise self._build_setup_error(
+                    "Docker did not report the active managed Gemma runtime instance."
+                )
+            return container_id, started_at
 
     def validate_server(self, settings_page: Any) -> None:
         api_base_url, _ = self._resolve_credentials(settings_page)
@@ -608,7 +717,7 @@ class LocalGemmaRuntimeManager:
         resource_arbiter: Any | None = None,
         runtime_service: str = "",
     ) -> None:
-        with self._lock:
+        with self._managed_lifecycle_transition(), self._lock:
             self._startup_cancel_checker = cancel_checker
             self._startup_progress_callback = progress_callback
             router_pair = self._router_pair_for_server(settings_page)
@@ -884,7 +993,7 @@ class LocalGemmaRuntimeManager:
         cancel_checker: Callable[[], bool] | None = None,
         allow_foreign_owner_teardown: bool = False,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._managed_lifecycle_transition(), self._lock:
             if self.router_is_active() and self._router_coordinator is not None:
                 evidence = self._router_coordinator.finish(
                     arbiter=resource_arbiter,
@@ -1299,6 +1408,10 @@ printf '\nmodel_bytes=%s\n' "$(stat -c %s "$model_path")"
             "started_at": state["StartedAt"],
             "matches": not mismatch_reasons,
             "mismatch_reasons": mismatch_reasons,
+            "container_id": str(inspection.get("Id", "")),
+            "started_at": str(state.get("StartedAt", ""))
+            if isinstance(state, dict)
+            else "",
         }
 
     def _assert_managed_container_contract(
