@@ -596,6 +596,7 @@ def wait_for_router_container_stop_release(
     terminal_worker_evidence: frozenset[int] = frozenset(),
     container_stop_verified: bool = False,
     allow_hidden_worker_empty_delta: bool = False,
+    verified_zero_model_idle_stop: bool = False,
     timeout_sec: float = DEFAULT_ROUTER_VRAM_RELEASE_TIMEOUT_SEC,
     poll_interval_sec: float = DEFAULT_VRAM_RELEASE_POLL_SEC,
     sampler: Callable[[], dict[str, Any]] = query_cuda_handoff_metrics,
@@ -607,6 +608,9 @@ def wait_for_router_container_stop_release(
     to compare in that state, so require the stronger container baseline and
     exact process-set return instead. A process set that changes for an
     unowned PID remains an ambiguous GPU handoff and fails closed.
+
+    verified_zero_model_idle_stop은 확인된 zero/idle 정리에서만 동일한 driver
+    프로세스 집합을 근거로 worker ID 없는 terminal 판정을 허용한다.
     """
 
     started = time.monotonic()
@@ -647,7 +651,15 @@ def wait_for_router_container_stop_release(
         and isinstance(baseline_used, (int, float))
         and before_processes is not None
         and baseline_processes is not None
-        and owned_router_process_ids
+        and (
+            owned_router_process_ids
+            or (
+                verified_zero_model_idle_stop
+                and container_stop_verified
+                and not owned_router_process_ids
+                and not terminal_worker_evidence
+            )
+        )
     )
     if not measurement_available:
         after = sampler()
@@ -713,16 +725,29 @@ def wait_for_router_container_stop_release(
         if after_processes is None:
             process_set_reason = "process-set-unavailable"
         else:
-            process_set_ok = _router_terminal_process_set_ok(
-                before_processes,
-                baseline_processes,
-                after_processes,
-                owned_router_host_process_ids,
-                owned_router_process_ids,
-                terminal_worker_evidence,
-                container_stop_verified,
-                allow_hidden_worker_empty_delta,
+            workerless_process_set_ok = bool(
+                verified_zero_model_idle_stop
+                and container_stop_verified
+                and not owned_router_process_ids
+                and not terminal_worker_evidence
+                and before_process_source
+                == baseline_process_source
+                == after_process_source
+                == "driver"
+                and before_processes == baseline_processes == after_processes
             )
+            process_set_ok = workerless_process_set_ok
+            if not process_set_ok:
+                process_set_ok = _router_terminal_process_set_ok(
+                    before_processes,
+                    baseline_processes,
+                    after_processes,
+                    owned_router_host_process_ids,
+                    owned_router_process_ids,
+                    terminal_worker_evidence,
+                    container_stop_verified,
+                    allow_hidden_worker_empty_delta,
+                )
             if not process_set_ok:
                 process_set_reason = "container-stop-process-set-not-attributable"
         if after_uuid == gpu_uuid and memory_returned and process_set_ok:

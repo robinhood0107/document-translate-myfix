@@ -221,6 +221,62 @@ class GPUHandoffTests(unittest.TestCase):
         )
         self.assertFalse(report["observed"])
 
+    def test_zero_model_stop_accepts_only_stable_driver_view_without_worker_ids(self) -> None:
+        baseline_ids = {7}
+        baseline = _router_snapshot(used_mb=2200.0, process_ids=baseline_ids)
+        before = _router_snapshot(used_mb=2220.0, process_ids=baseline_ids)
+        after = _router_snapshot(used_mb=2202.0, process_ids=baseline_ids)
+
+        report = wait_for_router_container_stop_release(
+            before,
+            container_baseline=baseline,
+            owned_router_process_ids=frozenset(),
+            terminal_worker_evidence=frozenset(),
+            container_stop_verified=True,
+            verified_zero_model_idle_stop=True,
+            timeout_sec=0.0,
+            sampler=lambda: after,
+        )
+        self.assertTrue(report["observed"])
+
+        for case, allow_empty, final in (
+            ("forced cleanup", False, after),
+            (
+                "external process change",
+                True,
+                _router_snapshot(used_mb=2202.0, process_ids=baseline_ids | {8}),
+            ),
+        ):
+            with self.subTest(case=case):
+                report = wait_for_router_container_stop_release(
+                    before,
+                    container_baseline=baseline,
+                    owned_router_process_ids=frozenset(),
+                    terminal_worker_evidence=frozenset(),
+                    container_stop_verified=True,
+                    verified_zero_model_idle_stop=allow_empty,
+                    timeout_sec=0.0,
+                    sampler=lambda final=final: final,
+                )
+                self.assertFalse(report["observed"])
+
+        fallback_baseline = _router_snapshot(used_mb=2200.0, process_ids=set())
+        fallback_before = _router_snapshot(used_mb=2220.0, process_ids=set())
+        fallback = _router_snapshot(used_mb=2202.0, process_ids=set())
+        for sample in (fallback_baseline, fallback_before, fallback):
+            sample["router_worker_processes"] = {"query_available": True, "rows": []}
+        report = wait_for_router_container_stop_release(
+            fallback_before,
+            container_baseline=fallback_baseline,
+            owned_router_process_ids=frozenset(),
+            terminal_worker_evidence=frozenset(),
+            container_stop_verified=True,
+            verified_zero_model_idle_stop=True,
+            timeout_sec=0.0,
+            sampler=lambda: fallback,
+        )
+        self.assertFalse(report["observed"])
+
     def test_router_stop_rejects_external_process_churn_and_missing_evidence(self) -> None:
         baseline_ids = set(range(1, 23))
         baseline = _router_snapshot(used_mb=2206.5, process_ids=baseline_ids)

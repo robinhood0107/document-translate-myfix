@@ -1001,6 +1001,7 @@ class LocalLlamaRouterCoordinator:
         self._force_stop_container_locked(
             contract,
             cancel_checker=cancel_checker,
+            allow_zero_model_workerless_stop=True,
         )
 
     def _force_stop_container_locked(
@@ -1008,6 +1009,7 @@ class LocalLlamaRouterCoordinator:
         contract: RouterRuntimeContract,
         *,
         cancel_checker: Callable[[], bool] | None,
+        allow_zero_model_workerless_stop: bool = False,
     ) -> None:
         """Stop an owned Router after failed startup without trusting its API.
 
@@ -1041,6 +1043,18 @@ class LocalLlamaRouterCoordinator:
                 terminal_attempt.gpu,
                 require_stopped=True,
             )
+        host_uuid, host_used = self._router_gpu_memory(
+            terminal_attempt.host_before or {}
+        )
+        zero_model_workerless_stop = bool(
+            allow_zero_model_workerless_stop
+            and terminal_attempt.gpu is not None
+            and not terminal_attempt.gpu.internal_process_ids
+            and bool(host_uuid)
+            and bool(terminal_attempt.gpu.gpu_uuid)
+            and host_uuid == terminal_attempt.gpu.gpu_uuid
+            and isinstance(host_used, (int, float))
+        )
         try:
             vram = wait_for_router_container_stop_release(
                 terminal_attempt.host_before or {},
@@ -1057,13 +1071,15 @@ class LocalLlamaRouterCoordinator:
                     else frozenset()
                 ),
                 container_stop_verified=bool(
-                    terminal_attempt.gpu is not None and terminal_attempt.gpu_correlated
+                    terminal_attempt.gpu is not None
+                    and (terminal_attempt.gpu_correlated or zero_model_workerless_stop)
                 ),
                 allow_hidden_worker_empty_delta=bool(
                     terminal_attempt.gpu is not None
                     and terminal_attempt.gpu_correlated
                     and terminal_attempt.gpu.pid_namespace_hidden
                 ),
+                verified_zero_model_idle_stop=zero_model_workerless_stop,
                 timeout_sec=self._router_release_timeout_sec,
                 sampler=self._gpu_sampler,
             )

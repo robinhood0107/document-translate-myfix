@@ -1539,6 +1539,59 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                     self.assertEqual(adapter.unload_calls, [spec.ocr_model.alias])
                 self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
 
+    def test_workerless_release_signal_is_limited_to_confirmed_zero_model_cleanup(self) -> None:
+        for case, zero_model_cleanup, gpu_uuid, expected in (
+            ("confirmed zero-model", True, "GPU-router-test", True),
+            ("forced cleanup", False, "GPU-router-test", False),
+            ("missing GPU UUID", True, "", False),
+        ):
+            with self.subTest(case=case):
+                spec, adapter, coordinator = self._coordinator(stopped=True)
+                coordinator.prepare(spec, service="ocr")
+                evidence = replace(
+                    adapter.terminal_gpu_evidence(coordinator._contract),
+                    host_process_ids=frozenset(),
+                    driver_process_ids=frozenset(),
+                    worker_process_ids=frozenset(),
+                    gpu_uuid=gpu_uuid,
+                )
+                releases = []
+
+                def capture_release(*_args, **kwargs):
+                    releases.append(kwargs)
+                    return {"observed": True, "status": "observed"}
+
+                with mock.patch.object(
+                    adapter, "terminal_gpu_evidence", return_value=evidence
+                ), mock.patch(
+                    "modules.utils.local_llama_router.coordinator.wait_for_router_container_stop_release",
+                    side_effect=capture_release,
+                ):
+                    if zero_model_cleanup:
+                        coordinator._stop_container_without_model_locked(
+                            coordinator._contract,
+                            cancel_checker=None,
+                        )
+                    else:
+                        coordinator._force_stop_container_locked(
+                            coordinator._contract,
+                            cancel_checker=None,
+                        )
+
+                self.assertEqual(adapter.stop_calls, 1)
+                self.assertEqual(
+                    releases[0]["allow_hidden_worker_empty_delta"],
+                    False,
+                )
+                self.assertEqual(
+                    releases[0]["verified_zero_model_idle_stop"],
+                    expected,
+                )
+                self.assertEqual(
+                    releases[0]["container_stop_verified"],
+                    expected,
+                )
+
     def test_stopped_retry_reuses_original_terminal_evidence(self) -> None:
         spec, adapter, coordinator = self._coordinator(stopped=True)
         coordinator.prepare(spec, service="ocr")
