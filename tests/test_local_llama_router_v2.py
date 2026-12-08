@@ -353,6 +353,78 @@ def _ocr_http_inputs(block_count=1):
 
 
 class LocalLlamaRouterContractTests(unittest.TestCase):
+    def test_exact_stop_inspection_reports_safe_drift_fields(self) -> None:
+        contract = _contract(_spec())
+        inspection = replace(
+            _FakeAdapter(contract).prepare(contract),
+            ports={
+                "8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18000"}],
+                "8081/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18001"}],
+            },
+            configured_ports={
+                "8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18000"}],
+                "8081/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18001"}],
+            },
+            mounts=({
+                "Type": "volume",
+                "Name": "router-models",
+                "Source": "/models",
+                "Destination": "/models",
+                "RW": False,
+            },),
+            status="running",
+            started_at="2026-12-09T00:00:00Z",
+        )
+        reordered = replace(
+            inspection,
+            ports={key: inspection.ports[key] for key in reversed(tuple(inspection.ports))},
+            configured_ports={
+                key: inspection.configured_ports[key]
+                for key in reversed(tuple(inspection.configured_ports))
+            },
+            mounts=tuple(
+                dict(reversed(tuple(mount.items()))) for mount in inspection.mounts
+            ),
+        )
+        stopped = replace(inspection, running=False, pid=None, status="exited")
+        adapter = DockerRouterCommandAdapter()
+        with mock.patch.object(
+            adapter, "_inspect_prepared_container", return_value=inspection,
+        ), mock.patch.object(
+            adapter, "_inspect_container", side_effect=[reordered, reordered, stopped, stopped],
+        ), mock.patch(
+            "modules.utils.local_llama_router.adapter.run_docker_command",
+            return_value=SimpleNamespace(returncode=0, stdout=inspection.container_id),
+        ) as docker, mock.patch(
+            "socket.socket", side_effect=AssertionError("unexpected socket"),
+        ) as socket:
+            adapter.stop_pair(contract)
+            self.assertEqual(docker.call_count, 1)
+            socket.assert_not_called()
+
+        drifted = replace(
+            inspection,
+            ports={
+                **inspection.ports,
+                "8080/tcp": [{"HostIp": "127.0.0.1", "HostPort": "18002"}],
+            },
+        )
+        with mock.patch.object(
+            adapter, "_inspect_prepared_container", return_value=inspection,
+        ), mock.patch.object(adapter, "_inspect_container", return_value=drifted), mock.patch(
+            "modules.utils.local_llama_router.adapter.run_docker_command",
+        ) as docker, mock.patch(
+            "socket.socket", side_effect=AssertionError("unexpected socket"),
+        ) as socket:
+            with self.assertRaisesRegex(
+                RouterAdapterOwnershipError,
+                r"stage=container-id; fields=ports",
+            ) as raised:
+                adapter.stop_pair(contract)
+            self.assertNotIn("18002", str(raised.exception))
+            docker.assert_not_called()
+            socket.assert_not_called()
+
     def test_container_inspect_requires_exact_absence_and_valid_state(self) -> None:
         adapter = DockerRouterCommandAdapter()
         name = _spec().pair.container_name

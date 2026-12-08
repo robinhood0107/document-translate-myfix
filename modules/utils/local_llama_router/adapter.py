@@ -10,7 +10,7 @@ import re
 import shlex
 import socket
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 from urllib.parse import quote
@@ -677,17 +677,34 @@ class DockerRouterCommandAdapter:
             ):
                 raise RouterAdapterOwnershipError("Router stop lifecycle is incomplete.")
             current = self._inspect_container(inspection.container_id)
+            changed_fields = tuple(
+                field.name
+                for field in fields(inspection)
+                if getattr(current, field.name) != getattr(inspection, field.name)
+            )
+            if changed_fields:
+                raise RouterAdapterOwnershipError(
+                    "Router changed before stop "
+                    f"(stage=container-id; fields={','.join(changed_fields)})."
+                )
             named = self._inspect_container(inspection.name)
-            if (
-                current != inspection
-                or not named.exists
-                or named.container_id != inspection.container_id
-                or named.name != inspection.name
-                or named.labels != inspection.labels
-                or named.started_at != inspection.started_at
-                or not named.running
-            ):
-                raise RouterAdapterOwnershipError("Router changed before stop.")
+            changed_name_fields = tuple(
+                field
+                for field, unchanged in (
+                    ("exists", named.exists),
+                    ("container_id", named.container_id == inspection.container_id),
+                    ("name", named.name == inspection.name),
+                    ("labels", named.labels == inspection.labels),
+                    ("started_at", named.started_at == inspection.started_at),
+                    ("running", named.running),
+                )
+                if not unchanged
+            )
+            if changed_name_fields:
+                raise RouterAdapterOwnershipError(
+                    "Router changed before stop "
+                    f"(stage=name-alias; fields={','.join(changed_name_fields)})."
+                )
         elif reused and self._inspect_container(inspection.container_id) != inspection:
             raise RouterAdapterOwnershipError("Reused Router changed before stop.")
         completed = run_docker_command(
