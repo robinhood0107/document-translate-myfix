@@ -41,6 +41,7 @@ from modules.utils.local_llama_router.contracts import (
     DEFAULT_GEMMA_ROUTER_ENDPOINT,
     DEFAULT_GEMMA_ROUTER_MODEL,
     DEFAULT_SPOTTING_ROUTER_ENDPOINT,
+    ROUTER_FINGERPRINT_LABEL,
     ROUTER_OWNER_LABEL,
     ROUTER_OWNER_VALUE,
     ROUTER_PAIR_LABEL,
@@ -2438,6 +2439,52 @@ class RouterTerminalLifecycleEvidenceTests(unittest.TestCase):
             self.adapter.verify_terminal_stop(
                 self.contract,
                 self.evidence,
+                require_stopped=True,
+            )
+
+    def test_stopped_retry_accepts_exact_captured_stale_fingerprint(self) -> None:
+        stale_labels = dict(self.contract.ownership_labels)
+        stale_labels[ROUTER_FINGERPRINT_LABEL] = "previous-fingerprint"
+        inspection = self._inspection(
+            labels=stale_labels,
+            configured_ports={
+                "8080/tcp": [
+                    {"HostIp": "127.0.0.1", "HostPort": str(self.spec.pair.ocr_port)},
+                    {"HostIp": "127.0.0.1", "HostPort": str(self.spec.pair.gemma_port)},
+                ]
+            },
+            mounts=(
+                {
+                    "Type": "volume",
+                    "Name": self.contract.ocr_model.volume_name,
+                    "Destination": "/models/ocr",
+                    "RW": False,
+                },
+                {
+                    "Type": "volume",
+                    "Name": self.contract.gemma_model.volume_name,
+                    "Destination": "/models/gemma",
+                    "RW": False,
+                },
+                {
+                    "Type": "bind",
+                    "Source": str(self.contract.pair.preset_file),
+                    "Destination": "/router/models.ini",
+                    "RW": False,
+                },
+            ),
+            device_requests=({"Capabilities": [["gpu"]]},),
+        )
+        self.adapter._stop_target = inspection
+        evidence = replace(self.evidence, ownership_labels=stale_labels)
+        with mock.patch.object(
+            self.adapter, "_inspect_container", return_value=inspection
+        ), mock.patch.object(
+            self.adapter, "_file_sha256", return_value=self.contract.preset_sha256
+        ):
+            self.adapter.verify_terminal_stop(
+                self.contract,
+                evidence,
                 require_stopped=True,
             )
 

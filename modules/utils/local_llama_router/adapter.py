@@ -10,7 +10,7 @@ import re
 import shlex
 import socket
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Protocol, Sequence
 from urllib.parse import quote
@@ -26,6 +26,7 @@ from modules.utils.llama_cpp_runtime import (
 )
 
 from .contracts import (
+    ROUTER_FINGERPRINT_LABEL,
     ROUTER_OWNER_LABEL,
     ROUTER_OWNER_VALUE,
     ROUTER_PAIR_LABEL,
@@ -1035,7 +1036,16 @@ class DockerRouterCommandAdapter:
         if require_stopped:
             if by_id.running or by_id.status != "exited" or by_id.pid is not None:
                 raise RouterAdapterError("Router terminal container stop is unproven.")
-            self._assert_container_contract(by_id, contract, stopped=True)
+            stopped_inspection = by_id
+            if not by_id.owned_by(contract):
+                stopped_inspection = replace(
+                    by_id,
+                    labels={
+                        **by_id.labels,
+                        ROUTER_FINGERPRINT_LABEL: contract.fingerprint,
+                    },
+                )
+            self._assert_container_contract(stopped_inspection, contract, stopped=True)
         elif by_id.running:
             if by_id.status != "running" or by_id.pid is None:
                 raise RouterAdapterOwnershipError("Router terminal container state is malformed.")
