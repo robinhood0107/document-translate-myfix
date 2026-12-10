@@ -54,7 +54,8 @@ class WebtoonController:
         if not self.image_files:
             print("No images loaded, cannot switch to webtoon mode")
             return False
-            
+
+        self.main.image_ctrl.invalidate_runtime_nav_load()
         print(f"Switching to webtoon mode with {len(self.image_files)} images")
         return self._switch_to_lazy_webtoon_mode()
 
@@ -127,6 +128,7 @@ class WebtoonController:
 
     def switch_to_regular_mode(self):
         """Switch back to regular mode with proper cleanup."""
+        self.main.image_ctrl.invalidate_runtime_nav_load()
         print("Switching to regular mode")
         
         if self.lazy_loading_enabled and hasattr(self.image_viewer, 'webtoon_manager'):
@@ -198,7 +200,6 @@ class WebtoonController:
             
             try:
                 # Update the current image index
-                old_index = self.main.curr_img_idx
                 self.main.curr_img_idx = page_index
                 
                 # Update the page list selection without triggering signals
