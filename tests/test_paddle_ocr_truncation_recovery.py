@@ -3,6 +3,9 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -12,6 +15,8 @@ from modules.ocr.paddle_crop.transport import (  # noqa: E402
     extract_direct_ocr_text,
 )
 from modules.utils.exceptions import LocalServiceResponseError  # noqa: E402
+from modules.utils.ocr_debug import OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT  # noqa: E402
+from modules.utils.textblock import TextBlock  # noqa: E402
 
 
 def _response(text: str, finish_reason: str) -> dict:
@@ -128,25 +133,36 @@ class TruncationRetryTests(unittest.TestCase):
 
 
 class BlockScopeTests(unittest.TestCase):
-    def test_both_job_paths_contain_a_truncated_block(self) -> None:
-        # 작업 처리기가 둘이다. 일반 sweep 은 `_process_job`, 영구 캐시 미스는
-        # `_process_prepared_job` 을 쓴다. 한쪽만 막으면 다른 쪽으로 새어나가
-        # 페이지 전체가 실패한다. 실측: 366장 배치에서 캐시 경로로만 4장이
-        # 원본 그대로 나갔다.
-        import inspect
-
-        for method in (
-            PaddleOCRVLEngine._process_job,
-            PaddleOCRVLEngine._process_prepared_job,
-        ):
-            with self.subTest(method=method.__name__):
-                source = inspect.getsource(method)
-                self.assertIn("except PaddleDirectOcrTruncatedError:", source)
-                handler = source.index("except PaddleDirectOcrTruncatedError:")
-                marked = source.index("TRUNCATED_OCR_REASON", handler)
-                returned = source.index("return", marked)
-                self.assertLess(handler, marked)
-                self.assertLess(marked, returned)
+    def test_both_job_paths_record_weak_truncation_for_review(self) -> None:
+        image = np.zeros((40, 80, 3), dtype=np.uint8)
+        bbox = (0, 0, 80, 40)
+        cases = (
+            ("text_free", False, OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT),
+            ("text_free", True, PaddleOCRVLEngine.TRUNCATED_OCR_REASON),
+            ("text_bubble", False, PaddleOCRVLEngine.TRUNCATED_OCR_REASON),
+        )
+        for prepared in (False, True):
+            for text_class, strong_evidence, expected in cases:
+                with self.subTest(prepared=prepared, text_class=text_class, strong=strong_evidence):
+                    engine = PaddleOCRVLEngine()
+                    block = TextBlock(text_bbox=np.array(bbox), text_class=text_class)
+                    job = {"block": block, "bbox": bbox, "request_record": {}}
+                    error = PaddleDirectOcrTruncatedError("truncated")
+                    with (
+                        mock.patch.object(engine, "_request_ocr_text", side_effect=error),
+                        mock.patch.object(engine, "_request_ocr_text_from_encoded", side_effect=error),
+                        mock.patch.object(engine, "_should_skip_text_free_crop", return_value=(False, {})),
+                        mock.patch.object(engine, "_has_strong_text_free_typography_evidence", return_value=strong_evidence),
+                    ):
+                        if prepared:
+                            job.update(prepared_crop=image, prepared_image_bytes=b"jpeg")
+                            raw = engine._process_prepared_job(job)
+                            empty_reason, reject_reason = raw["empty_reason"], raw["reject_reason"]
+                        else:
+                            engine._process_job(image, job)
+                            empty_reason, reject_reason = block.ocr_empty_reason, block.ocr_reject_reason
+                    self.assertEqual(empty_reason, PaddleOCRVLEngine.TRUNCATED_OCR_REASON)
+                    self.assertEqual(reject_reason, expected)
 
 
 if __name__ == "__main__":

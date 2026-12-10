@@ -220,6 +220,11 @@ jobs:
       - name: Headless smoke test
         run: python scripts/headless_smoke.py
 
+      - name: Validate OCR and batch outcome classification
+        run: >-
+          python -m unittest discover -s tests -p test_stage_batched_cancel.py
+          -k StageSourceUnitReportingTests
+
       - name: Validate translations
         run: python scripts/compile_translations.py --check
 

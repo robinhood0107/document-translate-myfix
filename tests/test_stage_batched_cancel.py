@@ -3426,6 +3426,57 @@ class StageBatchedCancellationTests(unittest.TestCase):
         processor._await_gemma_runtime.assert_not_called()
 
 class StageSourceUnitReportingTests(unittest.TestCase):
+    def test_review_crop_is_excluded_from_page_ocr_retry_and_overlapping_mask(self) -> None:
+        from modules.utils.ocr_debug import OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+
+        processor = object.__new__(StageBatchedProcessor)
+        processor.main_page = SimpleNamespace(
+            lang_mapping={"Japanese": "Japanese"},
+            settings_page=SimpleNamespace(
+                is_gpu_enabled=lambda: False,
+                get_ocr_result_dictionary_rules=lambda: [],
+            ),
+        )
+        processor._paddleocr_cache_store = None
+        processor._paddleocr_cache_identity = None
+        uncertain = TextBlock(text_bbox=np.array([1, 1, 4, 4]), text_class="text_free")
+        neighbor = TextBlock(text_bbox=np.array([3, 3, 8, 8]), text_class="text_bubble")
+        image = np.zeros((10, 10, 3), dtype=np.uint8)
+        page = StagePageContext(
+            image_path="example.png", image_name="example.png", source_lang="Japanese",
+            target_lang="Korean", image=image, blk_list=[uncertain, neighbor],
+        )
+        paddle = PaddleOCRVLEngine()
+
+        requests = []
+
+        def process_blocks(_image, blocks):
+            requests.append(list(blocks))
+            if len(requests) == 1:
+                paddle._mark_empty(uncertain, paddle.TRUNCATED_OCR_REASON)
+                uncertain.ocr_reject_reason = OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+                uncertain.ocr_effective_crop_xyxy = [0, 1, 5, 4]
+            else:
+                neighbor.text = "example dialogue"
+
+        with (
+            mock.patch.object(OCRFactory, "create_engine", return_value=paddle),
+            mock.patch.object(paddle, "process_image", side_effect=process_blocks),
+        ):
+            result = processor._run_primary_ocr(
+                page, {"primary_ocr_engine": "PaddleOCR VL", "normalized_ocr_mode": "best_local"}
+            )
+
+        self.assertEqual(requests, [[uncertain, neighbor], [neighbor]])
+        self.assertFalse(result["quality"]["low_quality"])
+        self.assertEqual(uncertain.processing_action, "review")
+        page.mask = np.full(image.shape[:2], 255, dtype=np.uint8)
+        page.mask_details = {"final_mask": page.mask}
+        processor._exclude_ocr_review_from_inpaint(page, [uncertain])
+        self.assertTrue(np.all(page.mask[1:4, :5] == 0))
+        self.assertTrue(np.all(page.mask[4:, 5:] == 255))
+        self.assertTrue(np.all(page.mask_details["protected_corner_mask"][1:4, :5] == 255))
+
     def _run_translation(self, fake_translator):
         processor = object.__new__(StageBatchedProcessor)
         processor.main_page = SimpleNamespace(
@@ -3682,6 +3733,7 @@ class StageSourceUnitReportingTests(unittest.TestCase):
         self.assertEqual(report["pages"][0]["quality_status"], "failed")
 
     def test_blank_ocr_blocks_are_preserved_before_translation_and_inpaint(self) -> None:
+        from app.controllers.batch_report import BatchReportController
         from modules.ocr.common.result_contract import select_translate_inpaint_blocks
         from modules.ocr.persistent_cache import snapshot_raw_ocr_result
         from modules.utils.ocr_debug import split_inpaint_protected_ocr_blocks
@@ -3699,23 +3751,35 @@ class StageSourceUnitReportingTests(unittest.TestCase):
         processor._paddleocr_cache_identity = None
         policy = {"primary_ocr_engine": "PaddleOCR VL", "normalized_ocr_mode": "best_local"}
 
-        for source_texts in ((" \t", "example dialogue"), ("",), ("\u200b",)):
-            with self.subTest(source_texts=source_texts):
+        cases = (
+            ((" \t", "example dialogue"), False),
+            (("",), False),
+            (("\u200b",), False),
+            (("",), True),
+            (("", "example dialogue"), True),
+        )
+        for source_texts, weak_background in cases:
+            with self.subTest(source_texts=source_texts, weak_background=weak_background):
                 blocks = [
                     TextBlock(
                         text_bbox=np.asarray([1 + index * 12, 1, 10 + index * 12, 10]),
-                        text_class="text_bubble",
+                        text_class="text_free" if weak_background and index == 0 else "text_bubble",
                         text=text,
                         block_id=f"example-{index}",
                     )
                     for index, text in enumerate(source_texts)
                 ]
+                image = np.zeros((48, 48, 3), dtype=np.uint8)
+                if weak_background:
+                    PaddleOCRVLEngine()._handle_truncated_crop(
+                        blocks[0], image[1:10, 1:10], {}, (1, 1, 10, 10)
+                    )
                 page = StagePageContext(
                     image_path="example-source.png",
                     image_name="example-source.png",
                     source_lang="Japanese",
                     target_lang="Korean",
-                    image=np.zeros((48, 48, 3), dtype=np.uint8),
+                    image=image,
                     blk_list=blocks,
                     project_ocr_hit=SimpleNamespace(
                         raw_results={
@@ -3752,13 +3816,16 @@ class StageSourceUnitReportingTests(unittest.TestCase):
                 page.output_path = "example-output.png"
                 outcome = processor._page_outcomes([page])[0]
                 units = {row["source_unit_id"]: row for row in outcome["source_units"]}
-                self.assertEqual(units["example-0"]["status"], "preserved")
-                self.assertEqual(units["example-0"]["reason_code"], "ocr_no_translatable_text")
+                self.assertEqual(units["example-0"]["status"], "unjudged" if weak_background else "preserved")
+                self.assertEqual(
+                    units["example-0"]["reason_code"],
+                    "ocr_review_required" if weak_background else "ocr_no_translatable_text",
+                )
                 report = build_run_report(
                     telemetry=None,
                     total_wall_sec=1.0,
                     page_outcomes=[outcome],
-                    output_summary={"input_count": 1, "output_count": 1},
+                    output_summary={"input_count": 1, "output_count": 1, "fallbacks": [], "missing": []},
                     terminal_status="completed",
                     processing_status="completed",
                     report_status="completed",
@@ -3766,7 +3833,32 @@ class StageSourceUnitReportingTests(unittest.TestCase):
                 )
                 self.assertEqual(report["quality"]["failed_units"]["value"], 0)
                 self.assertEqual(report["quality"]["unjudged_units"]["value"], 0)
-                self.assertEqual(report["terminal_status"], "completed")
+                self.assertEqual(report["quality"]["review_units"]["value"], int(weak_background))
+                expected = "review_required" if weak_background else "completed"
+                self.assertEqual(report["terminal_status"], expected)
+                main = SimpleNamespace(image_files=[page.image_path], image_states={})
+                controller = BatchReportController(main)
+                controller.refresh_action_buttons = mock.Mock()
+                with TemporaryDirectory() as log_dir:
+                    controller.start_batch_report(
+                        main.image_files, run_type="series_queue", run_report_log_dir=log_dir
+                    )
+                    controller.register_pipeline_run_report(report)
+                    auto_export = None
+                    if weak_background:
+                        reason = controller.auto_export_ineligibility_reason(
+                            processing_status="completed", application_cleanup_status="completed",
+                            archive_status="not_applicable",
+                        )
+                        self.assertEqual(reason, "ocr_review_required")
+                        auto_export = {"status": "not_attempted", "reason_code": reason}
+                    finalized = controller.finalize_batch_report(
+                        False, processing_status="completed", application_cleanup_status="completed",
+                        auto_export_result=auto_export,
+                    )
+                    self.assertEqual(finalized["terminal_status"], expected)
+                    self.assertEqual(finalized["failed_count"], 0)
+                    self.assertEqual(controller.get_latest_retry_paths(), [])
 
     def test_translation_failure_is_attributed_only_by_block_id(self) -> None:
         error = RuntimeError("example truncated response")

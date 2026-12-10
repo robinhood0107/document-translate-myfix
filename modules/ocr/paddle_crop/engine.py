@@ -29,6 +29,7 @@ from modules.utils.ocr_debug import (
     OCR_EMPTY_REASON_NON_TEXT_RESPONSE,
     OCR_EMPTY_REASON_LAYOUT_SCHEMA_LABELS,
     OCR_EMPTY_REASON_TEXT_FREE_NO_VISUAL_EVIDENCE,
+    OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT,
     OCR_STATUS_EMPTY_INITIAL,
     OCR_STATUS_OK,
     ensure_three_channel,
@@ -543,7 +544,12 @@ class PaddleOCRVLEngine(OCREngine):
             result = lookups.get(job["cache_key"]) if lookup else None
             if result is not None and result.disabled:
                 plan.lookup_disabled = True
-            if result is not None and result.hit:
+            if (
+                result is not None
+                and result.hit
+                and (result.result or {}).get("empty_reason") != self.TRUNCATED_OCR_REASON
+                and (result.result or {}).get("reject_reason") != OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+            ):
                 job["prepared_outcome"] = dict(result.result or {})
                 record["cache_lookup"] = "hit"
                 record["status"] = "cache_hit"
@@ -692,7 +698,11 @@ class PaddleOCRVLEngine(OCREngine):
             if not job.get("cache_lookup_miss") or not job.get("cache_key"):
                 continue
             status = str(job.get("request_record", {}).get("status", "") or "")
-            if not status or status == "pending" or status.startswith("error:"):
+            if (
+                not status
+                or status in {"pending", "truncated_after_retry"}
+                or status.startswith("error:")
+            ):
                 continue
             records.append(
                 OCRResultCacheRecord(
@@ -733,18 +743,7 @@ class PaddleOCRVLEngine(OCREngine):
             try:
                 raw_text = self._request_ocr_text_from_encoded(bytes(image_bytes))
             except PaddleDirectOcrTruncatedError:
-                # 한도를 올린 재시도까지 잘렸다. 이 말풍선만 비우고 페이지는
-                # 계속 간다. 영구 캐시 경로도 일반 sweep 과 똑같이 동작해야 한다.
-                # 실측: 366장 배치에서 4장이 이 경로로만 실패해 원본 그대로
-                # 나갔다. 같은 잘림이 sweep 경로에서는 이미 격리되고 있었다.
-                self._mark_empty(outcome_block, self.TRUNCATED_OCR_REASON)
-                outcome_block.ocr_reject_reason = self.TRUNCATED_OCR_REASON
-                record["status"] = "truncated_after_retry"
-                logger.warning(
-                    "Leaving one cached-path block empty because its OCR "
-                    "response stayed truncated: bbox=%s",
-                    job.get("bbox"),
-                )
+                self._handle_truncated_crop(outcome_block, crop, record, job.get("bbox"))
                 return snapshot_raw_ocr_result(outcome_block)
             finally:
                 self._request_telemetry_context.record = None
@@ -854,17 +853,7 @@ class PaddleOCRVLEngine(OCREngine):
             try:
                 raw_text = self._request_ocr_text(crop)
             except PaddleDirectOcrTruncatedError:
-                # 한도를 올린 재시도까지 잘렸다. 이 말풍선만 비우고 페이지는
-                # 계속 간다. 예전에는 이 예외가 위로 올라가 페이지 전체가
-                # 실패로 표시되고 출력에서 사라졌다.
-                self._mark_empty(blk, self.TRUNCATED_OCR_REASON)
-                blk.ocr_reject_reason = self.TRUNCATED_OCR_REASON
-                record["status"] = "truncated_after_retry"
-                logger.warning(
-                    "Leaving one block empty because its OCR response stayed "
-                    "truncated: bbox=%s",
-                    bbox,
-                )
+                self._handle_truncated_crop(blk, crop, record, bbox)
                 return
             finally:
                 self._request_telemetry_context.record = None
@@ -907,6 +896,33 @@ class PaddleOCRVLEngine(OCREngine):
         finally:
             record["end_ts"] = time.time()
             record["elapsed_ms"] = round((time.perf_counter() - started_at_perf) * 1000.0, 3)
+
+    def _handle_truncated_crop(
+        self, block: TextBlock, crop: np.ndarray, record: dict[str, Any], bbox: Any
+    ) -> None:
+        self._mark_empty(block, self.TRUNCATED_OCR_REASON)
+        block.ocr_reject_reason = self.TRUNCATED_OCR_REASON
+        record["status"] = "truncated_after_retry"
+        if self._is_text_free_without_bubble(block):
+            evidence = self._analyze_text_free_crop(crop)
+            if (
+                evidence["width"]
+                and evidence["height"]
+                and not self._has_strong_text_free_typography_evidence(evidence)
+            ):
+                reason = OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+                block.ocr_reject_reason = reason
+                record.update(
+                    text_evidence=evidence, non_text_reason=reason
+                )
+                logger.info(
+                    "Keeping a non-bubble crop with weak text evidence for review after OCR truncation: bbox=%s",
+                    bbox,
+                )
+                return
+        logger.warning(
+            "Leaving one block empty because its OCR response stayed truncated: bbox=%s", bbox
+        )
 
     def _resolve_scheduler_mode(self, settings) -> str:
         env_mode = str(os.environ.get("CT_PADDLEOCR_VL_SCHEDULER_MODE", "") or "").strip().lower()

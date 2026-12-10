@@ -358,6 +358,32 @@ class BatchReportRuntimeTests(unittest.TestCase):
             report["page_outcomes"],
         )
 
+    def test_progress_retry_uses_failed_pages_after_completed_processing(self) -> None:
+        from controller import ComicTranslate
+        from unittest import mock
+
+        main = _FakeMain()
+        main.image_files = ["done.png", "failed.png", "unjudged.png"]
+        report = BatchReportController(main)
+        report.import_latest_report_from_project({
+            "processing_status": "completed",
+            "terminal_status": "failed",
+            "retry_paths": ["failed.png", "unjudged.png"],
+            "page_outcomes": [
+                {"image_path": path, "status": status}
+                for path, status in zip(main.image_files, ("completed", "failed", "unjudged"))
+            ],
+        })
+        main.batch_report_ctrl = report
+        main._batch_active = False
+        main._last_batch_request_paths = main.image_files
+        main._last_batch_run_type = "batch"
+        main._start_batch_process_for_paths = mock.Mock()
+
+        ComicTranslate._on_automatic_progress_retry(main)
+
+        main._start_batch_process_for_paths.assert_called_once_with(["failed.png"], run_type="batch")
+
     def test_partial_retry_clears_completed_old_skip_when_another_page_fails(self) -> None:
         main = _FakeMain()
         main.image_files = [
@@ -1440,6 +1466,7 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 ocr=SimpleNamespace(
                     initialize=mock.Mock(),
                     process=mock.Mock(side_effect=process_synthetic_ocr),
+                    release_managed_batch_model=mock.Mock(),
                     last_page_profile={},
                     last_engine_name="synthetic-ocr",
                 )
@@ -1478,6 +1505,8 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 last_benchmark_stats = {}
 
             class _SyntheticTranslator:
+                release_managed_batch_model = mock.Mock()
+
                 def __init__(self, *_args, project_glossary=None, **_kwargs):
                     self.engine = _SyntheticEngine()
                     self.project_glossary = list(project_glossary or [])
@@ -2686,6 +2715,7 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 auto_export_ineligibility_reason=mock.Mock(
                     return_value="pipeline_outcome_not_observed"
                 ),
+                get_latest_retry_paths=mock.Mock(return_value=[]),
                 refresh_action_buttons=mock.Mock(),
             ),
             series_ctrl=SimpleNamespace(on_batch_process_finished=mock.Mock()),
@@ -2710,6 +2740,28 @@ class BatchReportRuntimeTests(unittest.TestCase):
             retry_allowed=False,
         )
         comic._automatic_progress_tracker.record_batch_completion.assert_not_called()
+
+        comic._finalize_batch_report.return_value = {
+            "terminal_status": "review_required",
+            "skipped_count": 0,
+        }
+        comic.series_ctrl.on_batch_process_finished.reset_mock()
+        with mock.patch("controller.finish_debug_artifact_run") as finish_debug:
+            ComicTranslate._finish_batch_process_ui(
+                comic,
+                was_cancelled=False,
+                failed=False,
+                total_images=1,
+                completed_batch_paths=["page.png"],
+                processing_status="completed",
+            )
+        event = panel.update_event.call_args.args[0]
+        self.assertEqual(event["status"], "review_required")
+        self.assertEqual(event["panel_state"], "done")
+        finish_debug.assert_called_once_with(comic, status="completed")
+        comic.series_ctrl.on_batch_process_finished.assert_called_once_with(
+            was_cancelled=False, failed=False, was_paused=False, retry_allowed=False
+        )
 
     def test_archive_failure_is_reported_before_terminal_success_can_be_written(self) -> None:
         from controller import ComicTranslate

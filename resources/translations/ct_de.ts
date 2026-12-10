@@ -228,6 +228,10 @@
         <source>The run finished, but some results or cleanup remain unverified. Outputs are preserved.</source>
         <translation>Der Lauf ist beendet, aber einige Ergebnisse oder Bereinigungen sind nicht verifiziert. Die Ausgaben bleiben erhalten.</translation>
     </message>
+    <message>
+        <source>Review required</source>
+        <translation>Überprüfung erforderlich</translation>
+    </message>
 </context>
 <context>
     <name>ComicTranslate</name>

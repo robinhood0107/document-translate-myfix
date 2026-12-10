@@ -203,6 +203,12 @@ class BatchReportController:
         retry_paths = report.get("retry_paths")
         if retry_paths is None:
             retry_paths = [entry["image_path"] for entry in report.get("skipped_entries", [])]
+        outcomes = _page_outcome_summaries(report.get("page_outcomes"))
+        if report.get("processing_status") == "completed" and outcomes:
+            failed_paths = {
+                entry["image_path"] for entry in outcomes if entry["status"] == "failed"
+            }
+            retry_paths = [path for path in retry_paths if path in failed_paths]
 
         filtered: list[str] = []
         seen: set[str] = set()
@@ -705,6 +711,8 @@ class BatchReportController:
             return "archive_not_completed"
         if report.get("skipped") or report.get("preflight_errors"):
             return "run_has_unresolved_pages"
+        if pipeline_data.get("terminal_status") == "review_required":
+            return "ocr_review_required"
 
         run_paths = set(report.get("paths", []))
         previous = report.get("previous_report") or {}
@@ -1202,7 +1210,7 @@ class BatchReportController:
         run_unjudged_count = sum(item["status"] == "unjudged" for item in run_page_outcomes)
         total_images = len(all_paths)
         completed_count = sum(status == "completed" for status in page_statuses.values())
-        failed_count = sum(status in {"failed", "review_required"} for status in page_statuses.values())
+        failed_count = sum(status == "failed" for status in page_statuses.values())
         unjudged_count = sum(status == "unjudged" for status in page_statuses.values())
         pending = {
             entry["image_path"]: entry
@@ -1232,9 +1240,19 @@ class BatchReportController:
             pipeline_quality.get("status") == "failed"
             or bool((pipeline_quality.get("failed_units") or {}).get("value"))
         )
+        review_only = (
+            bool(run_review_count)
+            and isinstance(pipeline_data, Mapping)
+            and pipeline_data.get("terminal_status") == "review_required"
+        )
+        auto_export_deferred_for_review = (
+            review_only
+            and auto_export_status == "not_attempted"
+            and auto_export_reason_code == "ocr_review_required"
+        )
         pipeline_quality_incomplete = (
             pipeline_data is None
-            or pipeline_quality.get("status") not in {"completed", "failed"}
+            or (pipeline_quality.get("status") not in {"completed", "failed"} and not review_only)
             or bool((pipeline_quality.get("unjudged_units") or {}).get("value"))
             or bool((pipeline_quality.get("unmeasured_units") or {}).get("value"))
             or bool((pipeline_quality.get("source_fallback_units") or {}).get("value"))
@@ -1259,11 +1277,13 @@ class BatchReportController:
             if processing_status != "completed"
             or cleanup_status != "completed"
             or archive_status not in {"completed", "not_applicable"}
-            or auto_export_status in {"not_attempted", "not_observed"}
-            or run_review_count
+            or (auto_export_status in {"not_attempted", "not_observed"} and not auto_export_deferred_for_review)
+            or (run_review_count and not review_only)
             or run_unjudged_count
             or prior_cancelled_unresolved_paths
             or pipeline_quality_incomplete
+            else "review_required"
+            if review_only
             else "completed"
         )
 
@@ -1383,7 +1403,7 @@ class BatchReportController:
             "failed", "cleanup_failed", "cancelled", "interrupted", "paused"
         }:
             terminal_status = "report_failed"
-        elif run_report_status == "not_configured" and terminal_status == "completed":
+        elif run_report_status == "not_configured" and terminal_status in {"completed", "review_required"}:
             terminal_status = "incomplete"
 
         finalized = {
@@ -1497,6 +1517,8 @@ class BatchReportController:
             status_text = QtCore.QCoreApplication.translate(
                 "BatchReportController", "Cleanup failed"
             )
+        elif terminal_status == "review_required":
+            status_text = self._tr("Review required")
         else:
             status_text = QtCore.QCoreApplication.translate(
                 "BatchReportController", "Incomplete"
@@ -1556,6 +1578,22 @@ class BatchReportController:
             )
         )
         layout.addLayout(stats_layout)
+
+        review_paths = [
+            row["image_path"] for row in report.get("page_outcomes", [])
+            if row["status"] == "review_required"
+        ]
+        if review_paths:
+            layout.addWidget(QtWidgets.QLabel(self._tr("Review required")))
+            review_list = QtWidgets.QListWidget()
+            review_list.setMaximumHeight(min(len(review_paths), 8) * 28 + 8)
+            for image_path in review_paths:
+                item = QtWidgets.QListWidgetItem(os.path.basename(image_path), review_list)
+                item.setData(QtCore.Qt.ItemDataRole.UserRole, image_path)
+            review_list.itemDoubleClicked.connect(
+                lambda item: self._open_image_from_batch_report(item.data(QtCore.Qt.ItemDataRole.UserRole))
+            )
+            layout.addWidget(review_list)
 
         preflight_warnings = list(report.get("preflight_warnings", []))
         if preflight_warnings:
