@@ -3426,6 +3426,57 @@ class StageBatchedCancellationTests(unittest.TestCase):
         processor._await_gemma_runtime.assert_not_called()
 
 class StageSourceUnitReportingTests(unittest.TestCase):
+    def test_review_crop_is_excluded_from_page_ocr_retry_and_overlapping_mask(self) -> None:
+        from modules.utils.ocr_debug import OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+
+        processor = object.__new__(StageBatchedProcessor)
+        processor.main_page = SimpleNamespace(
+            lang_mapping={"Japanese": "Japanese"},
+            settings_page=SimpleNamespace(
+                is_gpu_enabled=lambda: False,
+                get_ocr_result_dictionary_rules=lambda: [],
+            ),
+        )
+        processor._paddleocr_cache_store = None
+        processor._paddleocr_cache_identity = None
+        uncertain = TextBlock(text_bbox=np.array([1, 1, 4, 4]), text_class="text_free")
+        neighbor = TextBlock(text_bbox=np.array([3, 3, 8, 8]), text_class="text_bubble")
+        image = np.zeros((10, 10, 3), dtype=np.uint8)
+        page = StagePageContext(
+            image_path="example.png", image_name="example.png", source_lang="Japanese",
+            target_lang="Korean", image=image, blk_list=[uncertain, neighbor],
+        )
+        paddle = PaddleOCRVLEngine()
+
+        requests = []
+
+        def process_blocks(_image, blocks):
+            requests.append(list(blocks))
+            if len(requests) == 1:
+                paddle._mark_empty(uncertain, paddle.TRUNCATED_OCR_REASON)
+                uncertain.ocr_reject_reason = OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+                uncertain.ocr_effective_crop_xyxy = [0, 1, 5, 4]
+            else:
+                neighbor.text = "example dialogue"
+
+        with (
+            mock.patch.object(OCRFactory, "create_engine", return_value=paddle),
+            mock.patch.object(paddle, "process_image", side_effect=process_blocks),
+        ):
+            result = processor._run_primary_ocr(
+                page, {"primary_ocr_engine": "PaddleOCR VL", "normalized_ocr_mode": "best_local"}
+            )
+
+        self.assertEqual(requests, [[uncertain, neighbor], [neighbor]])
+        self.assertFalse(result["quality"]["low_quality"])
+        self.assertEqual(uncertain.processing_action, "review")
+        page.mask = np.full(image.shape[:2], 255, dtype=np.uint8)
+        page.mask_details = {"final_mask": page.mask}
+        processor._exclude_ocr_review_from_inpaint(page, [uncertain])
+        self.assertTrue(np.all(page.mask[1:4, :5] == 0))
+        self.assertTrue(np.all(page.mask[4:, 5:] == 255))
+        self.assertTrue(np.all(page.mask_details["protected_corner_mask"][1:4, :5] == 255))
+
     def _run_translation(self, fake_translator):
         processor = object.__new__(StageBatchedProcessor)
         processor.main_page = SimpleNamespace(
