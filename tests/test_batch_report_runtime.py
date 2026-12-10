@@ -358,6 +358,32 @@ class BatchReportRuntimeTests(unittest.TestCase):
             report["page_outcomes"],
         )
 
+    def test_progress_retry_uses_failed_pages_after_completed_processing(self) -> None:
+        from controller import ComicTranslate
+        from unittest import mock
+
+        main = _FakeMain()
+        main.image_files = ["done.png", "failed.png", "unjudged.png"]
+        report = BatchReportController(main)
+        report.import_latest_report_from_project({
+            "processing_status": "completed",
+            "terminal_status": "failed",
+            "retry_paths": ["failed.png", "unjudged.png"],
+            "page_outcomes": [
+                {"image_path": path, "status": status}
+                for path, status in zip(main.image_files, ("completed", "failed", "unjudged"))
+            ],
+        })
+        main.batch_report_ctrl = report
+        main._batch_active = False
+        main._last_batch_request_paths = main.image_files
+        main._last_batch_run_type = "batch"
+        main._start_batch_process_for_paths = mock.Mock()
+
+        ComicTranslate._on_automatic_progress_retry(main)
+
+        main._start_batch_process_for_paths.assert_called_once_with(["failed.png"], run_type="batch")
+
     def test_partial_retry_clears_completed_old_skip_when_another_page_fails(self) -> None:
         main = _FakeMain()
         main.image_files = [
@@ -1440,6 +1466,7 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 ocr=SimpleNamespace(
                     initialize=mock.Mock(),
                     process=mock.Mock(side_effect=process_synthetic_ocr),
+                    release_managed_batch_model=mock.Mock(),
                     last_page_profile={},
                     last_engine_name="synthetic-ocr",
                 )
@@ -1478,6 +1505,8 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 last_benchmark_stats = {}
 
             class _SyntheticTranslator:
+                release_managed_batch_model = mock.Mock()
+
                 def __init__(self, *_args, project_glossary=None, **_kwargs):
                     self.engine = _SyntheticEngine()
                     self.project_glossary = list(project_glossary or [])
@@ -2686,6 +2715,7 @@ class BatchReportRuntimeTests(unittest.TestCase):
                 auto_export_ineligibility_reason=mock.Mock(
                     return_value="pipeline_outcome_not_observed"
                 ),
+                get_latest_retry_paths=mock.Mock(return_value=[]),
                 refresh_action_buttons=mock.Mock(),
             ),
             series_ctrl=SimpleNamespace(on_batch_process_finished=mock.Mock()),

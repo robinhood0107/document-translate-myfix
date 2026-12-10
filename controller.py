@@ -1734,7 +1734,9 @@ class ComicTranslate(ComicTranslateUI):
     def _on_automatic_progress_retry(self):
         if self._batch_active or not self._last_batch_request_paths:
             return
-        self._start_batch_process_for_paths(list(self._last_batch_request_paths), run_type=self._last_batch_run_type)
+        retry_paths = self.batch_report_ctrl.get_latest_retry_paths()
+        if retry_paths:
+            self._start_batch_process_for_paths(retry_paths, run_type=self._last_batch_run_type)
 
     def _on_automatic_progress_open_settings(self):
         self.show_settings_page()
@@ -3000,6 +3002,7 @@ class ComicTranslate(ComicTranslateUI):
         panel = self.pipeline_status_panel
         panel.set_series_queue_pause_visible(False, pause_requested=False)
         panel.set_output_root(self._last_batch_output_root)
+        has_retry_paths = bool(self.batch_report_ctrl.get_latest_retry_paths())
         if was_cancelled:
             self.set_pipeline_overlay_active(True)
             panel.update_event({
@@ -3052,6 +3055,7 @@ class ComicTranslate(ComicTranslateUI):
                 ),
                 "detail": cleanup_detail,
                 "panel_state": "failed",
+                "retry_available": has_retry_paths,
                 "panel_message_level": "warning",
             })
         elif failed:
@@ -3068,6 +3072,7 @@ class ComicTranslate(ComicTranslateUI):
                 ),
                 "detail": self._last_batch_failure_detail,
                 "panel_state": "failed",
+                "retry_available": has_retry_paths,
                 "panel_message_level": "error",
             })
             notify_pipeline_event(
@@ -3095,6 +3100,7 @@ class ComicTranslate(ComicTranslateUI):
                     "The run finished, but its report could not be saved. Outputs are preserved.",
                 ),
                 "panel_state": "failed",
+                "retry_available": has_retry_paths,
                 "panel_message_level": "warning",
             })
         elif incomplete:
@@ -3111,6 +3117,7 @@ class ComicTranslate(ComicTranslateUI):
                     "The run finished, but some results or cleanup remain unverified. Outputs are preserved.",
                 ),
                 "panel_state": "failed",
+                "retry_available": has_retry_paths,
                 "panel_message_level": "warning",
             })
         else:

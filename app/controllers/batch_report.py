@@ -203,6 +203,12 @@ class BatchReportController:
         retry_paths = report.get("retry_paths")
         if retry_paths is None:
             retry_paths = [entry["image_path"] for entry in report.get("skipped_entries", [])]
+        outcomes = _page_outcome_summaries(report.get("page_outcomes"))
+        if report.get("processing_status") == "completed" and outcomes:
+            failed_paths = {
+                entry["image_path"] for entry in outcomes if entry["status"] == "failed"
+            }
+            retry_paths = [path for path in retry_paths if path in failed_paths]
 
         filtered: list[str] = []
         seen: set[str] = set()

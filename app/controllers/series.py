@@ -2013,6 +2013,7 @@ class SeriesController(QtCore.QObject):
                 retry_allowed
                 and str(series_settings.get("queue_failure_policy")) == "retry"
                 and retry_budget > 0
+                and (retry_paths := self.main.batch_report_ctrl.get_latest_retry_paths())
             ):
                 self._queue_retry_remaining[current_item_id] = retry_budget - 1
                 self._update_queue_runtime(
@@ -2029,7 +2030,11 @@ class SeriesController(QtCore.QObject):
                     last_run_finished_at=None,
                     last_run_summary=queue_runtime.get("last_run_summary") or {},
                 )
-                QtCore.QTimer.singleShot(0, self.main, self._start_batch_for_active_child)
+                def retry_active_child() -> None:
+                    if self._queue_active and self.active_child_item_id == current_item_id:
+                        self._start_batch_for_active_child(retry_paths)
+
+                QtCore.QTimer.singleShot(0, self.main, retry_active_child)
                 return
 
             self.series_items = update_series_item_status(
@@ -2285,9 +2290,10 @@ class SeriesController(QtCore.QObject):
             draft_guard_passed=True,
         )
 
-    def _start_batch_for_active_child(self) -> None:
+    def _start_batch_for_active_child(self, retry_paths: list[str] | None = None) -> None:
         if not self.is_child_project_active():
             return
+        paths = retry_paths if retry_paths is not None else list(self.main.image_files)
         self._apply_series_globals_to_main()
         source_label = self.main.reverse_lang_mapping.get(
             str(normalize_series_global_settings(self.series_manifest.get("global_settings")).get("source_language") or ""),
@@ -2297,5 +2303,5 @@ class SeriesController(QtCore.QObject):
             str(normalize_series_global_settings(self.series_manifest.get("global_settings")).get("target_language") or ""),
             self.main.t_combo.currentText(),
         )
-        self.main.image_ctrl.apply_languages_to_paths(self.main.image_files, source_label, target_label)
-        self.main._start_batch_process_for_paths(list(self.main.image_files), run_type="series_queue")
+        self.main.image_ctrl.apply_languages_to_paths(paths, source_label, target_label)
+        self.main._start_batch_process_for_paths(paths, run_type="series_queue")
