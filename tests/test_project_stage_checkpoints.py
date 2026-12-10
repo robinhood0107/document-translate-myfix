@@ -434,6 +434,18 @@ class ProjectStageCheckpointTests(unittest.TestCase):
                     }
                 ]
             }
+            original_text = fresh_detection_blocks[1].text
+            self.assertIsNone(
+                lookup_ocr_checkpoint(
+                    store,
+                    page_key="page:00000000",
+                    fingerprint=fingerprint,
+                    identity=identity,
+                    detection_blocks=fresh_detection_blocks,
+                    require_all_blocks=True,
+                )
+            )
+            self.assertEqual(fresh_detection_blocks[1].text, original_text)
             restored = lookup_ocr_checkpoint(
                 store,
                 page_key="page:00000000",
