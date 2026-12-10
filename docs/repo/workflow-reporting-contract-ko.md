@@ -5,8 +5,10 @@
 ## Issue와 PR
 
 - Issue 하나에는 독립적으로 확인하거나 구현할 결함, 작업 또는 실험 하나를 둔다. 같은 fingerprint가 이미 있으면 새 issue를 만들지 말고 기존 issue를 갱신한다. Fingerprint는 컴포넌트, 진입점, 깨진 불변 조건, 관측 증상으로 구성한다.
+- 제목은 `[영역] 대상과 증상 또는 작업명`으로 쓰고 명사로 끝낸다. 예를 들어 `[OCR] 빈 OCR 블록의 번역 누락 집계` 또는 `[렌더] 저장 취소 뒤 임시 파일 정리`처럼 검색할 대상을 드러낸다.
 - Issue는 측정 분모와 단위, 실패·미판정·미측정 수, 근거 상태, 검증 명령과 결과, 영향, 되돌리기 또는 복구, 실행하지 않은 점검을 기록한다. 적용되지 않는 항목은 이유를 적는다.
-- PR은 리뷰와 검증이 가능한 논리 단위 하나로 묶는다. 완전히 해결하는 issue에는 `Closes #N`, 후속 작업이 남거나 부분 해결이면 `Refs #N`을 쓴다.
+- 독립적으로 검토할 수 있는 이슈 하나에 PR 하나를 기본으로 한다. 해결한 이슈는 `Issue references`에서 `Closes #N`을 한 줄씩 적고, 부분 해결은 `Refs #N`으로 연결한다. 열린 PR과 연결된 이슈는 병합을 기다리고, 병합하지 않고 닫은 PR의 이슈는 계속 추적한다.
+- `main`은 GitHub가 이슈를 닫는다. `develop`과 `benchmarking/lab`의 종료 워크플로는 브랜치에 병합된 PR과 커밋이 일치하는지 확인하고, 같은 저장소의 열린 이슈만 완료로 닫는다. 워크플로가 아직 해당 브랜치에 없거나 실행이 실패했으면 병합과 완료 근거를 확인해 이슈를 닫는다.
 - PR 본문 validator는 issue 연결, 측정 분모, 검증 명령, 실패·미판정·미측정, 근거 상태, 영향, 되돌리기, 미실행 항목을 확인한다. 이 검사는 본문 형식과 누락만 검사하며 결과의 기술적 타당성을 판정하지 않는다.
 - PR 본문 검사는 가벼운 metadata workflow에서 `opened`, `reopened`, `synchronize`, `edited`, `ready_for_review`마다 다시 실행한다. 이 workflow는 PR merge checkout의 validator를 실행하며 `contents: read`만 부여하고 checkout credential을 남기지 않는다. main/develop ruleset의 required context `validate-pr-metadata`가 이 검사를 병합 gate로 만든다. 무거운 CI의 branch-flow 검사는 별도 유지한다.
 

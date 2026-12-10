@@ -1,6 +1,6 @@
 name: Reusable experience
 description: Preserve verified steps, conditions, and limits that can help with future work.
-title: "experience: "
+title: "[영역] "
 body:
   - type: markdown
     attributes:

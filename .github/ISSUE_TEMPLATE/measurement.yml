@@ -1,6 +1,6 @@
 name: Measurement
 description: Record a completed measurement with its conditions, denominator, and decision.
-title: "measurement: "
+title: "[영역] "
 body:
   - type: markdown
     attributes:
