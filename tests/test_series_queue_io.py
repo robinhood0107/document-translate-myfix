@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from app.projects.series_state_v1 import (
     load_series_project,
     load_series_project_blob,
     update_series_settings,
+    update_series_child_from_file,
 )
 
 
@@ -245,6 +247,51 @@ class ChildSyncPhaseTests(unittest.TestCase):
 
             self.assertFalse(controller._child_unsynced_dirty)
 
+    def test_child_sync_streams_one_blob_and_keeps_shared_originals_immutable(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            series_path = _series_file(temp_dir)
+            state = load_series_project(series_path)
+            second_item = dict(state["items"][0])
+            second_item["series_item_id"] = "item-2"
+            second_item["queue_index"] = 2
+            create_series_project(
+                series_path,
+                root_dir=temp_dir,
+                items=[state["items"][0], second_item],
+                embedded_projects=[
+                    {
+                        "project_hash": "hash-1",
+                        "display_name": "example_child.ctpr",
+                        "project_size": 7,
+                        "project_blob": b"project",
+                    }
+                ],
+            )
+            child_path = os.path.join(temp_dir, "updated.ctpr")
+            payload = b"updated child project"
+            with open(child_path, "wb") as child:
+                child.write(payload)
+
+            with (
+                mock.patch("app.projects.series_state_v1._load_embedded_projects") as load_blobs,
+                mock.patch("app.projects.series_state_v1._write_series_snapshot") as write_snapshot,
+            ):
+                item = update_series_child_from_file(
+                    series_path,
+                    series_item_id="item-1",
+                    child_project_path=child_path,
+                )
+
+            expected_hash = hashlib.sha256(payload).hexdigest()
+            state = load_series_project(series_path)
+            self.assertEqual(item["embedded_project_blob_hash"], expected_hash)
+            self.assertEqual(state["items"][0]["embedded_project_blob_hash"], expected_hash)
+            self.assertEqual(state["items"][1]["embedded_project_blob_hash"], "hash-1")
+            self.assertEqual(load_series_project_blob(series_path, "hash-1"), b"project")
+            self.assertEqual(load_series_project_blob(series_path, expected_hash), payload)
+            load_blobs.assert_not_called()
+            write_snapshot.assert_not_called()
+
 
 class QueueRuntimeIoTests(unittest.TestCase):
     """큐 상태 변경마다 시리즈 파일을 다시 읽지 않아야 한다."""
@@ -257,6 +304,19 @@ class QueueRuntimeIoTests(unittest.TestCase):
                 controller._update_queue_runtime(queue_state="running")
 
             load_mock.assert_not_called()
+
+    def test_queue_runtime_update_does_not_read_or_rewrite_embedded_projects(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            controller = _controller(_series_file(temp_dir))
+
+            with (
+                mock.patch("app.projects.series_state_v1._load_embedded_projects") as load_blobs,
+                mock.patch("app.projects.series_state_v1._write_series_snapshot") as write_snapshot,
+            ):
+                controller._update_queue_runtime(queue_state="running")
+
+            load_blobs.assert_not_called()
+            write_snapshot.assert_not_called()
 
     def test_queue_runtime_update_keeps_the_manifest_current(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

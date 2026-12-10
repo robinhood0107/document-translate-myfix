@@ -1090,6 +1090,93 @@ class LLMTranslationResponseContractTests(unittest.TestCase):
             processor._translate_all([page, *(additional_pages or [])])
         return processor, page, image_ctrl, prompts
 
+    def test_stage_text_only_gemma_does_not_reload_the_page_image(self) -> None:
+        settings = _Settings(
+            {
+                "persistent_cache_enabled": True,
+                "exact_tm_enabled": True,
+            }
+        )
+        settings.get_llm_settings = lambda: {"extra_context": ""}
+        image_ctrl = SimpleNamespace(
+            load_image=mock.Mock(side_effect=AssertionError("image reload is forbidden")),
+            update_processing_summary=mock.Mock(),
+            mark_processing_stage=mock.Mock(),
+        )
+        main_page = SimpleNamespace(
+            settings_page=settings,
+            lang_mapping={"Japanese": "Japanese", "Korean": "Korean"},
+            project_glossary=[],
+            local_translation_runtime_manager=LocalGemmaRuntimeManager(),
+            image_ctrl=image_ctrl,
+            image_skipped=SimpleNamespace(emit=mock.Mock()),
+            is_current_task_cancelled=lambda: False,
+        )
+        processor = object.__new__(StageBatchedProcessor)
+        processor.main_page = main_page
+        processor.cache_manager = CacheManager()
+        processor._project_checkpoint_store = None
+        processor._run_settings_snapshot = None
+        processor._stage_factory_cache_scope = None
+        processor._inpainter_release_gate = {"required": False, "observed": True}
+        processor._released_page_buffer_bytes = 0
+        processor._record_performance_detail = mock.Mock()
+        processor._record_source_unit_roster = mock.Mock()
+        processor._record_source_output_relations = mock.Mock()
+        processor._record_source_unit_translation_results = mock.Mock()
+        processor._build_project_translation_identity = mock.Mock(return_value=None)
+        processor._set_current_image = mock.Mock()
+        processor._report_runtime_progress = mock.Mock()
+        processor._emit_benchmark_event = mock.Mock()
+        processor._persist_translation_state = mock.Mock()
+        processor._sample_performance_resources = mock.Mock()
+        processor._translation_benchmark_metrics = mock.Mock(return_value={})
+        processor._measure_performance = lambda **_kwargs: nullcontext()
+        processor._raise_if_cancelled = mock.Mock()
+        processor.emit_progress = mock.Mock()
+        processor._ensure_source_image = mock.Mock(
+            side_effect=AssertionError("Gemma does not use the page image")
+        )
+        block = self._block("source line", "", 0)
+        page = StagePageContext(
+            image_path="example_source_page.png",
+            image_name="example_source_page.png",
+            source_lang="Japanese",
+            target_lang="Korean",
+            source_pixel_count=16,
+            source_decoded_sha256="a" * 64,
+            blk_list=[block],
+        )
+        engine = SimpleNamespace(
+            img_as_llm_input=False,
+            last_benchmark_stats={},
+        )
+
+        def translate(blocks, image, *_args, **_kwargs):
+            self.assertIsNone(image)
+            for item in blocks:
+                item.translation = "translated line"
+            return blocks, "refreshed"
+
+        translator = SimpleNamespace(
+            engine=engine,
+            uses_persistent_translation_memory=True,
+            prepare_translation=mock.Mock(return_value=False),
+            translate_with_cache_manager=mock.Mock(side_effect=translate),
+        )
+
+        with mock.patch(
+            "pipeline.stage_batched_processor.Translator",
+            return_value=translator,
+        ):
+            processor._translate_all([page])
+
+        image_ctrl.load_image.assert_not_called()
+        processor._ensure_source_image.assert_not_called()
+        translator.translate_with_cache_manager.assert_called_once()
+        self.assertEqual(processor._gemma_text_only_image_skip_count, 1)
+        self.assertEqual(block.translation, "translated line")
+
     def test_stage_batch_uses_one_glossary_snapshot_for_all_pages(self) -> None:
         glossary = [{"source": "north", "translation": "blue"}]
         second_page = StagePageContext(

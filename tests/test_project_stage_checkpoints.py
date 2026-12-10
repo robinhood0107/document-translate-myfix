@@ -15,6 +15,7 @@ from app.projects.checkpoint_store import (
     ProjectCheckpointStore,
     checkpoint_reference_for_save,
 )
+from app.projects.project_types import PROJECT_KIND_SERIES, PROJECT_KIND_SINGLE
 from app.projects.stage_checkpoints import (
     DETECTION_RENDER_AREA_SCHEMA_VERSION,
     RenderCheckpointResult,
@@ -40,6 +41,7 @@ from app.projects.stage_checkpoints import (
     lookup_translation_checkpoint,
     materialize_render_checkpoint_output,
     open_project_stage_checkpoint_store,
+    open_stage_checkpoint_store,
     project_checkpoint_page_key,
     record_inpaint_checkpoint,
     record_detection_checkpoint,
@@ -1562,6 +1564,124 @@ class ProjectStageCheckpointTests(unittest.TestCase):
             )
             self.assertIsNotNone(store)
             self.assertTrue(Path(f"{project_file}.cache").is_dir())
+
+    def test_recovery_store_is_scoped_to_inputs_and_frozen_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            data_root = Path(temporary) / "user-data"
+            settings = SimpleNamespace(
+                get_project_checkpoint_settings=lambda: {"enabled": True}
+            )
+            first_input = os.path.join(temporary, "page-1.png")
+            second_input = os.path.join(temporary, "page-2.png")
+            main = SimpleNamespace(
+                project_file=None,
+                project_kind=PROJECT_KIND_SINGLE,
+                image_files=[first_input, second_input],
+                settings_page=settings,
+            )
+            with mock.patch(
+                "app.projects.stage_checkpoints.get_user_data_dir",
+                return_value=str(data_root),
+            ):
+                first = open_stage_checkpoint_store(
+                    main,
+                    image_paths=[first_input],
+                    settings_identity_sha256="a" * 64,
+                    initialize=True,
+                )
+                same_scope = open_stage_checkpoint_store(
+                    main,
+                    image_paths=[second_input],
+                    settings_identity_sha256="a" * 64,
+                    initialize=True,
+                )
+                changed_settings = open_stage_checkpoint_store(
+                    main,
+                    image_paths=[first_input],
+                    settings_identity_sha256="b" * 64,
+                    initialize=True,
+                )
+                changed_inputs = open_stage_checkpoint_store(
+                    SimpleNamespace(
+                        project_file=None,
+                        project_kind=PROJECT_KIND_SINGLE,
+                        image_files=[first_input],
+                        settings_page=settings,
+                    ),
+                    image_paths=[first_input],
+                    settings_identity_sha256="a" * 64,
+                    initialize=True,
+                )
+
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(same_scope)
+            self.assertIsNotNone(changed_settings)
+            self.assertIsNotNone(changed_inputs)
+            assert first is not None
+            assert same_scope is not None
+            assert changed_settings is not None
+            assert changed_inputs is not None
+            self.assertEqual(first.project_file, same_scope.project_file)
+            self.assertEqual(first.reference, same_scope.reference)
+            self.assertNotEqual(first.project_file, changed_settings.project_file)
+            self.assertNotEqual(first.project_file, changed_inputs.project_file)
+            self.assertEqual(first.object_byte_limit, 8 * 1024**3)
+
+    def test_recovery_store_respects_disabled_setting_and_series_item_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            data_root = Path(temporary) / "user-data"
+            disabled_settings = SimpleNamespace(
+                get_project_checkpoint_settings=lambda: {"enabled": False}
+            )
+            disabled_main = SimpleNamespace(
+                project_file=None,
+                project_kind=PROJECT_KIND_SINGLE,
+                image_files=[os.path.join(temporary, "page.png")],
+                settings_page=disabled_settings,
+            )
+            with mock.patch(
+                "app.projects.stage_checkpoints.get_user_data_dir",
+                return_value=str(data_root),
+            ):
+                self.assertIsNone(
+                    open_stage_checkpoint_store(
+                        disabled_main,
+                        image_paths=disabled_main.image_files,
+                        settings_identity_sha256="a" * 64,
+                        initialize=True,
+                    )
+                )
+                series_main = SimpleNamespace(
+                    project_file="series.seriesctpr",
+                    project_kind=PROJECT_KIND_SERIES,
+                    settings_page=SimpleNamespace(
+                        get_project_checkpoint_settings=lambda: {"enabled": True}
+                    ),
+                    series_ctrl=SimpleNamespace(
+                        is_child_project_active=lambda: True,
+                        series_file="series.seriesctpr",
+                        active_child_item_id="item-1",
+                    ),
+                )
+                first = open_stage_checkpoint_store(
+                    series_main,
+                    image_paths=["transient/page.png"],
+                    settings_identity_sha256="a" * 64,
+                    initialize=True,
+                )
+                series_main.series_ctrl.active_child_item_id = "item-2"
+                second = open_stage_checkpoint_store(
+                    series_main,
+                    image_paths=["transient/page.png"],
+                    settings_identity_sha256="a" * 64,
+                    initialize=True,
+                )
+
+            self.assertIsNotNone(first)
+            self.assertIsNotNone(second)
+            assert first is not None
+            assert second is not None
+            self.assertNotEqual(first.project_file, second.project_file)
 
     def test_project_glossary_changes_translation_checkpoint_identity(self) -> None:
         identity_args = {

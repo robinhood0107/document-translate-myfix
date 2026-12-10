@@ -526,7 +526,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
                     "pipeline.stage_batched_processor.OCRFactory.create_engine",
                     side_effect=create_engine,
                 ), mock.patch(
-                    "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                    "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                     return_value=None,
                 ):
                     processor.batch_process([page.image_path])
@@ -558,7 +558,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
 
             processor._render_all = render
             with mock.patch(
-                "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                 return_value=None,
             ):
                 processor.batch_process(["chapter-a.png"])
@@ -581,7 +581,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
             processor._write_fallback_export = mock.Mock(return_value=False)
             processor._release_page_buffers = mock.Mock()
             with mock.patch(
-                "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                 return_value=None,
             ), self.assertRaisesRegex(RuntimeError, "0/1"):
                 processor.batch_process(["chapter-a.png"])
@@ -627,7 +627,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
             processor._render_all = render
             processor._write_run_report.side_effect = write_report
             with mock.patch(
-                "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                 return_value=None,
             ):
                 processor.batch_process(["chapter-a.png"])
@@ -665,7 +665,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
                 shutdown=mock.Mock(side_effect=RuntimeError("synthetic render cleanup failure"))
             )
             with mock.patch(
-                "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                 return_value=None,
             ), self.assertRaisesRegex(RuntimeError, "synthetic processing failure"):
                 processor.batch_process(["chapter-a.png"])
@@ -714,12 +714,12 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
 
                 checkpoint_error = (
                     mock.patch(
-                        "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                        "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                         side_effect=error,
                     )
                     if failure_point == "checkpoint_store"
                     else mock.patch(
-                        "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                        "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                         return_value=None,
                     )
                 )
@@ -817,7 +817,11 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
                 controller.active_child_project_path = str(output_root / f"{item_id}.ctpr")
                 after_loaded()
 
-            def process_child() -> None:
+            def process_child(*, expected_item_id: str) -> None:
+                self.assertEqual(
+                    controller.active_child_item_id,
+                    expected_item_id,
+                )
                 item_id = str(controller.active_child_item_id)
                 processor.batch_process([f"chapter-{item_id[-1]}.png"])
                 controller.on_batch_process_finished(was_cancelled=False, failed=False)
@@ -832,7 +836,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
 
             with (
                 mock.patch(
-                    "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                    "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                     return_value=None,
                 ),
                 mock.patch(
@@ -871,7 +875,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
 
             processor._render_all = render
             with mock.patch(
-                "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                 return_value=None,
             ):
                 processor.batch_process(["cancelled.png"])
@@ -900,7 +904,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
 
             processor._render_all = render
             with mock.patch(
-                "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                 return_value=None,
             ):
                 with self.assertRaisesRegex(RuntimeError, "synthetic render failure"):
@@ -918,7 +922,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
                 side_effect=OperationCancelledError("orphaned render token")
             )
             with mock.patch(
-                "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                 return_value=None,
             ), self.assertRaisesRegex(RuntimeError, "orphaned render token"):
                 processor.batch_process(["chapter-a.png"])
@@ -949,7 +953,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
 
             processor._render_all = render
             with mock.patch(
-                "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                 return_value=None,
             ):
                 processor.batch_process(["cached.png"])
@@ -1017,7 +1021,7 @@ class ConsecutiveStageBatchedOutputTests(unittest.TestCase):
 
             with (
                 mock.patch(
-                    "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                    "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                     return_value=None,
                 ),
                 mock.patch(

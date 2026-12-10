@@ -20,7 +20,10 @@ from modules.translation.llm.custom_local_gemma import (
     GemmaLocalServerContextCapacityError,
     GemmaLocalServerResponseError,
 )
-from modules.utils.exceptions import LocalServiceConnectionError
+from modules.utils.exceptions import (
+    LocalServiceConnectionError,
+    OperationCancelledError,
+)
 from modules.utils.textblock import TextBlock
 from modules.utils.correction_dictionary import apply_translation_result_dictionary
 from modules.utils.project_glossary import project_glossary_sha256
@@ -696,6 +699,26 @@ class CustomLocalGemmaRepetitionGuardTests(unittest.TestCase):
         self.assertEqual(engine._current_benchmark_stats["gemma_request_retry_count"], 1)
         self.assertEqual(engine._current_benchmark_stats["gemma_http_attempt_count"], 2)
         self.assertEqual(engine._current_benchmark_stats["gemma_http_retry_count"], 1)
+
+    def test_request_translation_checks_cancellation_before_http(self) -> None:
+        engine = self._engine()
+        engine.configure_runtime_hooks(
+            ensure_runtime=None,
+            runtime_identity_provider=None,
+            cancel_checker=lambda: True,
+        )
+
+        with mock.patch(
+            "modules.translation.llm.custom_local_gemma.requests.post"
+        ) as post:
+            with self.assertRaises(OperationCancelledError):
+                engine._request_translation(
+                    "system",
+                    "user",
+                    expected_keys=["translation"],
+                )
+
+        post.assert_not_called()
 
     def test_request_translation_retries_transient_http_503(self) -> None:
         engine = self._engine()

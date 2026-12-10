@@ -12,19 +12,23 @@ import logging
 import os
 import platform
 import re
+import uuid
 import zlib
 
 import msgpack
 import numpy as np
 
 from app.projects.checkpoint_store import (
+    PROJECT_CHECKPOINT_SCHEMA_VERSION,
     ProjectCheckpointError,
+    ProjectCheckpointReference,
     ProjectCheckpointStore,
     checkpoint_reference_for_save,
+    expected_checkpoint_sidecar_name,
     normalize_checkpoint_reference,
 )
 from app.projects.parsers import ProjectDecoder, ProjectEncoder
-from app.projects.project_types import PROJECT_KIND_SINGLE
+from app.projects.project_types import PROJECT_KIND_SERIES, PROJECT_KIND_SINGLE
 from modules.ocr.persistent_cache import (
     apply_raw_ocr_result,
     canonical_sha256,
@@ -41,6 +45,7 @@ from modules.utils.ocr_debug import (
 from modules.utils.download import ModelDownloader, ModelID
 from modules.utils.decoded_image import decoded_image_sha256
 from modules.utils.textblock import TextBlock
+from modules.utils.paths import get_user_data_dir
 from modules.inpainting.runtime_contract import (
     INPAINT_RETRY_POLICY_VERSION,
     INPAINT_RUNTIME_CONTRACT_VERSION,
@@ -55,6 +60,7 @@ PROJECT_OCR_CHECKPOINT_SCHEMA_VERSION = 1
 PROJECT_TRANSLATION_CHECKPOINT_SCHEMA_VERSION = 1
 PROJECT_INPAINT_CHECKPOINT_SCHEMA_VERSION = 4
 PROJECT_RENDER_CHECKPOINT_SCHEMA_VERSION = 3
+RECOVERY_CHECKPOINT_OBJECT_BYTE_LIMIT = 8 * 1024**3
 DETECTION_PREPROCESS_SCHEMA_VERSION = "rtdetr-v2-rgb-640-f32-v1"
 DETECTION_POSTPROCESS_SCHEMA_VERSION = (
     "comic-text-bubble-blocks-detector-provenance-v2"
@@ -306,6 +312,107 @@ def open_project_stage_checkpoint_store(
         logger.warning(
             "Project stage checkpoints are unavailable for this run; processing "
             "will continue normally. reason=%s",
+            exc,
+        )
+        return None
+
+
+def open_stage_checkpoint_store(
+    main_page: Any,
+    *,
+    image_paths: list[str],
+    settings_identity_sha256: str,
+    initialize: bool,
+    settings_page: Any = None,
+) -> ProjectCheckpointStore | None:
+    if not _project_checkpoint_enabled(main_page, settings_page):
+        return None
+
+    project_file = str(getattr(main_page, "project_file", "") or "")
+    project_kind = str(
+        getattr(main_page, "project_kind", PROJECT_KIND_SINGLE)
+        or PROJECT_KIND_SINGLE
+    )
+    if project_file and project_kind == PROJECT_KIND_SINGLE and os.path.isfile(project_file):
+        return open_project_stage_checkpoint_store(
+            main_page,
+            initialize=initialize,
+            settings_page=settings_page,
+        )
+    if project_file and project_kind == PROJECT_KIND_SINGLE:
+        if getattr(main_page, "project_checkpoint_reference_persisted", True) is False:
+            return None
+
+    identity = str(settings_identity_sha256 or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", identity):
+        return None
+
+    if project_kind == PROJECT_KIND_SERIES:
+        series_controller = getattr(main_page, "series_ctrl", None)
+        is_child_active = getattr(series_controller, "is_child_project_active", None)
+        series_file = str(getattr(series_controller, "series_file", "") or "")
+        item_id = str(getattr(series_controller, "active_child_item_id", "") or "")
+        if not callable(is_child_active) or not is_child_active() or not series_file or not item_id:
+            return None
+        source_scope = {
+            "kind": "series-child",
+            "series_file": os.path.normcase(os.path.abspath(series_file)),
+            "item_id": item_id,
+        }
+    else:
+        paths = list(getattr(main_page, "image_files", []) or image_paths or [])
+        if not paths:
+            return None
+        source_scope = {
+            "kind": "image-paths",
+            "paths": [
+                os.path.normcase(os.path.abspath(str(path)))
+                for path in paths
+            ],
+        }
+
+    scope_sha256 = hashlib.sha256(
+        _canonical_json(
+            {
+                "source_scope": source_scope,
+                "settings_identity_sha256": identity,
+            }
+        ).encode("utf-8")
+    ).hexdigest()
+    recovery_project_file = str(
+        Path(get_user_data_dir())
+        / "stage-recovery"
+        / f"{scope_sha256}.ctpr"
+    )
+    reference = ProjectCheckpointReference(
+        schema_version=PROJECT_CHECKPOINT_SCHEMA_VERSION,
+        project_uuid=str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"comic-translate:recovery-project:{scope_sha256}",
+            )
+        ),
+        cache_id=str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"comic-translate:recovery-cache:{scope_sha256}",
+            )
+        ),
+        sidecar_name=expected_checkpoint_sidecar_name(recovery_project_file),
+    )
+    try:
+        store = ProjectCheckpointStore(
+            recovery_project_file,
+            reference,
+            enabled=True,
+            object_byte_limit=RECOVERY_CHECKPOINT_OBJECT_BYTE_LIMIT,
+        )
+        if initialize and not store.ensure_initialized():
+            return None
+        return store
+    except (OSError, ProjectCheckpointError, TypeError, ValueError) as exc:
+        logger.warning(
+            "Recovery stage checkpoints are unavailable; processing will continue normally. reason=%s",
             exc,
         )
         return None

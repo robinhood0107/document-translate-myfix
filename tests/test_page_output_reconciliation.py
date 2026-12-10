@@ -270,6 +270,7 @@ class OutputReconciliationTests(unittest.TestCase):
         ctx.source_decoded_sha256 = decoded_image_sha256(
             np.zeros((8, 8, 3), dtype=np.uint8)
         )
+        ctx.source_pixel_count = 64
 
         summary = processor._reconcile_page_outputs([ctx], export_settings={})
 
@@ -446,7 +447,7 @@ class BatchProcessWiringTests(unittest.TestCase):
         # 성공으로 보고되지 않는다.
         import inspect
 
-        source = inspect.getsource(StageBatchedProcessor.batch_process)
+        source = inspect.getsource(StageBatchedProcessor._batch_process_owned)
         reconcile = source.index("_reconcile_page_outputs")
         # 앞쪽의 `batch_completed = True` 는 벤치마크 전용 stage-ceiling 분기다.
         # 그 경로는 렌더 자체를 돌지 않으므로 맞출 출력이 없다.

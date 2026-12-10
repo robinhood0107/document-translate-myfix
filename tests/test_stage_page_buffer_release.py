@@ -329,6 +329,7 @@ class SourceReloadTests(unittest.TestCase):
             source_lang="Japanese",
             target_lang="Korean",
             source_decoded_sha256=decoded_image_sha256(source),
+            source_pixel_count=12 * 16,
             blk_list=[block],
         )
         processor = self._processor(reloaded)
@@ -351,6 +352,7 @@ class SourceReloadTests(unittest.TestCase):
             source_lang="Japanese",
             target_lang="Korean",
             source_decoded_sha256=decoded_image_sha256(source),
+            source_pixel_count=12 * 16,
         )
 
         with self.assertRaisesRegex(RuntimeError, "source_changed_after_detect"):
@@ -364,6 +366,7 @@ class SourceReloadTests(unittest.TestCase):
             source_lang="Japanese",
             target_lang="Korean",
             source_decoded_sha256=decoded_image_sha256(source),
+            source_pixel_count=12 * 16,
         )
         with mock.patch(
             "pipeline.stage_batched_processor.ensure_path_materialized"
@@ -405,6 +408,7 @@ class SyntheticDetectLifetimeTests(unittest.TestCase):
                 image_name=path,
                 source_lang="Japanese",
                 target_lang="Korean",
+                source_pixel_count=16 * 24,
             )
             for path in paths
         ]

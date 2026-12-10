@@ -182,6 +182,66 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls._app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
+    def test_stage_gemma_ensure_guard_restores_only_its_scoped_callback(self) -> None:
+        processor = object.__new__(StageBatchedProcessor)
+        original = mock.Mock()
+        identity_provider = mock.Mock()
+        request_lease_factory = mock.Mock()
+        run_ensure = mock.Mock()
+        metrics = {"verified_skip_count": 0, "fallback_ensure_count": 0}
+        engine = SimpleNamespace(
+            _runtime_ensure_callback=original,
+            _runtime_identity_provider=identity_provider,
+            _runtime_inference_lease_factory=request_lease_factory,
+        )
+
+        def set_runtime_ensure_callback(callback):
+            engine._runtime_ensure_callback = callback
+
+        engine.set_runtime_ensure_callback = set_runtime_ensure_callback
+        runtime_manager = SimpleNamespace(
+            stage_run_runtime_ensure=mock.Mock(
+                return_value=(run_ensure, metrics)
+            )
+        )
+        arbiter = object()
+        progress = mock.Mock()
+        processor._stage_gemma_runtime_ensure_originals = []
+        processor._stage_gemma_runtime_ensure_metrics = {}
+        processor._runtime_resource_arbiter = mock.Mock(return_value=arbiter)
+        processor._runtime_progress_callback = mock.Mock(return_value=progress)
+        processor._prewarm_cancel_checker = mock.Mock(return_value=False)
+        settings_page = object()
+
+        processor._install_stage_gemma_runtime_guard(
+            {1: SimpleNamespace(engine=engine)},
+            settings_page,
+            runtime_manager,
+        )
+
+        self.assertIs(engine._runtime_ensure_callback, run_ensure)
+        self.assertIs(engine._runtime_identity_provider, identity_provider)
+        self.assertIs(
+            engine._runtime_inference_lease_factory,
+            request_lease_factory,
+        )
+        runtime_manager.stage_run_runtime_ensure.assert_called_once_with(
+            settings_page,
+            resource_arbiter=arbiter,
+            runtime_service="gemma",
+            cancel_checker=processor._prewarm_cancel_checker,
+            progress_callback=progress,
+        )
+
+        processor._restore_stage_gemma_runtime_ensure_callbacks()
+
+        self.assertIs(engine._runtime_ensure_callback, original)
+        self.assertIs(engine._runtime_identity_provider, identity_provider)
+        self.assertIs(
+            engine._runtime_inference_lease_factory,
+            request_lease_factory,
+        )
+
     def _main(self, settings: _Settings):
         states = {
             "synthetic-page-a": {"source_lang": "Japanese", "target_lang": "Korean"},
@@ -1271,8 +1331,12 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
                     ),
                 ),
                 mock.patch(
-                    "pipeline.stage_batched_processor.open_project_stage_checkpoint_store",
+                    "pipeline.stage_batched_processor.open_stage_checkpoint_store",
                     return_value=None,
+                ) as open_checkpoint_store,
+                mock.patch(
+                    "pipeline.stage_batched_processor.inspect_image_dimensions",
+                    return_value=(16, 16),
                 ),
                 mock.patch.object(processor, "_shutdown_managed_runtimes"),
                 mock.patch.object(processor, "_sample_performance_resources"),
@@ -1287,6 +1351,17 @@ class StageBatchedRunSettingsTests(unittest.TestCase):
 
             self.assertEqual(len(captured), 1)
             self.assertEqual(captured[0].page_languages[image_path], ("Japanese", "Korean"))
+            open_checkpoint_store.assert_called_once()
+            self.assertEqual(
+                open_checkpoint_store.call_args.kwargs["image_paths"],
+                [image_path],
+            )
+            self.assertEqual(
+                open_checkpoint_store.call_args.kwargs[
+                    "settings_identity_sha256"
+                ],
+                captured[0].identity_sha256,
+            )
             self.assertEqual(installed, [("paddleocr_vl", "Japanese")])
             self.assertEqual(detected_with, [("paddleocr_vl", "RT-DETR-v2", (16, 16, 3))])
             self.assertEqual(

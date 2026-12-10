@@ -194,7 +194,7 @@ class SeriesStateTests(unittest.TestCase):
         next_manifest, next_items, changed = normalize_series_recovery_state(manifest, items)
         self.assertTrue(changed)
         self.assertEqual(next_manifest["series_queue_runtime"]["queue_state"], "paused")
-        self.assertIsNone(next_manifest["series_queue_runtime"]["active_item_id"])
+        self.assertEqual(next_manifest["series_queue_runtime"]["active_item_id"], "item-2")
         self.assertEqual(next_manifest["series_queue_runtime"]["pending_item_ids"], ["item-2", "item-3"])
         self.assertEqual(
             [item["status"] for item in next_items],
@@ -309,7 +309,7 @@ class SeriesStateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             series_path = os.path.join(temp_dir, "queue.seriesctpr")
             payload = b"fake-ctpr-payload"
-            blob_hash = "hash-1"
+            blob_hash = hashlib.sha256(payload).hexdigest()
             item = {
                 "series_item_id": "item-1",
                 "queue_index": 1,
@@ -340,7 +340,15 @@ class SeriesStateTests(unittest.TestCase):
             self.assertEqual(loaded["manifest"]["series_project_type"], PROJECT_KIND_SERIES)
             self.assertEqual(len(loaded["items"]), 1)
 
-            child_path = materialize_series_child_project(series_path, loaded["items"][0], temp_dir=temp_dir)
+            with mock.patch(
+                "app.projects.series_state_v1.load_series_project_blob",
+                side_effect=AssertionError("child materialization must stream"),
+            ):
+                child_path = materialize_series_child_project(
+                    series_path,
+                    loaded["items"][0],
+                    temp_dir=temp_dir,
+                )
             with open(child_path, "rb") as fh:
                 self.assertEqual(fh.read(), payload)
 

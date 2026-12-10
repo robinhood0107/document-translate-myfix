@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import copy
+import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -46,7 +48,7 @@ from app.projects.stage_checkpoints import (
     lookup_render_checkpoint,
     lookup_translation_checkpoint,
     materialize_render_checkpoint_output,
-    open_project_stage_checkpoint_store,
+    open_stage_checkpoint_store,
     project_checkpoint_page_key,
     record_inpaint_checkpoint,
     record_detection_checkpoint,
@@ -120,6 +122,14 @@ from modules.utils.export_paths import (
     resolve_export_directory,
 )
 from modules.utils.exceptions import OperationCancelledError
+from modules.utils.image_safety import (
+    ESTIMATED_PEAK_BYTES_PER_PIXEL,
+    classify_memory_error,
+    classify_memory_pressure,
+    host_memory_snapshot,
+    inspect_image_dimensions,
+    wait_for_host_memory_headroom,
+)
 from modules.utils.stage_sweep_eta import StageSweepEtaEstimator
 from modules.utils.gpu_handoff import (
     DEFAULT_MANAGED_SLEEPING_RELEASE_RATIO,
@@ -191,6 +201,21 @@ _SOURCE_IMAGE_FAILURE_REASONS = frozenset(
 
 class _OCRRuntimeIdentityChangedError(RuntimeError):
     pass
+
+
+class _StageHostMemoryRetryExhaustedError(RuntimeError):
+    def __init__(self, stage: str, message: str) -> None:
+        self.stage = stage
+        super().__init__(message)
+
+
+def _clear_exception_tracebacks(error: BaseException) -> None:
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        current.__traceback__ = None
+        current = current.__cause__ or current.__context__
 
 
 def _settings_sha256(value: Any) -> str:
@@ -606,6 +631,8 @@ class _PendingRenderJob:
     file_on_display: bool
     output_root: str
     started_monotonic: float
+    render_job: RenderJobInput
+    retry_count: int = 0
 
 
 class _PriorRenderBookkeepingError(Exception):
@@ -773,12 +800,17 @@ class StageBatchedProcessor(BatchProcessor):
         self._render_executor: QtRenderPool | None = None
         self._render_cancel_event = threading.Event()
         self._pending_render_jobs: list[_PendingRenderJob] = []
+        self._pending_render_memory_retries: list[
+            tuple[_PendingRenderJob, BaseException]
+        ] = []
         self._released_page_buffer_bytes = 0
         self._render_context_cache: tuple[Any, str] | None = None
         self._run_settings_snapshot: StageBatchedExecutionSettings | None = None
         self._stage_run_lock = threading.Lock()
         self._stage_run_lock_token: object | None = None
         self._stage_factory_cache_scope: str | None = None
+        self._stage_gemma_runtime_ensure_originals: list[tuple[Any, Any]] = []
+        self._stage_gemma_runtime_ensure_metrics: dict[str, int] = {}
 
     def capture_execution_settings(
         self,
@@ -2516,6 +2548,162 @@ class StageBatchedProcessor(BatchProcessor):
         )
         return language_mapping.get(source_lang, source_lang)
 
+    def _source_page_peak_bytes(self, ctx: StagePageContext) -> int:
+        pixels = int(getattr(ctx, "source_pixel_count", 0) or 0)
+        if pixels <= 0:
+            ensure_path_materialized(ctx.image_path)
+            width, height = inspect_image_dimensions(ctx.image_path)
+            pixels = int(width) * int(height)
+            ctx.source_pixel_count = pixels
+        return math.ceil(
+            pixels * ESTIMATED_PEAK_BYTES_PER_PIXEL / 0.70
+        )
+
+    def _record_memory_wait(self, result: Any) -> None:
+        self._host_memory_wait_count = int(
+            getattr(self, "_host_memory_wait_count", 0)
+        ) + 1
+        self._host_memory_wait_checks = int(
+            getattr(self, "_host_memory_wait_checks", 0)
+        ) + int(result.checks)
+        self._host_memory_wait_seconds = float(
+            getattr(self, "_host_memory_wait_seconds", 0.0)
+        ) + float(result.waited_seconds)
+
+    def _wait_for_page_headroom(
+        self,
+        required_bytes: int,
+        *,
+        stage: str,
+    ) -> None:
+        result = wait_for_host_memory_headroom(
+            required_bytes,
+            cancel_checker=self._is_cancelled,
+        )
+        self._record_memory_wait(result)
+        if not result.ready:
+            raise RuntimeError(
+                f"Host memory remained insufficient for {stage} "
+                f"({required_bytes} bytes required; "
+                f"{result.snapshot.admission_available_bytes} bytes available)."
+            )
+
+    def _admit_source_image(self, ctx: StagePageContext) -> None:
+        required_bytes = self._source_page_peak_bytes(ctx)
+        pending = list(getattr(self, "_pending_render_jobs", []) or [])
+        render_owner_bytes = sum(
+            max(0, int(getattr(job, "buffer_bytes", 0) or 0))
+            for job in pending
+        )
+        reserved_bytes = required_bytes + render_owner_bytes
+        self._host_memory_admission_count = int(
+            getattr(self, "_host_memory_admission_count", 0)
+        ) + 1
+        self._host_memory_estimated_peak_bytes = max(
+            int(getattr(self, "_host_memory_estimated_peak_bytes", 0)),
+            reserved_bytes,
+        )
+        self._host_memory_render_owner_count_peak = max(
+            int(getattr(self, "_host_memory_render_owner_count_peak", 0)),
+            len(pending),
+        )
+        self._host_memory_render_owner_bytes_considered = int(
+            getattr(self, "_host_memory_render_owner_bytes_considered", 0)
+        ) + render_owner_bytes
+
+        snapshot = host_memory_snapshot()
+        self._host_memory_admission_probe_count = int(
+            getattr(self, "_host_memory_admission_probe_count", 0)
+        ) + 1
+        assessment = classify_memory_pressure(
+            snapshot,
+            reserved_bytes,
+        )
+        if assessment.pressure == "insufficient" and pending:
+            self._drain_render_futures(block=True)
+            pending.clear()
+            gc.collect()
+            snapshot = host_memory_snapshot()
+            self._host_memory_admission_probe_count += 1
+            assessment = classify_memory_pressure(snapshot, required_bytes)
+        if assessment.pressure == "insufficient":
+            try:
+                self._wait_for_page_headroom(
+                    required_bytes,
+                    stage="source image decode",
+                )
+            except OperationCancelledError:
+                raise
+            except Exception as exc:
+                raise _StageHostMemoryRetryExhaustedError(
+                    "source image decode",
+                    str(exc),
+                ) from exc
+
+    def _run_with_host_memory_retry(
+        self,
+        ctx: StagePageContext,
+        stage: str,
+        operation: Callable[[], Any],
+    ) -> Any:
+        try:
+            return operation()
+        except _StageHostMemoryRetryExhaustedError:
+            raise
+        except Exception as error:
+            if classify_memory_error(error) != "host":
+                raise
+            root_error = error
+            _clear_exception_tracebacks(root_error)
+
+        self._drain_render_futures(block=True)
+        self._release_source_image(ctx)
+        gc.collect()
+        required_bytes = self._source_page_peak_bytes(ctx)
+        self._host_memory_retry_count = int(
+            getattr(self, "_host_memory_retry_count", 0)
+        ) + 1
+        try:
+            self._wait_for_page_headroom(required_bytes, stage=stage)
+        except OperationCancelledError:
+            raise
+        except Exception as wait_error:
+            raise _StageHostMemoryRetryExhaustedError(
+                stage,
+                f"Host memory recovery failed during {stage}: {wait_error}; "
+                f"initial failure: {type(root_error).__name__}: {root_error}",
+            ) from root_error
+        try:
+            return operation()
+        except OperationCancelledError:
+            raise
+        except _StageHostMemoryRetryExhaustedError:
+            raise
+        except Exception as retry_error:
+            _clear_exception_tracebacks(retry_error)
+            if classify_memory_error(retry_error) == "host":
+                raise _StageHostMemoryRetryExhaustedError(
+                    stage,
+                    f"Host memory retry failed during {stage}: "
+                    f"{type(retry_error).__name__}: {retry_error}; "
+                    f"initial failure: {type(root_error).__name__}: {root_error}",
+                ) from retry_error
+            raise retry_error from root_error
+
+    def _memory_exhaustion_metrics(
+        self,
+        error: BaseException,
+    ) -> dict[str, Any]:
+        if not isinstance(error, _StageHostMemoryRetryExhaustedError):
+            return {}
+        self._host_memory_retry_exhausted_page_count = int(
+            getattr(self, "_host_memory_retry_exhausted_page_count", 0)
+        ) + 1
+        return {
+            "host_memory_retry_exhausted": True,
+            "host_memory_retry_stage": error.stage,
+        }
+
     def _load_page_contexts(self, image_list: list[str]) -> list[StagePageContext]:
         pages: list[StagePageContext] = []
         self._timestamp = build_export_timestamp()
@@ -2680,25 +2868,49 @@ class StageBatchedProcessor(BatchProcessor):
                 total_images=total_images,
             )
 
-            with self._measure_performance(
-                stage="detect",
-                operation="image_decode",
-            ):
-                ctx.image = self.main_page.image_ctrl.load_image(ctx.image_path)
-                if ctx.image is None:
-                    ensure_path_materialized(ctx.image_path)
-                    ctx.image = imk.read_image(ctx.image_path)
+            try:
+                with self._measure_performance(
+                    stage="detect",
+                    operation="image_decode",
+                ):
+                    self._admit_source_image(ctx)
 
-            ctx.source_pixel_count = int(ctx.image.shape[0]) * int(
-                ctx.image.shape[1]
-            )
-            with self._measure_performance(
-                stage="detect",
-                operation="decoded_hash",
-                workload={"page_pixel_count": ctx.source_pixel_count},
-            ):
-                ctx.source_decoded_sha256 = decoded_image_sha256(ctx.image)
+                    def decode_source_page():
+                        self._source_image_decode_count = int(
+                            getattr(self, "_source_image_decode_count", 0)
+                        ) + 1
+                        image = self.main_page.image_ctrl.load_image(ctx.image_path)
+                        if image is None:
+                            ensure_path_materialized(ctx.image_path)
+                            image = imk.read_image(ctx.image_path)
+                        if image is None:
+                            raise RuntimeError("source_reload_failed")
+                        pixel_count = int(image.shape[0]) * int(image.shape[1])
+                        with self._measure_performance(
+                            stage="detect",
+                            operation="decoded_hash",
+                            workload={"page_pixel_count": pixel_count},
+                        ):
+                            source_sha256 = decoded_image_sha256(image)
+                        return image, pixel_count, source_sha256
 
+                    ctx.image, ctx.source_pixel_count, ctx.source_decoded_sha256 = (
+                        self._run_with_host_memory_retry(
+                            ctx,
+                            "source image decode",
+                            decode_source_page,
+                        )
+                    )
+            except _StageHostMemoryRetryExhaustedError as exc:
+                self._mark_page_failed(
+                    ctx,
+                    index=index,
+                    total_images=total_images,
+                    stage="detect",
+                    reason=str(exc),
+                    extra=self._memory_exhaustion_metrics(exc),
+                )
+                continue
             source_lang_english = self._source_lang_english(ctx.source_lang)
             detection_hit = None
             detection_identity = None
@@ -2753,16 +2965,38 @@ class StageBatchedProcessor(BatchProcessor):
                     detector = TextBlockDetector(settings_page)
                     if snapshot is None:
                         self.block_detection.block_detector_cache = detector
-                with self._measure_performance(
-                    stage="detect",
-                    operation="model_inference",
-                    workload={
-                        "page_pixel_count": int(ctx.image.shape[0])
-                        * int(ctx.image.shape[1]),
-                    },
-                    service="detector",
-                ):
-                    blk_list = detector.detect(ctx.image)
+                def detect_page():
+                    source_image = (
+                        ctx.image
+                        if ctx.image is not None
+                        else self._ensure_source_image(ctx)
+                    )
+                    with self._measure_performance(
+                        stage="detect",
+                        operation="model_inference",
+                        workload={
+                            "page_pixel_count": ctx.source_pixel_count,
+                        },
+                        service="detector",
+                    ):
+                        return detector.detect(source_image)
+
+                try:
+                    blk_list = self._run_with_host_memory_retry(
+                        ctx,
+                        "detector forward",
+                        detect_page,
+                    )
+                except _StageHostMemoryRetryExhaustedError as exc:
+                    self._mark_page_failed(
+                        ctx,
+                        index=index,
+                        total_images=total_images,
+                        stage="detect",
+                        reason=str(exc),
+                        extra=self._memory_exhaustion_metrics(exc),
+                    )
+                    continue
                 self._raise_if_cancelled()
                 ctx.precomputed_mask_details = detector.last_mask_details
                 ctx.detector_key = (
@@ -3954,13 +4188,21 @@ class StageBatchedProcessor(BatchProcessor):
                                         )
                                         if ctx.failed_stage:
                                             continue
-                try:
-                    page_had_ocr_input = bool(ctx.blk_list) or (
-                        ctx.project_ocr_hit is not None
-                    )
-                    result = self._run_primary_ocr(ctx, policy)
-                finally:
-                    self._release_source_image(ctx)
+                page_had_ocr_input = bool(ctx.blk_list) or (
+                    ctx.project_ocr_hit is not None
+                )
+
+                def run_page_ocr():
+                    try:
+                        return self._run_primary_ocr(ctx, policy)
+                    finally:
+                        self._release_source_image(ctx)
+
+                result = self._run_with_host_memory_retry(
+                    ctx,
+                    "OCR forward",
+                    run_page_ocr,
+                )
                 self._raise_if_cancelled()
                 if persistent_cache_requested and runtime_identity is not None and page_had_ocr_input:
                     processed_page_indices.add(index)
@@ -4048,7 +4290,10 @@ class StageBatchedProcessor(BatchProcessor):
                     stage="ocr",
                     reason=reason,
                     detail="" if reason in _SOURCE_IMAGE_FAILURE_REASONS else None,
-                    extra=dict(ctx.page_ocr_metrics or {}),
+                    extra={
+                        **self._memory_exhaustion_metrics(exc),
+                        **dict(ctx.page_ocr_metrics or {}),
+                    },
                 )
             finally:
                 ctx.paddleocr_cache_plan = None
@@ -4401,179 +4646,89 @@ class StageBatchedProcessor(BatchProcessor):
         mask_settings = settings_page.get_mask_refiner_settings()
         config = get_config(settings_page)
         checkpoint_store = getattr(self, "_project_checkpoint_store", None)
-        pending: list[tuple[int, StagePageContext, list[Any]]] = []
+        runtime_loaded = False
 
-        for index, ctx in enumerate(pages):
-            self._raise_if_cancelled()
-            self._drain_render_futures(block=False)
-            if ctx.failed_stage:
-                continue
-            try:
-                self._ensure_source_image(ctx)
-            except OperationCancelledError:
-                raise
-            except Exception as exc:
-                reason = str(exc)
-                self._mark_page_failed(
-                    ctx,
-                    index=index,
-                    total_images=total_images,
-                    stage="inpaint",
-                    reason=reason,
-                    detail="" if reason in _SOURCE_IMAGE_FAILURE_REASONS else None,
-                    extra={
-                        **ctx.page_ocr_metrics,
-                        **ctx.page_translation_metrics,
-                    },
-                )
-                continue
-            self._set_current_image(ctx.image_path)
-            self.emit_progress(index, total_images, 3, 10, False, stage_name='inpaint-all')
-            if ctx.no_text_detected:
-                ctx.inpaint_input_img = ctx.image
-                ctx.patches = []
-                ctx.project_inpaint_checkpoint_status = "skipped"
-                if (
-                    checkpoint_store is not None
-                    and ctx.source_decoded_sha256
-                    and ctx.detection_fingerprint
-                ):
-                    ctx.project_translation_fingerprint = (
-                        build_skipped_stage_fingerprint(
-                            stage="translation",
-                            source_sha256=ctx.source_decoded_sha256,
-                            detection_fingerprint=ctx.detection_fingerprint,
-                            reason="no_text_detected",
-                        )
+        def _iter_prepared_pages():
+            for index, ctx in enumerate(pages):
+                inpaint_blocks = protected_blocks = page_state = brush_strokes = None
+                project_hit = zero_mask = automatic_mask = merged_mask = None
+                self._raise_if_cancelled()
+                self._drain_render_futures(block=False)
+                if ctx.failed_stage:
+                    continue
+                try:
+                    self._ensure_source_image(ctx)
+                except OperationCancelledError:
+                    raise
+                except Exception as exc:
+                    reason = str(exc)
+                    self._mark_page_failed(
+                        ctx,
+                        index=index,
+                        total_images=total_images,
+                        stage="inpaint",
+                        reason=reason,
+                        detail="" if reason in _SOURCE_IMAGE_FAILURE_REASONS else None,
+                        extra={
+                            **ctx.page_ocr_metrics,
+                            **ctx.page_translation_metrics,
+                        },
                     )
-                    ctx.project_translation_checkpoint_status = "skipped"
-                    ctx.project_inpaint_fingerprint = (
-                        build_skipped_stage_fingerprint(
-                            stage="inpaint",
-                            source_sha256=ctx.source_decoded_sha256,
-                            detection_fingerprint=ctx.detection_fingerprint,
-                            reason="no_text_detected",
-                        )
-                    )
-                    ctx.project_inpaint_artifact_sha256 = (
-                        decoded_image_sha256(ctx.image)
-                    )
-                self.main_page.image_ctrl.mark_processing_stage(
-                    ctx.image_path,
-                    "inpaint",
-                    "skipped",
-                    reason="no_text_detected",
-                    patch_count=0,
-                )
-                self._emit_benchmark_event(
-                    "inpaint_end",
-                    image_path=ctx.image_path,
-                    image_index=index,
-                    total_images=total_images,
-                    block_count=0,
-                    patch_count=0,
-                    skip_reason="no_text_detected",
-                    project_checkpoint_status="skipped",
-                )
-                # 인페인팅은 건너뛰어도 **출력은 반드시 나가야 한다.** 이 분기가
-                # 렌더 제출 없이 넘어가는 바람에, 텍스트가 없다고 판정된 페이지는
-                # 정상 경로로 파일을 남기지 못했다. 실측 366장에서 15장이 여기로
-                # 빠져 배치 끝 폴백이 대신 저장했고, 실패가 아닌데도 실패 경로로
-                # 처리됐다. 글자가 없으면 렌더할 텍스트가 없을 뿐, 페이지 자체는
-                # 그대로 내보내면 된다.
-                self._submit_or_inline_render(
-                    ctx,
-                    index=index,
-                    total_images=total_images,
-                    export_settings=export_settings,
-                )
-                continue
-            self._emit_benchmark_event(
-                "inpaint_start",
-                image_path=ctx.image_path,
-                image_index=index,
-                total_images=total_images,
-                block_count=len(ctx.blk_list or []),
-            )
-            try:
-                inpaint_blocks, protected_blocks = (
-                    split_inpaint_protected_ocr_blocks(ctx.blk_list)
-                )
-                page_state = self._ensure_page_state(ctx.image_path)
-                brush_strokes = list(
-                    page_state.get("brush_strokes", []) or []
-                )
-
-                if not inpaint_blocks and not brush_strokes:
-                    zero_mask = np.zeros(
-                        ctx.image.shape[:2],
-                        dtype=np.uint8,
-                    )
-                    ctx.inpaint_input_img = np.ascontiguousarray(
-                        ctx.image.copy(),
-                        dtype=np.uint8,
-                    )
-                    ctx.raw_mask = zero_mask.copy()
-                    ctx.mask = zero_mask
-                    protected_reasons = [
-                        str(
-                            getattr(
-                                block,
-                                "_inpaint_protected_reason",
-                                "",
-                            )
-                            or ""
-                        )
-                        for block in protected_blocks
-                    ]
-                    ctx.mask_details = {
-                        "raw_mask": ctx.raw_mask,
-                        "final_mask": ctx.mask,
-                        "processing_action_skipped": True,
-                        "inpaint_protected_block_count": len(
-                            protected_blocks
-                        ),
-                        "inpaint_protected_reasons": protected_reasons,
-                    }
-                    ctx.cleanup_stats = {
-                        "applied": False,
-                        "component_count": 0,
-                        "block_count": 0,
-                        "reason": "no_translate_inpaint_blocks",
-                    }
-                    ctx.inpaint_diagnostics = {
-                        "status": "processing_action_skipped",
-                        "reason": "no_translate_inpaint_blocks",
-                        "inference_call_count": 0,
-                        "cpu_fallback_used": False,
-                    }
+                    continue
+                self._set_current_image(ctx.image_path)
+                self.emit_progress(index, total_images, 3, 10, False, stage_name='inpaint-all')
+                if ctx.no_text_detected:
+                    ctx.inpaint_input_img = ctx.image
+                    ctx.patches = []
                     ctx.project_inpaint_checkpoint_status = "skipped"
                     if (
                         checkpoint_store is not None
                         and ctx.source_decoded_sha256
                         and ctx.detection_fingerprint
                     ):
+                        ctx.project_translation_fingerprint = (
+                            build_skipped_stage_fingerprint(
+                                stage="translation",
+                                source_sha256=ctx.source_decoded_sha256,
+                                detection_fingerprint=ctx.detection_fingerprint,
+                                reason="no_text_detected",
+                            )
+                        )
+                        ctx.project_translation_checkpoint_status = "skipped"
                         ctx.project_inpaint_fingerprint = (
                             build_skipped_stage_fingerprint(
                                 stage="inpaint",
                                 source_sha256=ctx.source_decoded_sha256,
-                                detection_fingerprint=(
-                                    ctx.detection_fingerprint
-                                ),
-                                reason="no_translate_inpaint_blocks",
+                                detection_fingerprint=ctx.detection_fingerprint,
+                                reason="no_text_detected",
                             )
                         )
-                    ctx.project_inpaint_artifact_sha256 = (
-                        decoded_image_sha256(ctx.inpaint_input_img)
+                        ctx.project_inpaint_artifact_sha256 = (
+                            decoded_image_sha256(ctx.image)
+                        )
+                    self.main_page.image_ctrl.mark_processing_stage(
+                        ctx.image_path,
+                        "inpaint",
+                        "skipped",
+                        reason="no_text_detected",
+                        patch_count=0,
                     )
-                    self._finish_inpaint_page(
-                        ctx,
-                        index=index,
+                    self._emit_benchmark_event(
+                        "inpaint_end",
+                        image_path=ctx.image_path,
+                        image_index=index,
                         total_images=total_images,
-                        runtime=runtime,
-                        hd_strategy=hd_strategy,
-                        export_settings=export_settings,
+                        block_count=0,
+                        patch_count=0,
+                        skip_reason="no_text_detected",
+                        project_checkpoint_status="skipped",
                     )
+                    # 인페인팅은 건너뛰어도 **출력은 반드시 나가야 한다.** 이 분기가
+                    # 렌더 제출 없이 넘어가는 바람에, 텍스트가 없다고 판정된 페이지는
+                    # 정상 경로로 파일을 남기지 못했다. 실측 366장에서 15장이 여기로
+                    # 빠져 배치 끝 폴백이 대신 저장했고, 실패가 아닌데도 실패 경로로
+                    # 처리됐다. 글자가 없으면 렌더할 텍스트가 없을 뿐, 페이지 자체는
+                    # 그대로 내보내면 된다.
                     self._submit_or_inline_render(
                         ctx,
                         index=index,
@@ -4581,16 +4736,317 @@ class StageBatchedProcessor(BatchProcessor):
                         export_settings=export_settings,
                     )
                     continue
+                self._emit_benchmark_event(
+                    "inpaint_start",
+                    image_path=ctx.image_path,
+                    image_index=index,
+                    total_images=total_images,
+                    block_count=len(ctx.blk_list or []),
+                )
+                try:
+                    inpaint_blocks, protected_blocks = (
+                        split_inpaint_protected_ocr_blocks(ctx.blk_list)
+                    )
+                    page_state = self._ensure_page_state(ctx.image_path)
+                    brush_strokes = list(
+                        page_state.get("brush_strokes", []) or []
+                    )
 
-                project_hit = None
-                if (
-                    checkpoint_store is not None
-                    and ctx.project_checkpoint_page_key
-                    and ctx.source_decoded_sha256
-                    and ctx.detection_fingerprint
-                    and ctx.project_ocr_fingerprint
+                    if not inpaint_blocks and not brush_strokes:
+                        zero_mask = np.zeros(
+                            ctx.image.shape[:2],
+                            dtype=np.uint8,
+                        )
+                        ctx.inpaint_input_img = np.ascontiguousarray(
+                            ctx.image.copy(),
+                            dtype=np.uint8,
+                        )
+                        ctx.raw_mask = zero_mask.copy()
+                        ctx.mask = zero_mask
+                        protected_reasons = [
+                            str(
+                                getattr(
+                                    block,
+                                    "_inpaint_protected_reason",
+                                    "",
+                                )
+                                or ""
+                            )
+                            for block in protected_blocks
+                        ]
+                        ctx.mask_details = {
+                            "raw_mask": ctx.raw_mask,
+                            "final_mask": ctx.mask,
+                            "processing_action_skipped": True,
+                            "inpaint_protected_block_count": len(
+                                protected_blocks
+                            ),
+                            "inpaint_protected_reasons": protected_reasons,
+                        }
+                        ctx.cleanup_stats = {
+                            "applied": False,
+                            "component_count": 0,
+                            "block_count": 0,
+                            "reason": "no_translate_inpaint_blocks",
+                        }
+                        ctx.inpaint_diagnostics = {
+                            "status": "processing_action_skipped",
+                            "reason": "no_translate_inpaint_blocks",
+                            "inference_call_count": 0,
+                            "cpu_fallback_used": False,
+                        }
+                        ctx.project_inpaint_checkpoint_status = "skipped"
+                        if (
+                            checkpoint_store is not None
+                            and ctx.source_decoded_sha256
+                            and ctx.detection_fingerprint
+                        ):
+                            ctx.project_inpaint_fingerprint = (
+                                build_skipped_stage_fingerprint(
+                                    stage="inpaint",
+                                    source_sha256=ctx.source_decoded_sha256,
+                                    detection_fingerprint=(
+                                        ctx.detection_fingerprint
+                                    ),
+                                    reason="no_translate_inpaint_blocks",
+                                )
+                            )
+                        ctx.project_inpaint_artifact_sha256 = (
+                            decoded_image_sha256(ctx.inpaint_input_img)
+                        )
+                        self._finish_inpaint_page(
+                            ctx,
+                            index=index,
+                            total_images=total_images,
+                            runtime=runtime,
+                            hd_strategy=hd_strategy,
+                            export_settings=export_settings,
+                        )
+                        self._submit_or_inline_render(
+                            ctx,
+                            index=index,
+                            total_images=total_images,
+                            export_settings=export_settings,
+                        )
+                        continue
+
+                    project_hit = None
+                    if (
+                        checkpoint_store is not None
+                        and ctx.project_checkpoint_page_key
+                        and ctx.source_decoded_sha256
+                        and ctx.detection_fingerprint
+                        and ctx.project_ocr_fingerprint
+                    ):
+                        try:
+                            ctx.project_inpaint_identity = self._with_run_settings_identity(
+                                build_inpaint_identity(
+                                    source_sha256=ctx.source_decoded_sha256,
+                                    detection_fingerprint=ctx.detection_fingerprint,
+                                    ocr_fingerprint=ctx.project_ocr_fingerprint,
+                                    blocks=inpaint_blocks,
+                                    brush_strokes=brush_strokes,
+                                    runtime=runtime,
+                                    model_identity=model_identity,
+                                    hd_strategy=hd_strategy_settings,
+                                    mask_settings=mask_settings,
+                                ),
+                                "inpaint",
+                            )
+                            ctx.project_inpaint_fingerprint = (
+                                build_inpaint_fingerprint(
+                                    ctx.project_inpaint_identity
+                                )
+                            )
+                            project_hit = lookup_inpaint_checkpoint(
+                                checkpoint_store,
+                                page_key=ctx.project_checkpoint_page_key,
+                                fingerprint=ctx.project_inpaint_fingerprint,
+                                identity=ctx.project_inpaint_identity,
+                                source_shape=tuple(
+                                    int(item) for item in ctx.image.shape
+                                ),
+                                current_blocks=ctx.blk_list,
+                            )
+                        except Exception:
+                            logger.warning(
+                                "Inpaint checkpoint lookup failed open for %s.",
+                                ctx.image_name,
+                                exc_info=True,
+                            )
+                            ctx.project_inpaint_identity = {}
+                            ctx.project_inpaint_fingerprint = ""
+                            project_hit = None
+                    if project_hit is not None:
+                        restore_inpaint_block_state(
+                            ctx.blk_list,
+                            project_hit.block_states,
+                        )
+                        ctx.inpaint_input_img = project_hit.cleaned_image
+                        ctx.raw_mask = project_hit.raw_mask
+                        ctx.mask = project_hit.final_mask
+                        ctx.mask_details = {
+                            "raw_mask": ctx.raw_mask,
+                            "final_mask": ctx.mask,
+                            "project_checkpoint_restored": True,
+                        }
+                        if protected_blocks:
+                            ctx.mask_details[
+                                "inpaint_protected_block_count"
+                            ] = len(protected_blocks)
+                            ctx.mask_details[
+                                "inpaint_protected_reasons"
+                            ] = [
+                                getattr(
+                                    block,
+                                    "_inpaint_protected_reason",
+                                    "",
+                                )
+                                for block in protected_blocks
+                            ]
+                        ctx.cleanup_stats = project_hit.cleanup_stats
+                        ctx.inpaint_diagnostics = {
+                            "status": "project_checkpoint_hit",
+                            "inference_call_count": 0,
+                            "cpu_fallback_used": False,
+                        }
+                        ctx.project_inpaint_artifact_sha256 = (
+                            project_hit.cleaned_decoded_sha256
+                        )
+                        ctx.project_inpaint_checkpoint_status = "hit"
+                        self._finish_inpaint_page(
+                            ctx,
+                            index=index,
+                            total_images=total_images,
+                            runtime=runtime,
+                            hd_strategy=hd_strategy,
+                            export_settings=export_settings,
+                        )
+                        self._submit_or_inline_render(
+                            ctx,
+                            index=index,
+                            total_images=total_images,
+                            export_settings=export_settings,
+                        )
+                        continue
+
+                    with self._measure_performance(
+                        stage="inpaint",
+                        operation="mask_generation",
+                        workload={
+                            "block_count": len(inpaint_blocks),
+                            "page_pixel_count": int(ctx.image.shape[0])
+                            * int(ctx.image.shape[1]),
+                        },
+                    ):
+                        ctx.mask_details = generate_mask(
+                            ctx.image,
+                            inpaint_blocks,
+                            settings=mask_settings,
+                            return_details=True,
+                            precomputed_mask_details=ctx.precomputed_mask_details,
+                        )
+                    if protected_blocks:
+                        ctx.mask_details["inpaint_protected_block_count"] = len(
+                            protected_blocks
+                        )
+                        ctx.mask_details["inpaint_protected_reasons"] = [
+                            getattr(block, "_inpaint_protected_reason", "")
+                            for block in protected_blocks
+                        ]
+                    ctx.mask = np.ascontiguousarray(
+                        ctx.mask_details["final_mask"]
+                    )
+                    ctx.raw_mask = np.ascontiguousarray(
+                        ctx.mask_details["raw_mask"]
+                    )
+                    if brush_strokes:
+                        automatic_mask = np.ascontiguousarray(ctx.mask.copy())
+                        merged_mask = (
+                            self.inpainting._generate_mask_from_saved_strokes(
+                                brush_strokes,
+                                ctx.image,
+                                base_mask=ctx.mask,
+                            )
+                        )
+                        if merged_mask is not None:
+                            ctx.mask = np.ascontiguousarray(
+                                merged_mask,
+                                dtype=np.uint8,
+                            )
+                            ctx.mask_details["final_mask"] = ctx.mask
+                            (
+                                ctx.mask_details["protected_corner_mask"],
+                                released_protected_pixels,
+                            ) = release_protected_mask_for_explicit_additions(
+                                ctx.mask_details.get("protected_corner_mask"),
+                                automatic_mask,
+                                ctx.mask,
+                                ctx.image.shape,
+                            )
+                            ctx.mask_details[
+                                "project_brush_strokes_applied"
+                            ] = True
+                            ctx.mask_details[
+                                "protected_corner_brush_override_pixel_count"
+                            ] = int(released_protected_pixels)
+
+                    ctx.project_inpaint_checkpoint_status = (
+                        "miss" if checkpoint_store is not None else "disabled"
+                    )
+                    automatic_mask = merged_mask = None
+                    protected_blocks = page_state = brush_strokes = None
+                    yield index, ctx, inpaint_blocks
+                    inpaint_blocks = None
+                except _PriorRenderBookkeepingError:
+                    raise
+                except OperationCancelledError:
+                    raise
+                except Exception as exc:
+                    detail = (
+                        f"{type(exc).__name__}: {exc}\n\n"
+                        f"{traceback.format_exc()}"
+                    )
+                    self._mark_page_failed(
+                        ctx,
+                        index=index,
+                        total_images=total_images,
+                        stage="inpaint",
+                        reason=str(exc),
+                        detail=detail,
+                        extra={
+                            **self._memory_exhaustion_metrics(exc),
+                            **ctx.page_ocr_metrics,
+                            **ctx.page_translation_metrics,
+                        },
+                    )
+
+        for index, ctx, inpaint_blocks in _iter_prepared_pages():
+            if ctx.failed_stage:
+                continue
+            self._raise_if_cancelled()
+            self._drain_render_futures(block=False)
+            if not runtime_loaded:
+                with self._measure_performance(
+                    stage="inpaint",
+                    operation="model_load",
+                    workload={"page_count": 1},
+                    service="inpainter",
                 ):
-                    try:
+                    self._ensure_inpainter()
+                self._sample_performance_resources("inpainter_model_ready")
+                runtime_loaded = True
+                refreshed_model_identity = registered_inpainter_model_identity(
+                    str(runtime.get("key", "") or ""),
+                    str(runtime.get("backend", "") or ""),
+                )
+                if refreshed_model_identity != model_identity:
+                    model_identity = refreshed_model_identity
+                    if ctx.project_inpaint_identity:
+                        page_state = self._ensure_page_state(ctx.image_path)
+                        brush_strokes = list(
+                            page_state.get("brush_strokes", []) or []
+                        )
                         ctx.project_inpaint_identity = self._with_run_settings_identity(
                             build_inpaint_identity(
                                 source_sha256=ctx.source_decoded_sha256,
@@ -4605,245 +5061,49 @@ class StageBatchedProcessor(BatchProcessor):
                             ),
                             "inpaint",
                         )
-                        ctx.project_inpaint_fingerprint = (
-                            build_inpaint_fingerprint(
-                                ctx.project_inpaint_identity
-                            )
-                        )
-                        project_hit = lookup_inpaint_checkpoint(
-                            checkpoint_store,
-                            page_key=ctx.project_checkpoint_page_key,
-                            fingerprint=ctx.project_inpaint_fingerprint,
-                            identity=ctx.project_inpaint_identity,
-                            source_shape=tuple(
-                                int(item) for item in ctx.image.shape
-                            ),
-                            current_blocks=ctx.blk_list,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Inpaint checkpoint lookup failed open for %s.",
-                            ctx.image_name,
-                            exc_info=True,
-                        )
-                        ctx.project_inpaint_identity = {}
-                        ctx.project_inpaint_fingerprint = ""
-                        project_hit = None
-                if project_hit is not None:
-                    restore_inpaint_block_state(
-                        ctx.blk_list,
-                        project_hit.block_states,
-                    )
-                    ctx.inpaint_input_img = project_hit.cleaned_image
-                    ctx.raw_mask = project_hit.raw_mask
-                    ctx.mask = project_hit.final_mask
-                    ctx.mask_details = {
-                        "raw_mask": ctx.raw_mask,
-                        "final_mask": ctx.mask,
-                        "project_checkpoint_restored": True,
-                    }
-                    if protected_blocks:
-                        ctx.mask_details[
-                            "inpaint_protected_block_count"
-                        ] = len(protected_blocks)
-                        ctx.mask_details[
-                            "inpaint_protected_reasons"
-                        ] = [
-                            getattr(
-                                block,
-                                "_inpaint_protected_reason",
-                                "",
-                            )
-                            for block in protected_blocks
-                        ]
-                    ctx.cleanup_stats = project_hit.cleanup_stats
-                    ctx.inpaint_diagnostics = {
-                        "status": "project_checkpoint_hit",
-                        "inference_call_count": 0,
-                        "cpu_fallback_used": False,
-                    }
-                    ctx.project_inpaint_artifact_sha256 = (
-                        project_hit.cleaned_decoded_sha256
-                    )
-                    ctx.project_inpaint_checkpoint_status = "hit"
-                    self._finish_inpaint_page(
-                        ctx,
-                        index=index,
-                        total_images=total_images,
-                        runtime=runtime,
-                        hd_strategy=hd_strategy,
-                        export_settings=export_settings,
-                    )
-                    self._submit_or_inline_render(
-                        ctx,
-                        index=index,
-                        total_images=total_images,
-                        export_settings=export_settings,
-                    )
-                    continue
-
-                with self._measure_performance(
-                    stage="inpaint",
-                    operation="mask_generation",
-                    workload={
-                        "block_count": len(inpaint_blocks),
-                        "page_pixel_count": int(ctx.image.shape[0])
-                        * int(ctx.image.shape[1]),
-                    },
-                ):
-                    ctx.mask_details = generate_mask(
-                        ctx.image,
-                        inpaint_blocks,
-                        settings=mask_settings,
-                        return_details=True,
-                        precomputed_mask_details=ctx.precomputed_mask_details,
-                    )
-                if protected_blocks:
-                    ctx.mask_details["inpaint_protected_block_count"] = len(
-                        protected_blocks
-                    )
-                    ctx.mask_details["inpaint_protected_reasons"] = [
-                        getattr(block, "_inpaint_protected_reason", "")
-                        for block in protected_blocks
-                    ]
-                ctx.mask = np.ascontiguousarray(
-                    ctx.mask_details["final_mask"]
-                )
-                ctx.raw_mask = np.ascontiguousarray(
-                    ctx.mask_details["raw_mask"]
-                )
-                if brush_strokes:
-                    automatic_mask = np.ascontiguousarray(ctx.mask.copy())
-                    merged_mask = (
-                        self.inpainting._generate_mask_from_saved_strokes(
-                            brush_strokes,
-                            ctx.image,
-                            base_mask=ctx.mask,
-                        )
-                    )
-                    if merged_mask is not None:
-                        ctx.mask = np.ascontiguousarray(
-                            merged_mask,
-                            dtype=np.uint8,
-                        )
-                        ctx.mask_details["final_mask"] = ctx.mask
-                        (
-                            ctx.mask_details["protected_corner_mask"],
-                            released_protected_pixels,
-                        ) = release_protected_mask_for_explicit_additions(
-                            ctx.mask_details.get("protected_corner_mask"),
-                            automatic_mask,
-                            ctx.mask,
-                            ctx.image.shape,
-                        )
-                        ctx.mask_details[
-                            "project_brush_strokes_applied"
-                        ] = True
-                        ctx.mask_details[
-                            "protected_corner_brush_override_pixel_count"
-                        ] = int(released_protected_pixels)
-
-                ctx.project_inpaint_checkpoint_status = (
-                    "miss" if checkpoint_store is not None else "disabled"
-                )
-                pending.append((index, ctx, inpaint_blocks))
-            except _PriorRenderBookkeepingError:
-                raise
-            except OperationCancelledError:
-                raise
-            except Exception as exc:
-                detail = (
-                    f"{type(exc).__name__}: {exc}\n\n"
-                    f"{traceback.format_exc()}"
-                )
-                self._mark_page_failed(
-                    ctx,
-                    index=index,
-                    total_images=total_images,
-                    stage="inpaint",
-                    reason=str(exc),
-                    detail=detail,
-                    extra={
-                        **ctx.page_ocr_metrics,
-                        **ctx.page_translation_metrics,
-                    },
-                )
-
-        runtime_loaded = False
-        if pending:
-            self._raise_if_cancelled()
-            self._drain_render_futures(block=False)
-            with self._measure_performance(
-                stage="inpaint",
-                operation="model_load",
-                workload={"page_count": len(pending)},
-                service="inpainter",
-            ):
-                self._ensure_inpainter()
-            self._sample_performance_resources("inpainter_model_ready")
-            runtime_loaded = True
-            refreshed_model_identity = registered_inpainter_model_identity(
-                str(runtime.get("key", "") or ""),
-                str(runtime.get("backend", "") or ""),
-            )
-            if refreshed_model_identity != model_identity:
-                model_identity = refreshed_model_identity
-                for _index, ctx, inpaint_blocks in pending:
-                    if not ctx.project_inpaint_identity:
-                        continue
-                    page_state = self._ensure_page_state(ctx.image_path)
-                    ctx.project_inpaint_identity = self._with_run_settings_identity(
-                        build_inpaint_identity(
-                            source_sha256=ctx.source_decoded_sha256,
-                            detection_fingerprint=ctx.detection_fingerprint,
-                            ocr_fingerprint=ctx.project_ocr_fingerprint,
-                            blocks=inpaint_blocks,
-                            brush_strokes=list(
-                                page_state.get("brush_strokes", []) or []
-                            ),
-                            runtime=runtime,
-                            model_identity=model_identity,
-                            hd_strategy=hd_strategy_settings,
-                            mask_settings=mask_settings,
-                        ),
-                        "inpaint",
-                    )
-                    ctx.project_inpaint_fingerprint = (
-                        build_inpaint_fingerprint(
+                        ctx.project_inpaint_fingerprint = build_inpaint_fingerprint(
                             ctx.project_inpaint_identity
                         )
-                    )
-
-        for index, ctx, inpaint_blocks in pending:
-            if ctx.failed_stage:
-                continue
-            self._raise_if_cancelled()
-            self._drain_render_futures(block=False)
+                        page_state = brush_strokes = None
+                self._raise_if_cancelled()
+                self._drain_render_futures(block=False)
             try:
-                with self._measure_performance(
-                    stage="inpaint",
-                    operation="model_forward",
-                    workload={
-                        "block_count": len(inpaint_blocks),
-                        "mask_pixel_count": int(np.count_nonzero(ctx.mask)),
-                    },
-                    service="inpainter",
-                ):
-                    ctx.inpaint_input_img = self.inpainting.inpaint_with_blocks(
-                        ctx.image,
-                        ctx.mask,
-                        inpaint_blocks,
-                        config=config,
-                        settings_page=settings_page,
-                        raw_source_mask=ctx.raw_mask,
-                        positive_claim_raw_mask=ctx.mask_details.get(
-                            "positive_claim_raw_mask"
-                        ),
-                        protected_corner_mask=ctx.mask_details.get(
-                            "protected_corner_mask"
-                        ),
-                        protect_mask=ctx.mask_details.get("protect_mask"),
+                def run_inpaint_forward():
+                    source_image = (
+                        ctx.image
+                        if ctx.image is not None
+                        else self._ensure_source_image(ctx)
                     )
+                    with self._measure_performance(
+                        stage="inpaint",
+                        operation="model_forward",
+                        workload={
+                            "block_count": len(inpaint_blocks),
+                            "mask_pixel_count": int(np.count_nonzero(ctx.mask)),
+                        },
+                        service="inpainter",
+                    ):
+                        return self.inpainting.inpaint_with_blocks(
+                            source_image,
+                            ctx.mask,
+                            inpaint_blocks,
+                            config=config,
+                            settings_page=settings_page,
+                            raw_source_mask=ctx.raw_mask,
+                            positive_claim_raw_mask=ctx.mask_details.get(
+                                "positive_claim_raw_mask"
+                            ),
+                            protected_corner_mask=ctx.mask_details.get(
+                                "protected_corner_mask"
+                            ),
+                            protect_mask=ctx.mask_details.get("protect_mask"),
+                        )
+
+                ctx.inpaint_input_img = self._run_with_host_memory_retry(
+                    ctx,
+                    "inpainter forward",
+                    run_inpaint_forward,
+                )
                 self._sample_performance_resources("inpainter_forward_end")
                 ctx.inpaint_diagnostics = dict(
                     getattr(
@@ -4988,6 +5248,8 @@ class StageBatchedProcessor(BatchProcessor):
                         **ctx.page_translation_metrics,
                     },
                 )
+            cleanup = routing_evidence = None
+            inpaint_blocks = page_state = brush_strokes = None
         return runtime_loaded
 
     def _release_gemma_before_inpainter(self) -> None:
@@ -5228,6 +5490,67 @@ class StageBatchedProcessor(BatchProcessor):
             selected.append(copy.deepcopy(item))
         return selected
 
+    def _install_stage_gemma_runtime_guard(
+        self,
+        translators: dict[int, Translator],
+        settings_page: Any,
+        runtime_manager: Any,
+    ) -> None:
+        if self._stage_gemma_runtime_ensure_metrics:
+            return
+        create_guard = getattr(
+            runtime_manager,
+            "stage_run_runtime_ensure",
+            None,
+        )
+        if not callable(create_guard):
+            return
+        run_ensure = create_guard(
+            settings_page,
+            resource_arbiter=self._runtime_resource_arbiter(),
+            runtime_service="gemma",
+            cancel_checker=self._prewarm_cancel_checker,
+            progress_callback=self._runtime_progress_callback(),
+        )
+        if (
+            not isinstance(run_ensure, tuple)
+            or len(run_ensure) != 2
+            or not callable(run_ensure[0])
+            or not isinstance(run_ensure[1], dict)
+        ):
+            return
+        callback, metrics = run_ensure
+        seen_engines: set[int] = set()
+        for translator in translators.values():
+            engine = getattr(translator, "engine", None)
+            setter = getattr(engine, "set_runtime_ensure_callback", None)
+            if not callable(setter) or id(engine) in seen_engines:
+                continue
+            seen_engines.add(id(engine))
+            self._stage_gemma_runtime_ensure_originals.append(
+                (engine, getattr(engine, "_runtime_ensure_callback", None))
+            )
+            setter(callback)
+        if seen_engines:
+            self._stage_gemma_runtime_ensure_metrics = metrics
+
+    def _restore_stage_gemma_runtime_ensure_callbacks(self) -> None:
+        originals = list(
+            getattr(self, "_stage_gemma_runtime_ensure_originals", []) or []
+        )
+        self._stage_gemma_runtime_ensure_originals = []
+        for engine, callback in reversed(originals):
+            setter = getattr(engine, "set_runtime_ensure_callback", None)
+            if not callable(setter):
+                continue
+            try:
+                setter(callback)
+            except Exception:
+                logger.warning(
+                    "Could not restore the Gemma runtime ensure callback.",
+                    exc_info=True,
+                )
+
     def _translate_all(self, pages: list[StagePageContext]) -> None:
         total_images = len(pages)
         settings_page = self._settings_page()
@@ -5406,6 +5729,11 @@ class StageBatchedProcessor(BatchProcessor):
             self._start_gemma_prewarm()
             self._await_gemma_runtime()
             gemma_runtime_started = True
+            self._install_stage_gemma_runtime_guard(
+                prepared_translators,
+                settings_page,
+                runtime_manager,
+            )
 
         for index, ctx in enumerate(pages):
             self._raise_if_cancelled()
@@ -5561,8 +5889,27 @@ class StageBatchedProcessor(BatchProcessor):
                     self._start_gemma_prewarm()
                     self._await_gemma_runtime()
                     gemma_runtime_started = True
-            try:
-                source_image = self._ensure_source_image(ctx)
+                    self._install_stage_gemma_runtime_guard(
+                        prepared_translators,
+                        settings_page,
+                        runtime_manager,
+                    )
+            text_only_gemma = (
+                isinstance(runtime_manager, LocalGemmaRuntimeManager)
+                and translator.uses_persistent_translation_memory
+                and getattr(translator.engine, "img_as_llm_input", None) is False
+            )
+            if text_only_gemma:
+                self._gemma_text_only_image_skip_count = int(
+                    getattr(self, "_gemma_text_only_image_skip_count", 0)
+                ) + 1
+
+            def translate_page():
+                source_image = (
+                    None
+                    if text_only_gemma
+                    else self._ensure_source_image(ctx)
+                )
                 try:
                     with self._measure_performance(
                         stage="translate",
@@ -5571,7 +5918,7 @@ class StageBatchedProcessor(BatchProcessor):
                             "block_count": len(ctx.translation_blocks),
                         },
                     ):
-                        translated_blocks, translation_cache_status = translator.translate_with_cache_manager(
+                        return translator.translate_with_cache_manager(
                             ctx.translation_blocks,
                             source_image,
                             extra_context,
@@ -5579,7 +5926,17 @@ class StageBatchedProcessor(BatchProcessor):
                             project_glossary=raw_project_glossary,
                         )
                 finally:
-                    self._release_source_image(ctx)
+                    if source_image is not None:
+                        self._release_source_image(ctx)
+
+            try:
+                translated_blocks, translation_cache_status = (
+                    self._run_with_host_memory_retry(
+                        ctx,
+                        "translation forward",
+                        translate_page,
+                    )
+                )
                 self._sample_performance_resources("gemma_request_end")
                 self._raise_if_cancelled()
                 with self._measure_performance(
@@ -5697,7 +6054,11 @@ class StageBatchedProcessor(BatchProcessor):
                         if str(exc) in _SOURCE_IMAGE_FAILURE_REASONS
                         else None
                     ),
-                    extra={**ctx.page_ocr_metrics, **ctx.page_translation_metrics},
+                    extra={
+                        **self._memory_exhaustion_metrics(exc),
+                        **ctx.page_ocr_metrics,
+                        **ctx.page_translation_metrics,
+                    },
                 )
 
         if (
@@ -5864,6 +6225,7 @@ class StageBatchedProcessor(BatchProcessor):
     def _wait_for_render_capacity(self, incoming_buffer_bytes: int) -> None:
         """미완료 렌더 입력 배열 추정치를 워커 수와 RAM 예산으로 제한한다."""
         max_pending = max(2, self._render_worker_count())
+        pending_by_future: dict[Future, _PendingRenderJob] = {}
         while self._pending_render_jobs:
             self._raise_if_cancelled()
             try:
@@ -5874,6 +6236,7 @@ class StageBatchedProcessor(BatchProcessor):
             if (
                 len(self._pending_render_jobs) < max_pending
                 and pending_bytes + incoming_buffer_bytes <= buffer_budget
+                and not getattr(self, "_pending_render_memory_retries", [])
             ):
                 return
 
@@ -5895,6 +6258,8 @@ class StageBatchedProcessor(BatchProcessor):
                     raise
                 except Exception as exc:
                     raise _PriorRenderBookkeepingError(exc) from exc
+        pending_by_future.clear()
+        self._retry_queued_render_jobs()
 
     def _submit_or_inline_render(
         self,
@@ -5973,7 +6338,11 @@ class StageBatchedProcessor(BatchProcessor):
                 total_images=total_images,
                 stage="render",
                 reason=str(exc),
-                extra={**ctx.page_ocr_metrics, **ctx.page_translation_metrics},
+                extra={
+                    **self._memory_exhaustion_metrics(exc),
+                    **ctx.page_ocr_metrics,
+                    **ctx.page_translation_metrics,
+                },
             )
             return
 
@@ -6040,6 +6409,7 @@ class StageBatchedProcessor(BatchProcessor):
                     file_on_display=file_on_display,
                     output_root=output_root,
                     started_monotonic=time.monotonic(),
+                    render_job=job,
                 )
             )
         except OperationCancelledError:
@@ -6261,17 +6631,32 @@ class StageBatchedProcessor(BatchProcessor):
         if not ctx.source_decoded_sha256:
             raise RuntimeError("source_identity_missing_after_detect")
 
-        try:
-            image = self.main_page.image_ctrl.load_image(ctx.image_path)
+        self._admit_source_image(ctx)
+
+        def reload_verified_source():
+            try:
+                self._source_image_decode_count = int(
+                    getattr(self, "_source_image_decode_count", 0)
+                ) + 1
+                image = self.main_page.image_ctrl.load_image(ctx.image_path)
+                if image is None:
+                    ensure_path_materialized(ctx.image_path)
+                    image = imk.read_image(ctx.image_path)
+            except Exception as exc:
+                if classify_memory_error(exc) == "host":
+                    raise
+                raise RuntimeError("source_reload_failed") from exc
             if image is None:
-                ensure_path_materialized(ctx.image_path)
-                image = imk.read_image(ctx.image_path)
-        except Exception as exc:
-            raise RuntimeError("source_reload_failed") from exc
-        if image is None:
-            raise RuntimeError("source_reload_failed")
-        if decoded_image_sha256(image) != ctx.source_decoded_sha256:
-            raise RuntimeError("source_changed_after_detect")
+                raise RuntimeError("source_reload_failed")
+            if decoded_image_sha256(image) != ctx.source_decoded_sha256:
+                raise RuntimeError("source_changed_after_detect")
+            return image
+
+        image = self._run_with_host_memory_retry(
+            ctx,
+            "source image reload",
+            reload_verified_source,
+        )
 
         ctx.image = image
         return image
@@ -6348,7 +6733,96 @@ class StageBatchedProcessor(BatchProcessor):
         except OperationCancelledError:
             raise
         except Exception as exc:
+            if (
+                not pending.retry_count
+                and classify_memory_error(exc) == "host"
+                and not os.path.exists(pending.render_job.output_path)
+            ):
+                _clear_exception_tracebacks(exc)
+                retries = getattr(self, "_pending_render_memory_retries", None)
+                if retries is None:
+                    retries = []
+                    self._pending_render_memory_retries = retries
+                retries.append((pending, exc))
+                return
             self._finish_render_page_bookkeeping(pending, result=None, exc=exc)
+            return
+        self._finish_render_page_bookkeeping(pending, result=result, exc=None)
+
+    def _retry_queued_render_jobs(self) -> None:
+        if getattr(self, "_pending_render_jobs", None):
+            return
+        retries = list(
+            getattr(self, "_pending_render_memory_retries", []) or []
+        )
+        if not retries:
+            return
+        self._pending_render_memory_retries = []
+        for pending, root_error in retries:
+            self._retry_render_after_host_memory_error(pending, root_error)
+
+    def _retry_render_after_host_memory_error(
+        self,
+        pending: _PendingRenderJob,
+        root_error: BaseException,
+    ) -> None:
+        gc.collect()
+        required_bytes = max(
+            0,
+            self._source_page_peak_bytes(pending.ctx) - pending.buffer_bytes,
+        )
+        self._host_memory_retry_count = int(
+            getattr(self, "_host_memory_retry_count", 0)
+        ) + 1
+        try:
+            self._wait_for_page_headroom(required_bytes, stage="render")
+        except OperationCancelledError:
+            raise
+        except Exception as wait_error:
+            exhausted = _StageHostMemoryRetryExhaustedError(
+                "render",
+                f"Host memory recovery failed during render: {wait_error}; "
+                f"initial failure: {type(root_error).__name__}: {root_error}",
+            )
+            self._finish_render_page_bookkeeping(
+                pending,
+                result=None,
+                exc=exhausted,
+            )
+            return
+        try:
+            future = self._ensure_render_executor().submit(
+                run_render_job,
+                pending.render_job,
+            )
+            pending.retry_count += 1
+            pending.future = future
+            while not future.done():
+                self._raise_if_cancelled()
+                wait({future}, timeout=0.2)
+            result = future.result()
+        except OperationCancelledError:
+            raise
+        except Exception as retry_error:
+            _clear_exception_tracebacks(retry_error)
+            if classify_memory_error(retry_error) == "host":
+                exhausted = _StageHostMemoryRetryExhaustedError(
+                    "render",
+                    f"Host memory retry failed during render: "
+                    f"{type(retry_error).__name__}: {retry_error}; "
+                    f"initial failure: {type(root_error).__name__}: {root_error}",
+                )
+                self._finish_render_page_bookkeeping(
+                    pending,
+                    result=None,
+                    exc=exhausted,
+                )
+            else:
+                self._finish_render_page_bookkeeping(
+                    pending,
+                    result=None,
+                    exc=retry_error,
+                )
             return
         self._finish_render_page_bookkeeping(pending, result=result, exc=None)
 
@@ -6362,6 +6836,7 @@ class StageBatchedProcessor(BatchProcessor):
         # `object.__new__`로 `__init__`을 거치지 않고 만들어진 인스턴스(단위
         # 테스트의 최소 더블)에서도 안전하도록 속성 존재를 가정하지 않는다.
         if not getattr(self, "_pending_render_jobs", None):
+            self._retry_queued_render_jobs()
             return
         pending_by_future = {p.future: p for p in self._pending_render_jobs}
         if not block:
@@ -6370,6 +6845,9 @@ class StageBatchedProcessor(BatchProcessor):
                 pending = pending_by_future[future]
                 self._pending_render_jobs.remove(pending)
                 self._resolve_render_future(pending)
+            pending_by_future.clear()
+            if not self._pending_render_jobs:
+                self._retry_queued_render_jobs()
             return
 
         remaining = set(pending_by_future)
@@ -6381,6 +6859,8 @@ class StageBatchedProcessor(BatchProcessor):
                 self._pending_render_jobs.remove(pending)
                 self._resolve_render_future(pending)
         self._raise_if_cancelled()
+        pending_by_future.clear()
+        self._retry_queued_render_jobs()
 
     def _fallback_page_image(self, ctx: StagePageContext):
         """폴백 저장에 쓸 최선의 이미지. 없으면 ``None``.
@@ -6826,6 +7306,59 @@ class StageBatchedProcessor(BatchProcessor):
         autosave_deferral_started: bool,
         runtime_cleanup_needed: bool,
     ) -> None:
+        self._record_performance_workload(
+            "pipeline",
+            host_memory_admission_count=int(
+                getattr(self, "_host_memory_admission_count", 0)
+            ),
+            host_memory_admission_probe_count=int(
+                getattr(self, "_host_memory_admission_probe_count", 0)
+            ),
+            host_memory_estimated_peak_bytes=int(
+                getattr(self, "_host_memory_estimated_peak_bytes", 0)
+            ),
+            host_memory_retry_count=int(
+                getattr(self, "_host_memory_retry_count", 0)
+            ),
+            host_memory_retry_exhausted_page_count=int(
+                getattr(self, "_host_memory_retry_exhausted_page_count", 0)
+            ),
+            host_memory_wait_count=int(
+                getattr(self, "_host_memory_wait_count", 0)
+            ),
+            host_memory_wait_checks=int(
+                getattr(self, "_host_memory_wait_checks", 0)
+            ),
+            host_memory_wait_seconds=float(
+                getattr(self, "_host_memory_wait_seconds", 0.0)
+            ),
+            host_memory_render_owner_count_peak=int(
+                getattr(self, "_host_memory_render_owner_count_peak", 0)
+            ),
+            host_memory_render_owner_bytes_considered=int(
+                getattr(self, "_host_memory_render_owner_bytes_considered", 0)
+            ),
+            source_image_decode_count=int(
+                getattr(self, "_source_image_decode_count", 0)
+            ),
+            gemma_text_only_image_skip_count=int(
+                getattr(self, "_gemma_text_only_image_skip_count", 0)
+            ),
+            gemma_run_ensure_verified_skip_count=int(
+                getattr(
+                    self,
+                    "_stage_gemma_runtime_ensure_metrics",
+                    {},
+                ).get("verified_skip_count", 0)
+            ),
+            gemma_run_ensure_fallback_count=int(
+                getattr(
+                    self,
+                    "_stage_gemma_runtime_ensure_metrics",
+                    {},
+                ).get("fallback_ensure_count", 0)
+            ),
+        )
         cleanup_exceptions: list[BaseException] = []
         cleanup_errors: list[dict[str, str]] = []
 
@@ -6844,6 +7377,10 @@ class StageBatchedProcessor(BatchProcessor):
                 logger.warning("Batch cleanup step %s failed.", name, exc_info=True)
 
         run_cleanup_step("persist_stage_rates", self._persist_stage_rates)
+        run_cleanup_step(
+            "restore_stage_gemma_runtime_ensure_callbacks",
+            self._restore_stage_gemma_runtime_ensure_callbacks,
+        )
         run_cleanup_step("shutdown_page_cache_executor", self._shutdown_page_cache_executor)
         run_cleanup_step(
             "shutdown_render_executor",
@@ -6973,16 +7510,19 @@ class StageBatchedProcessor(BatchProcessor):
             )
         finally:
             try:
-                OCRFactory.release_cache_scope(cache_scope)
+                self._restore_stage_gemma_runtime_ensure_callbacks()
             finally:
                 try:
-                    TranslationFactory.release_cache_scope(cache_scope)
+                    OCRFactory.release_cache_scope(cache_scope)
                 finally:
-                    self._stage_factory_cache_scope = None
-                    self._run_settings_snapshot = None
-                    self._ocr_dispatch_identity = None
-                    if owns_reservation:
-                        self.release_execution_reservation(run_lock_token)
+                    try:
+                        TranslationFactory.release_cache_scope(cache_scope)
+                    finally:
+                        self._stage_factory_cache_scope = None
+                        self._run_settings_snapshot = None
+                        self._ocr_dispatch_identity = None
+                        if owns_reservation:
+                            self.release_execution_reservation(run_lock_token)
 
     def _batch_process_owned(
         self,
@@ -7110,6 +7650,20 @@ class StageBatchedProcessor(BatchProcessor):
                 reset_output_reservations()
             self._recent_page_durations.clear()
             self._released_page_buffer_bytes = 0
+            self._host_memory_admission_count = 0
+            self._host_memory_admission_probe_count = 0
+            self._host_memory_estimated_peak_bytes = 0
+            self._host_memory_retry_count = 0
+            self._host_memory_retry_exhausted_page_count = 0
+            self._host_memory_wait_count = 0
+            self._host_memory_wait_checks = 0
+            self._host_memory_wait_seconds = 0.0
+            self._host_memory_render_owner_count_peak = 0
+            self._host_memory_render_owner_bytes_considered = 0
+            self._source_image_decode_count = 0
+            self._gemma_text_only_image_skip_count = 0
+            self._stage_gemma_runtime_ensure_metrics = {}
+            self._stage_gemma_runtime_ensure_originals = []
             self._paddleocr_cache_store = None
             self._paddleocr_cache_identity = None
             self._ocr_dispatch_identity = None
@@ -7183,17 +7737,16 @@ class StageBatchedProcessor(BatchProcessor):
             ):
                 pages = self._load_page_contexts(image_list)
                 policy = self._ensure_stage_policy(pages)
-                if self._run_settings_snapshot is None:
-                    self._project_checkpoint_store = open_project_stage_checkpoint_store(
-                        self.main_page,
-                        initialize=True,
-                    )
-                else:
-                    self._project_checkpoint_store = open_project_stage_checkpoint_store(
-                        self.main_page,
-                        initialize=True,
-                        settings_page=self._run_settings_snapshot.settings_page,
-                    )
+                self._project_checkpoint_store = open_stage_checkpoint_store(
+                    self.main_page,
+                    image_paths=image_list,
+                    settings_identity_sha256=str(
+                        getattr(self._run_settings_snapshot, "identity_sha256", "")
+                        or ""
+                    ),
+                    initialize=True,
+                    settings_page=settings_page,
+                )
             self._project_checkpoint_page_keys = (
                 [
                     project_checkpoint_page_key(self.main_page, image_path)
