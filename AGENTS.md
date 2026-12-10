@@ -57,26 +57,14 @@ source; Codex relies on this `AGENTS.md` entrypoint.
   transport shape as private diagnostics. See the canonical quality rule in
   `rules.md`; do not replay completed raw responses merely to apply it.
 
-## Product-code subagent routing
+## Orca routing and execution ownership
 
-When the active Codex coordinator uses a Sol-family model, Sol remains the task
-owner and continues investigation, progress coordination, independent
-verification, full audit, user communication, and final reporting. Delegate
-product source code, implementation tests, and execution runs to a
-`gpt-6-luna` subagent at `max` or `ultra` reasoning effort. Sol independently
-audits the full resulting code, diff, and run evidence, then owns the final
-report.
-
-Long execution runs stay token-efficient without weakening evidence: batch
-jobs into one detached chain script that runs, post-audits, proves GPU
-release, and records an attempt ledger per job, stopping on the first failure;
-wait for its single completion instead of polling or tailing logs; read
-ledger/summary JSON rather than raw logs; pass a model-free dry audit of pins,
-readiness, inputs, and audit wiring before any paid or model run; and open a
-fresh implementation subagent per phase with a compact brief. Training and
-follow-up absence is observed twice, at least 300 seconds apart, once per chain
-start; each job still re-checks ownership, containers, and GPU state without
-that wait.
+Follow section 1-1 of [rules.md](./rules.md) for Sol coordination,
+implementation and execution, and Terra synthetic visual QA. Keep one
+execution owner for the checkout and GPU. Verify effective provider and
+workspace on the same dispatch and distinguish worker completion, accepted
+evidence and resource release. Use the [reporting contract](./docs/repo/workflow-reporting-contract-ko.md)
+for private artifacts and handoffs.
 
 ## Public documentation and private validation artifacts
 

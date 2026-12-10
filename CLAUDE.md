@@ -15,26 +15,12 @@ Do not create a worktree. Work in the checkout, protect `main` and `develop`,
 keep `main`, `develop`, and `benchmarking/lab`, and use only the supported
 Windows environments named in `rules.md` for repository workflows.
 
-## Product-code subagent routing
+## Orca routing and execution ownership
 
-When the active Codex coordinator uses a Sol-family model, Sol remains the task
-owner and continues investigation, progress coordination, independent
-verification, full audit, user communication, and final reporting. Delegate
-product source code, implementation tests, and execution runs to a
-`gpt-6-luna` subagent at `max` or `ultra` reasoning effort. Sol independently
-audits the full resulting code, diff, and run evidence, then owns the final
-report.
-
-Long execution runs stay token-efficient without weakening evidence: batch
-jobs into one detached chain script that runs, post-audits, proves GPU
-release, and records an attempt ledger per job, stopping on the first failure;
-wait for its single completion instead of polling or tailing logs; read
-ledger/summary JSON rather than raw logs; pass a model-free dry audit of pins,
-readiness, inputs, and audit wiring before any paid or model run; and open a
-fresh implementation subagent per phase with a compact brief. Training and
-follow-up absence is observed twice, at least 300 seconds apart, once per chain
-start; each job still re-checks ownership, containers, and GPU state without
-that wait.
+Follow section 1-1 of [rules.md](./rules.md) for Sol implementation and
+execution, Terra synthetic visual QA, and single-writer ownership. The
+[reporting contract](./docs/repo/workflow-reporting-contract-ko.md) describes
+the required execution evidence and resource handoff.
 
 Setup and launch are separate Windows entrypoints. `setup.bat` and
 `setup_cuda13.bat` provision the core tier (HunyuanOCR, PaddleOCR VL crop, Gemma).
@@ -69,7 +55,8 @@ Use an installed, namespaced gstack skill when its task matches. In particular:
 
 - Architecture, data flow, edge cases, and test plans: `gstack-plan-eng-review`
 - CEO or scope decisions: `gstack-plan-ceo-review`
-- Bugs and unknown failures: `gstack-investigate`
+- Bugs and unknown failures: reproduce, isolate the cause, make the smallest
+  correction, and verify the same caller
 - Code or PR review: `gstack-review`
 - Web QA: `gstack-qa` or `gstack-qa-only`
 - Shipping and PR preparation: `gstack-ship`

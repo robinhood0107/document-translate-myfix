@@ -92,6 +92,7 @@ class WorkflowRequiredCheckTests(unittest.TestCase):
         self.assertIn("WORKFLOW_CONCLUSION: ${{ github.event.workflow_run.conclusion }}", publisher)
         self.assertIn("--workflow-conclusion \"$WORKFLOW_CONCLUSION\"", publisher)
         self.assertIn("ref: ${{ github.event.repository.default_branch }}", publisher)
+        self.assertIn("persist-credentials: false", publisher)
 
     def test_quality_lane_collects_all_contract_tests_with_pinned_pytest_once(self) -> None:
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
