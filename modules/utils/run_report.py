@@ -185,6 +185,8 @@ def build_run_report(
     """기계가 읽을 실행 리포트 한 덩어리."""
 
     page_outcomes = [dict(item) for item in page_outcomes]
+    review_reasons = {"review_required", "ocr_review_required", "ocr_rejected_empty"}
+    has_unresolved_source = False
     for item in page_outcomes:
         source_units = item.get("source_units")
         source_units = (
@@ -192,12 +194,15 @@ def build_run_report(
             if isinstance(source_units, list)
             else []
         )
+        has_unresolved_source |= any(
+            row.get("status") == "unjudged" and row.get("reason_code") not in review_reasons
+            for row in source_units
+        )
         if any(row.get("status") == "failed" for row in source_units):
             item["quality_status"] = "failed"
         elif item.get("quality_status") not in {"failed", "review_required"} and any(
             row.get("status") == "unjudged"
-            and row.get("reason_code")
-            in {"review_required", "ocr_review_required", "ocr_rejected_empty"}
+            and row.get("reason_code") in review_reasons
             for row in source_units
         ):
             item["quality_status"] = "review_required"
@@ -523,12 +528,16 @@ def build_run_report(
     )
     overall_terminal_status = terminal_status
     if terminal_status == "completed":
+        review_only = (
+            quality_status == "review_required"
+            and processing_status == "completed"
+            and output_count_measured
+            and output_count == page_count
+            and unjudged_count == unmeasured_count == source_fallback_count == 0
+            and not has_unresolved_source
+        )
         overall_terminal_status = (
-            "failed"
-            if quality_status == "failed"
-            else "completed"
-            if quality_status == "completed"
-            else "incomplete"
+            quality_status if quality_status in {"failed", "completed"} or review_only else "incomplete"
         )
     safe_execution_identity = _safe_execution_settings_identity(
         execution_settings_identity

@@ -15,7 +15,7 @@ from modules.ocr.paddle_crop.transport import (  # noqa: E402
     extract_direct_ocr_text,
 )
 from modules.utils.exceptions import LocalServiceResponseError  # noqa: E402
-from modules.utils.ocr_debug import OCR_EMPTY_REASON_TEXT_FREE_NO_VISUAL_EVIDENCE  # noqa: E402
+from modules.utils.ocr_debug import OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT  # noqa: E402
 from modules.utils.textblock import TextBlock  # noqa: E402
 
 
@@ -133,11 +133,11 @@ class TruncationRetryTests(unittest.TestCase):
 
 
 class BlockScopeTests(unittest.TestCase):
-    def test_both_job_paths_preserve_texture_but_keep_text_truncations_retryable(self) -> None:
+    def test_both_job_paths_record_weak_truncation_for_review(self) -> None:
         image = np.zeros((40, 80, 3), dtype=np.uint8)
         bbox = (0, 0, 80, 40)
         cases = (
-            ("text_free", False, OCR_EMPTY_REASON_TEXT_FREE_NO_VISUAL_EVIDENCE),
+            ("text_free", False, OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT),
             ("text_free", True, PaddleOCRVLEngine.TRUNCATED_OCR_REASON),
             ("text_bubble", False, PaddleOCRVLEngine.TRUNCATED_OCR_REASON),
         )
@@ -156,11 +156,13 @@ class BlockScopeTests(unittest.TestCase):
                     ):
                         if prepared:
                             job.update(prepared_crop=image, prepared_image_bytes=b"jpeg")
-                            actual = engine._process_prepared_job(job)["empty_reason"]
+                            raw = engine._process_prepared_job(job)
+                            empty_reason, reject_reason = raw["empty_reason"], raw["reject_reason"]
                         else:
                             engine._process_job(image, job)
-                            actual = block.ocr_empty_reason
-                    self.assertEqual(actual, expected)
+                            empty_reason, reject_reason = block.ocr_empty_reason, block.ocr_reject_reason
+                    self.assertEqual(empty_reason, PaddleOCRVLEngine.TRUNCATED_OCR_REASON)
+                    self.assertEqual(reject_reason, expected)
 
 
 if __name__ == "__main__":

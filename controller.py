@@ -2986,6 +2986,7 @@ class ComicTranslate(ComicTranslateUI):
         )
         report_failed = terminal_status == "report_failed"
         incomplete = terminal_status == "incomplete"
+        review_required = terminal_status == "review_required"
         cleanup_failed = terminal_status == "cleanup_failed"
         self._last_batch_output_root = self._find_latest_batch_output_root(completed_batch_paths)
         if archive_path:
@@ -3120,6 +3121,19 @@ class ComicTranslate(ComicTranslateUI):
                 "retry_available": has_retry_paths,
                 "panel_message_level": "warning",
             })
+        elif review_required:
+            self.set_pipeline_overlay_active(True)
+            panel.show()
+            panel.raise_()
+            panel.update_event({
+                "phase": "done",
+                "service": "batch",
+                "status": "review_required",
+                "step_key": "review_required",
+                "message": QtCore.QCoreApplication.translate("BatchReportController", "Review required"),
+                "panel_state": "done",
+                "panel_message_level": "warning",
+            })
         else:
             self.set_pipeline_overlay_active(True)
             self._automatic_progress_tracker.record_batch_completion(success=True, total_images=total_images)
@@ -3155,7 +3169,7 @@ class ComicTranslate(ComicTranslateUI):
         if report and report["skipped_count"] > 0 and not was_paused:
             Messages.show_batch_skipped_summary(self, report["skipped_count"])
         elif not was_cancelled and not failed and not was_paused:
-            if not report_failed and not incomplete:
+            if not report_failed and not incomplete and not review_required:
                 Messages.show_translation_complete(self)
         self.batch_report_ctrl.refresh_action_buttons()
         finish_debug_artifact_run(

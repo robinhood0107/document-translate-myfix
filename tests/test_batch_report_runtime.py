@@ -2741,6 +2741,28 @@ class BatchReportRuntimeTests(unittest.TestCase):
         )
         comic._automatic_progress_tracker.record_batch_completion.assert_not_called()
 
+        comic._finalize_batch_report.return_value = {
+            "terminal_status": "review_required",
+            "skipped_count": 0,
+        }
+        comic.series_ctrl.on_batch_process_finished.reset_mock()
+        with mock.patch("controller.finish_debug_artifact_run") as finish_debug:
+            ComicTranslate._finish_batch_process_ui(
+                comic,
+                was_cancelled=False,
+                failed=False,
+                total_images=1,
+                completed_batch_paths=["page.png"],
+                processing_status="completed",
+            )
+        event = panel.update_event.call_args.args[0]
+        self.assertEqual(event["status"], "review_required")
+        self.assertEqual(event["panel_state"], "done")
+        finish_debug.assert_called_once_with(comic, status="completed")
+        comic.series_ctrl.on_batch_process_finished.assert_called_once_with(
+            was_cancelled=False, failed=False, was_paused=False, retry_allowed=False
+        )
+
     def test_archive_failure_is_reported_before_terminal_success_can_be_written(self) -> None:
         from controller import ComicTranslate
         from modules.utils.run_report import build_run_report

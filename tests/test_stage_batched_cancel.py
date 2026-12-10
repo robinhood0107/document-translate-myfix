@@ -3748,9 +3748,7 @@ class StageSourceUnitReportingTests(unittest.TestCase):
                 inpaint, protected = split_inpaint_protected_ocr_blocks(page.blk_list)
                 self.assertEqual([block.text for block in targets], expected_text)
                 self.assertEqual([block.text for block in inpaint], expected_text)
-                self.assertEqual(
-                    [block.block_id for block in protected], [] if weak_background else ["example-0"]
-                )
+                self.assertEqual([block.block_id for block in protected], ["example-0"])
 
                 if expected_text:
                     processor._record_source_unit_translation_results(page, targets, targets)
@@ -3767,16 +3765,16 @@ class StageSourceUnitReportingTests(unittest.TestCase):
                 page.output_path = "example-output.png"
                 outcome = processor._page_outcomes([page])[0]
                 units = {row["source_unit_id"]: row for row in outcome["source_units"]}
-                self.assertEqual(units["example-0"]["status"], "preserved")
+                self.assertEqual(units["example-0"]["status"], "unjudged" if weak_background else "preserved")
                 self.assertEqual(
                     units["example-0"]["reason_code"],
-                    "text_free_ocr_review" if weak_background else "ocr_no_translatable_text",
+                    "ocr_review_required" if weak_background else "ocr_no_translatable_text",
                 )
                 report = build_run_report(
                     telemetry=None,
                     total_wall_sec=1.0,
                     page_outcomes=[outcome],
-                    output_summary={"input_count": 1, "output_count": 1},
+                    output_summary={"input_count": 1, "output_count": 1, "fallbacks": [], "missing": []},
                     terminal_status="completed",
                     processing_status="completed",
                     report_status="completed",
@@ -3784,7 +3782,9 @@ class StageSourceUnitReportingTests(unittest.TestCase):
                 )
                 self.assertEqual(report["quality"]["failed_units"]["value"], 0)
                 self.assertEqual(report["quality"]["unjudged_units"]["value"], 0)
-                self.assertEqual(report["terminal_status"], "completed")
+                self.assertEqual(report["quality"]["review_units"]["value"], int(weak_background))
+                expected = "review_required" if weak_background else "completed"
+                self.assertEqual(report["terminal_status"], expected)
                 main = SimpleNamespace(image_files=[page.image_path], image_states={})
                 controller = BatchReportController(main)
                 controller.refresh_action_buttons = mock.Mock()
@@ -3793,10 +3793,20 @@ class StageSourceUnitReportingTests(unittest.TestCase):
                         main.image_files, run_type="series_queue", run_report_log_dir=log_dir
                     )
                     controller.register_pipeline_run_report(report)
+                    auto_export = None
+                    if weak_background:
+                        reason = controller.auto_export_ineligibility_reason(
+                            processing_status="completed", application_cleanup_status="completed",
+                            archive_status="not_applicable",
+                        )
+                        self.assertEqual(reason, "ocr_review_required")
+                        auto_export = {"status": "not_attempted", "reason_code": reason}
                     finalized = controller.finalize_batch_report(
-                        False, processing_status="completed", application_cleanup_status="completed"
+                        False, processing_status="completed", application_cleanup_status="completed",
+                        auto_export_result=auto_export,
                     )
-                    self.assertEqual(finalized["terminal_status"], "completed")
+                    self.assertEqual(finalized["terminal_status"], expected)
+                    self.assertEqual(finalized["failed_count"], 0)
                     self.assertEqual(controller.get_latest_retry_paths(), [])
 
     def test_translation_failure_is_attributed_only_by_block_id(self) -> None:

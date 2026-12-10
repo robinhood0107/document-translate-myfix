@@ -139,6 +139,7 @@ from modules.utils.ocr_debug import (
     OCR_EMPTY_REASON_EMBEDDED_UI_CLUSTER,
     OCR_EMPTY_REASON_NON_TEXT_RESPONSE,
     OCR_EMPTY_REASON_TEXT_FREE_NO_VISUAL_EVIDENCE,
+    OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT,
     all_empty_blocks_are_rejected,
     drop_embedded_ui_ocr_blocks,
     drop_rejected_empty_ocr_blocks,
@@ -3250,6 +3251,18 @@ class StageBatchedProcessor(BatchProcessor):
 
         checkpoint_blocks = ctx.blk_list
         ctx.blk_list, rejected_empty_blocks = drop_rejected_empty_ocr_blocks(ctx.blk_list)
+        # 검토 영역을 마스크 보호 목록에 남겨 주변 글자의 인페인트에서도 보존한다.
+        review_blocks = [
+            block for block in rejected_empty_blocks
+            if getattr(block, "ocr_reject_reason", "") == OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+        ]
+        if review_blocks:
+            ctx.blk_list.extend(review_blocks)
+            rejected_empty_blocks = [
+                block for block in rejected_empty_blocks
+                if getattr(block, "ocr_reject_reason", "") != OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+            ]
+            quality = summarize_ocr_quality(ctx.blk_list)
         if rejected_empty_blocks:
             logger.info(
                 "Dropped %d rejected empty OCR block(s) before stage-batched inpaint for %s.",

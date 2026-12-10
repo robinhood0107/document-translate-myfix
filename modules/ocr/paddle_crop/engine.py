@@ -29,6 +29,7 @@ from modules.utils.ocr_debug import (
     OCR_EMPTY_REASON_NON_TEXT_RESPONSE,
     OCR_EMPTY_REASON_LAYOUT_SCHEMA_LABELS,
     OCR_EMPTY_REASON_TEXT_FREE_NO_VISUAL_EVIDENCE,
+    OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT,
     OCR_STATUS_EMPTY_INITIAL,
     OCR_STATUS_OK,
     ensure_three_channel,
@@ -547,6 +548,7 @@ class PaddleOCRVLEngine(OCREngine):
                 result is not None
                 and result.hit
                 and (result.result or {}).get("empty_reason") != self.TRUNCATED_OCR_REASON
+                and (result.result or {}).get("reject_reason") != OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
             ):
                 job["prepared_outcome"] = dict(result.result or {})
                 record["cache_lookup"] = "hit"
@@ -898,27 +900,26 @@ class PaddleOCRVLEngine(OCREngine):
     def _handle_truncated_crop(
         self, block: TextBlock, crop: np.ndarray, record: dict[str, Any], bbox: Any
     ) -> None:
+        self._mark_empty(block, self.TRUNCATED_OCR_REASON)
+        block.ocr_reject_reason = self.TRUNCATED_OCR_REASON
+        record["status"] = "truncated_after_retry"
         if self._is_text_free_without_bubble(block):
             evidence = self._analyze_text_free_crop(crop)
-            # 흐린 배경이나 질감에서 생긴 잘림은 글자 근거가 약하면 원본을 보존한다.
             if (
                 evidence["width"]
                 and evidence["height"]
                 and not self._has_strong_text_free_typography_evidence(evidence)
             ):
-                reason = "truncated_without_typography_evidence"
-                self._mark_empty(block, self.TEXT_FREE_NO_VISUAL_EVIDENCE_REASON)
+                reason = OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
                 block.ocr_reject_reason = reason
                 record.update(
-                    status="rejected_no_text_evidence", text_evidence=evidence, non_text_reason=reason
+                    text_evidence=evidence, non_text_reason=reason
                 )
                 logger.info(
-                    "Preserving a non-bubble crop with weak text evidence after OCR truncation: bbox=%s", bbox
+                    "Keeping a non-bubble crop with weak text evidence for review after OCR truncation: bbox=%s",
+                    bbox,
                 )
                 return
-        self._mark_empty(block, self.TRUNCATED_OCR_REASON)
-        block.ocr_reject_reason = self.TRUNCATED_OCR_REASON
-        record["status"] = "truncated_after_retry"
         logger.warning(
             "Leaving one block empty because its OCR response stayed truncated: bbox=%s", bbox
         )
