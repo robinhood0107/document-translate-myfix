@@ -31,9 +31,10 @@ MangaLMM full-page는 기본 OCR이 아니다. 사용자 화면에서는
 
 ## Router pair와 기본 경로
 
-관리형 기본 구성(Gemma 번역기 + 제품 기본 endpoint·모델)에서는 Compose project
-`comic-translate-llama-router-v2`의 Router pair가 기본 경로다. pair는 상호
-배타적이며 한 번에 하나만 뜬다.
+관리형 기본 구성(Gemma 번역기 + 제품 기본 endpoint·모델)은 Router를 사용한다.
+새 Router는 pair별 Compose project `comic-translate-llama-router-v2-<pair>`에서
+기동하며, 기존 공유 project는 선택한 pair의 정확한 컨테이너 하나만 있을 때
+사용한다. Gemma 포트를 공유하므로 활성 pair는 한 번에 하나다.
 
 | OCR 선택 | Router 컨테이너 | 호스트 포트 |
 |---|---|---|

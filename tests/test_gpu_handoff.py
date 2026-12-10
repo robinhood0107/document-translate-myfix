@@ -6,6 +6,7 @@ from modules.utils.gpu_handoff import (
     estimate_torch_cuda_storage_mb,
     router_gpu_process_set,
     wait_for_router_container_stop_release,
+    wait_for_router_vram_release,
     wait_for_global_vram_release,
     wait_for_vram_release,
 )
@@ -56,8 +57,9 @@ def _snapshot(
     }
 
 
-def _router_snapshot(*, used_mb: float, process_ids: set[int]) -> dict:
-    gpu_uuid = "GPU-router"
+def _router_snapshot(
+    *, used_mb: float, process_ids: set[int], gpu_uuid: str = "GPU-router"
+) -> dict:
     return {
         "driver": {
             "available": True,
@@ -151,12 +153,207 @@ class GPUHandoffTests(unittest.TestCase):
             before,
             container_baseline=baseline,
             owned_router_process_ids=frozenset({1}),
+            terminal_worker_evidence=frozenset({1}),
+            container_stop_verified=True,
+            allow_hidden_worker_empty_delta=True,
             timeout_sec=0.0,
             sampler=lambda: after,
         )
 
         self.assertTrue(report["observed"])
         self.assertEqual(report["status"], "observed")
+
+    def test_router_stop_uses_one_host_process_view_when_worker_is_hidden(self) -> None:
+        baseline_ids = set(range(1, 23))
+        baseline = _router_snapshot(used_mb=2206.5, process_ids=baseline_ids)
+        before = _router_snapshot(used_mb=13750.5, process_ids=baseline_ids)
+        after = _router_snapshot(used_mb=2206.5, process_ids=baseline_ids)
+
+        report = wait_for_router_container_stop_release(
+            before,
+            container_baseline=baseline,
+            owned_router_process_ids=frozenset({501}),
+            owned_router_host_process_ids=frozenset(),
+            terminal_worker_evidence=frozenset({501}),
+            container_stop_verified=True,
+            allow_hidden_worker_empty_delta=True,
+            timeout_sec=0.0,
+            sampler=lambda: after,
+        )
+
+        self.assertTrue(report["observed"])
+        self.assertEqual(report["before_processes"], sorted(baseline_ids))
+        self.assertEqual(report["after_processes"], sorted(baseline_ids))
+
+    def test_router_stop_attributes_only_a_native_host_visible_worker(self) -> None:
+        baseline_ids = set(range(1, 23))
+        baseline = _router_snapshot(used_mb=2206.5, process_ids=baseline_ids)
+        before = _router_snapshot(used_mb=4206.5, process_ids=baseline_ids | {90})
+        after = _router_snapshot(used_mb=2206.5, process_ids=baseline_ids)
+
+        report = wait_for_router_container_stop_release(
+            before,
+            container_baseline=baseline,
+            owned_router_process_ids=frozenset({501}),
+            owned_router_host_process_ids=frozenset({90}),
+            terminal_worker_evidence=frozenset({501}),
+            container_stop_verified=True,
+            timeout_sec=0.0,
+            sampler=lambda: after,
+        )
+
+        self.assertTrue(report["observed"])
+
+    def test_router_stop_rejects_host_view_that_does_not_include_owned_pid(self) -> None:
+        baseline_ids = set(range(1, 23))
+        baseline = _router_snapshot(used_mb=2206.5, process_ids=baseline_ids)
+        before = _router_snapshot(used_mb=4206.5, process_ids=baseline_ids | {90})
+        after = _router_snapshot(used_mb=2206.5, process_ids=baseline_ids)
+        report = wait_for_router_container_stop_release(
+            before,
+            container_baseline=baseline,
+            owned_router_process_ids=frozenset({501}),
+            owned_router_host_process_ids=frozenset(),
+            terminal_worker_evidence=frozenset({501}),
+            container_stop_verified=True,
+            timeout_sec=0.0,
+            sampler=lambda: after,
+        )
+        self.assertFalse(report["observed"])
+
+    def test_zero_model_stop_accepts_only_stable_driver_view_without_worker_ids(self) -> None:
+        baseline_ids = {7}
+        baseline = _router_snapshot(used_mb=2200.0, process_ids=baseline_ids)
+        before = _router_snapshot(used_mb=2220.0, process_ids=baseline_ids)
+        after = _router_snapshot(used_mb=2202.0, process_ids=baseline_ids)
+
+        report = wait_for_router_container_stop_release(
+            before,
+            container_baseline=baseline,
+            owned_router_process_ids=frozenset(),
+            terminal_worker_evidence=frozenset(),
+            container_stop_verified=True,
+            verified_zero_model_idle_stop=True,
+            timeout_sec=0.0,
+            sampler=lambda: after,
+        )
+        self.assertTrue(report["observed"])
+
+        for case, allow_empty, final in (
+            ("forced cleanup", False, after),
+            (
+                "external process change",
+                True,
+                _router_snapshot(used_mb=2202.0, process_ids=baseline_ids | {8}),
+            ),
+        ):
+            with self.subTest(case=case):
+                report = wait_for_router_container_stop_release(
+                    before,
+                    container_baseline=baseline,
+                    owned_router_process_ids=frozenset(),
+                    terminal_worker_evidence=frozenset(),
+                    container_stop_verified=True,
+                    verified_zero_model_idle_stop=allow_empty,
+                    timeout_sec=0.0,
+                    sampler=lambda final=final: final,
+                )
+                self.assertFalse(report["observed"])
+
+        fallback_baseline = _router_snapshot(used_mb=2200.0, process_ids=set())
+        fallback_before = _router_snapshot(used_mb=2220.0, process_ids=set())
+        fallback = _router_snapshot(used_mb=2202.0, process_ids=set())
+        for sample in (fallback_baseline, fallback_before, fallback):
+            sample["router_worker_processes"] = {"query_available": True, "rows": []}
+        report = wait_for_router_container_stop_release(
+            fallback_before,
+            container_baseline=fallback_baseline,
+            owned_router_process_ids=frozenset(),
+            terminal_worker_evidence=frozenset(),
+            container_stop_verified=True,
+            verified_zero_model_idle_stop=True,
+            timeout_sec=0.0,
+            sampler=lambda: fallback,
+        )
+        self.assertFalse(report["observed"])
+
+    def test_router_stop_rejects_external_process_churn_and_missing_evidence(self) -> None:
+        baseline_ids = set(range(1, 23))
+        baseline = _router_snapshot(used_mb=2206.5, process_ids=baseline_ids)
+        for case, pre_ids, post_ids, host_ids, worker_ids, stopped in (
+            ("external added", baseline_ids | {90}, baseline_ids | {91}, {90}, {501}, True),
+            ("external vanished", baseline_ids - {1}, baseline_ids, {90}, {501}, True),
+            ("unmatched host pid", baseline_ids | {90}, baseline_ids, {91}, {501}, True),
+            ("missing worker", baseline_ids, baseline_ids, set(), set(), True),
+            ("missing stop proof", baseline_ids, baseline_ids, set(), {501}, False),
+        ):
+            with self.subTest(case=case):
+                report = wait_for_router_container_stop_release(
+                    _router_snapshot(used_mb=4206.5, process_ids=pre_ids),
+                    container_baseline=baseline,
+                    owned_router_process_ids=frozenset(worker_ids),
+                    owned_router_host_process_ids=frozenset(host_ids),
+                    terminal_worker_evidence=frozenset(worker_ids),
+                    container_stop_verified=stopped,
+                    allow_hidden_worker_empty_delta=True,
+                    timeout_sec=0.0,
+                    sampler=lambda ids=post_ids: _router_snapshot(
+                        used_mb=2206.5, process_ids=ids
+                    ),
+                )
+                self.assertFalse(report["observed"])
+
+    def test_router_terminal_memory_and_gpu_boundaries_remain_strict(self) -> None:
+        empty = _router_snapshot(used_mb=2000.0, process_ids=set())
+        before = _router_snapshot(used_mb=4000.0, process_ids=set())
+        worker = frozenset({501})
+        for after_used, expected in ((3000.0, True), (3000.1, False)):
+            with self.subTest(residual=after_used):
+                report = wait_for_router_container_stop_release(
+                    before,
+                    container_baseline=empty,
+                    owned_router_process_ids=worker,
+                    terminal_worker_evidence=worker,
+                    container_stop_verified=True,
+                    allow_hidden_worker_empty_delta=True,
+                    timeout_sec=0.0,
+                    sampler=lambda used=after_used: _router_snapshot(
+                        used_mb=used, process_ids=set()
+                    ),
+                )
+                self.assertEqual(report["observed"], expected)
+
+        wrong_gpu = _router_snapshot(
+            used_mb=2000.0,
+            process_ids=set(),
+            gpu_uuid="GPU-other",
+        )
+        report = wait_for_router_container_stop_release(
+            before,
+            container_baseline=empty,
+            owned_router_process_ids=worker,
+            terminal_worker_evidence=worker,
+            container_stop_verified=True,
+            allow_hidden_worker_empty_delta=True,
+            timeout_sec=0.0,
+            sampler=lambda: wrong_gpu,
+        )
+        self.assertFalse(report["observed"])
+
+        loaded_before = _router_snapshot(used_mb=2048.0, process_ids=set())
+        report = wait_for_router_vram_release(
+            loaded_before,
+            model_load_baseline=_router_snapshot(used_mb=0.0, process_ids=set()),
+            container_baseline=empty,
+            container_kept=False,
+            owned_router_process_ids=worker,
+            terminal_worker_evidence=worker,
+            container_stop_verified=True,
+            allow_hidden_worker_empty_delta=True,
+            timeout_sec=0.0,
+            sampler=lambda: _router_snapshot(used_mb=1024.0, process_ids=set()),
+        )
+        self.assertTrue(report["observed"])
 
     def test_router_worker_probe_failure_is_not_an_empty_pid_set(self) -> None:
         snapshot = _router_snapshot(used_mb=1200.0, process_ids=set())
