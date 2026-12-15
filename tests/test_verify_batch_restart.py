@@ -1,11 +1,14 @@
 """Model-free process tests for the short-batch restart supervisor."""
 
 import argparse
+import hashlib
 import importlib.util
+import json
 import os
 import tempfile
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -150,8 +153,95 @@ def synthetic_audit(mode, roster, reports, sha, root, *, run_id):
     runner.write(directory / "audit.json", data)
 
 
+DESKTOP = dict(pid=42, created_filetime=123456789, path=r"C:\Desktop\Shell.exe", type="C+G", used_memory="N/A")
+IDLE = dict(schema_version=1, driver_model="WDDM", gpu_uuid="GPU-12345678-abcd-1234-5678-123456789abc",
+            memory_used_mib=1200, utilization_percent=5, processes=[DESKTOP])
+XML = f"""<nvidia_smi_log><gpu><uuid>{IDLE['gpu_uuid']}</uuid>
+<driver_model><current_dm>WDDM</current_dm></driver_model>
+<fb_memory_usage><used>1200 MiB</used></fb_memory_usage>
+<utilization><gpu_util>5 %</gpu_util></utilization>
+<processes><process_info><pid>42</pid><type>C+G</type>
+<process_name>{DESKTOP['path']}</process_name><used_memory>N/A</used_memory>
+</process_info></processes></gpu></nvidia_smi_log>"""
+
+
+class DesktopTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows process handles")
+    def test_windows_identity_is_stable(self):
+        identity = runner.windows_identity(os.getpid())
+        self.assertEqual(identity["pid"], os.getpid())
+        self.assertTrue(Path(identity["path"]).is_absolute())
+        self.assertGreater(identity["created_filetime"], 0)
+        self.assertEqual(identity, runner.windows_identity(os.getpid()))
+
+    def test_explicit_pin_and_strict_private_schema(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "idle.json"
+            args = argparse.Namespace(idle_baseline=path, idle_baseline_sha256=None)
+            runner.write(path, IDLE)
+            with self.assertRaises(ValueError):
+                runner.idle_baseline(args)
+            args.idle_baseline_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.assertEqual(runner.idle_baseline(args), IDLE)
+            args.idle_baseline = None
+            with self.assertRaises(ValueError):
+                runner.idle_baseline(args)
+            args.idle_baseline = path
+            path.write_bytes(path.read_bytes() + b" ")
+            with self.assertRaises(ValueError):
+                runner.idle_baseline(args)
+            for invalid in (dict(schema_version=True), dict(processes=[]), dict(processes=[DESKTOP] * 2),
+                            dict(driver_model="TCC"), dict(processes=[dict(DESKTOP, type="C")]),
+                            dict(processes=[dict(DESKTOP, used_memory=0)]),
+                            dict(processes=[dict(DESKTOP, pid=True)]), dict(processes=[dict(DESKTOP, path="")]),
+                            dict(processes=[dict(DESKTOP, created_filetime=None)]),
+                            dict(memory_used_mib="0"), dict(utilization_percent=31), dict(gpu_uuid="")):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    runner.validate_idle(dict(IDLE, **invalid))
+            path.write_text('{"schema_version":1,' + json.dumps(IDLE)[1:])
+            args.idle_baseline_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+            with self.assertRaises(ValueError):
+                runner.idle_baseline(args)
+
+    def probe(self, xml=XML, compute="42, [N/A]", identity=DESKTOP, containers=""):
+        with (patch.object(runner.sys, "platform", "win32"),
+              patch.object(runner, "windows_identity", return_value=identity),
+              patch.object(runner, "command", side_effect=[containers, xml, compute]) as call):
+            result = runner.resources(IDLE)
+            self.assertEqual(call.call_args_list[0].args[:2], ("docker", "ps"))
+            self.assertEqual(call.call_args_list[1].args, ("nvidia-smi", "-q", "-x"))
+            self.assertEqual(call.call_args_list[2].args[1], "--query-compute-apps=pid,used_gpu_memory")
+            return result
+
+    def test_only_reviewed_idle_identities(self):
+        self.assertTrue(self.probe()["free"])
+        self.assertFalse(self.probe(identity=dict(DESKTOP, created_filetime=123))["free"])
+        self.assertFalse(self.probe(XML.replace("Shell", "Other"),
+                                    identity=dict(DESKTOP, path=DESKTOP["path"].replace("Shell", "Other")))["free"])
+        self.assertFalse(self.probe(XML.replace("42", "43"), "43, [N/A]", dict(DESKTOP, pid=43))["free"])
+        self.assertFalse(self.probe(XML.replace("GPU-1", "GPU-2"))["free"])
+        self.assertTrue(self.probe(XML.replace("1200", "1584").replace("5 %", "30 %"))["free"])
+        self.assertFalse(self.probe(XML.replace("1200", "1585"))["free"])
+        for name in ("gemma-local-server", "comic-translate-router-X", "comic-translate-gemma-cache-warm"):
+            self.assertFalse(self.probe(containers=f"a {name}")["free"])
+
+    def test_unverified_gpu_activity_blocks(self):
+        for old, new in (("WDDM", "TCC"), ("C+G", "C"), ("N/A", "1 MiB"), ("Shell", "Changed"),
+                         ("5 %", "31 %"), ("5 %", "N/A"), ("42", "?"), ("1200 MiB", "N/A"),
+                         ("</gpu>", "</gpu><gpu/>"), ("</gpu>", "")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                self.probe(XML.replace(old, new))
+        for rows in ("", "42, 1", "42, 0", "42, unknown", "42, [N/A]\n43, [N/A]"):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                self.probe(compute=rows)
+        with patch.object(runner, "windows_identity", side_effect=OSError), patch.object(
+            runner.sys, "platform", "win32"
+        ), patch.object(runner, "command", return_value=XML), self.assertRaises(OSError):
+            runner.wddm_snapshot()
+
+
 class RestartTests(unittest.TestCase):
-    def chain(self, mode="normal", snapshots=None):
+    def chain(self, mode="normal", snapshots=None, desktop=False):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = self.root = Path(temp.name)
@@ -163,6 +253,10 @@ class RestartTests(unittest.TestCase):
         )
         args.driver.write_text(DRIVER, encoding="utf-8")
         args.settings_manifest.write_text(mode, encoding="utf-8")
+        if desktop:
+            args.idle_baseline = root / "idle.json"
+            runner.write(args.idle_baseline, IDLE)
+            args.idle_baseline_sha256 = hashlib.sha256(args.idle_baseline.read_bytes()).hexdigest()
         source = root / "a"
         manifest = dict(expected_pages=1, page_paths=[str(source)])
         if mode.startswith("audit_"):
@@ -184,7 +278,9 @@ class RestartTests(unittest.TestCase):
         runner.write(args.input_manifest, manifest)
         with (patch.dict(os.environ, CT_VALIDATION_OUTPUT_DIR=str(root)),
               patch.object(runner, "check_candidate"),
-              patch.object(runner, "resources", side_effect=snapshots, return_value={"free": True})):
+              nullcontext() if desktop else patch.object(
+                  runner, "resources", side_effect=snapshots, return_value={"free": True}
+              )):
             result = runner.supervise(args, root, audit)
         self.assertEqual(source.read_bytes(), original)
         self.assertEqual(result, runner.read(root / "batch-restart" / "summary.json"))
@@ -342,13 +438,42 @@ class RestartTests(unittest.TestCase):
         self.assertFalse(row["resources_returned"])
         self.assertEqual(row["status"], "failed")
 
+    def test_pinned_desktop_allows_only_bounded_changes_between_runs(self):
+        with (patch.object(runner, "command", return_value="a external"),
+              patch.object(runner, "wddm_snapshot", side_effect=[
+                  IDLE, dict(IDLE, memory_used_mib=1250), IDLE, dict(IDLE, utilization_percent=15)
+              ])):
+            result = self.chain(desktop=True)
+            self.assertEqual(result["status"], "passed", result)
+            self.assertIn("idle_baseline", result["pins"])
+            self.assertTrue(all(row["snapshots_match"] for row in result["runs"]))
+            self.assertEqual(result["runs"][0]["gpu_after"]["memory_used_mib"], 1250)
+        with (patch.object(runner, "command", return_value="a external"),
+              patch.object(runner, "wddm_snapshot", side_effect=[IDLE, dict(IDLE, memory_used_mib=2000)])):
+            row, = self.chain(desktop=True)["runs"]
+            self.assertFalse(row["resources_returned"])
+            self.assertEqual(row["status"], "failed")
+
+    def test_unavailable_post_probe_cannot_confirm_return(self):
+        for mode, status in (("normal", "failed"), ("cancel", "cancelled")):
+            with self.subTest(mode=mode):
+                row, = self.chain(mode, snapshots=[{"free": True}, OSError()])["runs"]
+                self.assertEqual(row["status"], status)
+                self.assertFalse(row["snapshots_match"])
+                self.assertFalse(row["resources_returned"])
+
     def test_read_only_probes(self):
+        uuid = IDLE["gpu_uuid"]
         for containers, gpu, free in (("a external", "", True), ("a gemma-local-server", "", False),
                                       ("b comic-translate-router-test", "", False), ("", "123", False)):
-            with patch.object(runner, "command", side_effect=[containers, gpu]) as probe:
+            with patch.object(runner, "command", side_effect=[containers, gpu, f"{uuid}, 5, 1200"]) as probe:
                 self.assertEqual(runner.resources()["free"], free)
                 self.assertEqual(probe.call_args_list[0].args[:2], ("docker", "ps"))
                 self.assertEqual(probe.call_args_list[1].args[0], "nvidia-smi")
+        with patch.object(runner, "command", side_effect=["", "", f"{uuid}, 31, 1200"]):
+            self.assertFalse(runner.resources()["free"])
+        with patch.object(runner, "command", side_effect=["", "", ""]), self.assertRaises(ValueError):
+            runner.resources()
 
     def test_candidate_must_be_clean_and_pinned(self):
         for sha, dirty in (("b" * 40, ""), ("a" * 40, " M script.py")):

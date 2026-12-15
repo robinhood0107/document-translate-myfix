@@ -10,6 +10,10 @@ The caller must complete
 the model-free readiness and ownership audit before launching this command.
 Timeout stops the chain and reports a live PID for investigation. Never terminate
 workers or remove partial files, checkpoints, containers or external processes.
+
+By default any GPU compute PID blocks launch. Only a reviewed private JSON
+snapshot from wddm_snapshot() may be supplied with --idle-baseline and its
+independently pinned --idle-baseline-sha256. Never auto-enrol current PIDs.
 """
 
 import argparse
@@ -24,8 +28,9 @@ import sys
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 def read(path):
@@ -51,17 +56,149 @@ def check_candidate(sha):
         raise ValueError("expected clean candidate checkout")
 
 
-def resources():
+def windows_identity(pid):
+    """Read both identity fields through the same read-only process handle."""
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = wintypes.HANDLE(kernel.OpenProcess(0x1000, False, wintypes.DWORD(pid)))
+    if not handle:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        size = wintypes.DWORD(32768)
+        path = ctypes.create_unicode_buffer(size.value)
+        if not kernel.QueryFullProcessImageNameW(handle, 0, path, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        return dict(pid=pid, created_filetime=created, path=path.value)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+GPU_UUID = r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+MAX_IDLE_PERCENT = 30
+MAX_GROWTH_MIB = 384
+
+
+def validate_idle(data):
+    keys = {"schema_version", "driver_model", "gpu_uuid", "memory_used_mib", "utilization_percent", "processes"}
+    if (not isinstance(data, dict) or set(data) != keys
+            or type(data["schema_version"]) is not int or data["schema_version"] != 1
+            or data["driver_model"] != "WDDM"
+            or not isinstance(data["gpu_uuid"], str) or not re.fullmatch(GPU_UUID, data["gpu_uuid"])
+            or type(data["memory_used_mib"]) is not int or data["memory_used_mib"] < 0
+            or type(data["utilization_percent"]) is not int
+            or not 0 <= data["utilization_percent"] <= MAX_IDLE_PERCENT
+            or not isinstance(data["processes"], list) or not data["processes"]):
+        raise ValueError("invalid or busy desktop GPU")
+    seen = set()
+    for row in data["processes"]:
+        if (not isinstance(row, dict) or set(row) != {"pid", "created_filetime", "path", "type", "used_memory"}
+                or row["type"] != "C+G" or row["used_memory"] != "N/A"
+                or type(row["pid"]) is not int or not 0 < row["pid"] <= 0xffffffff or row["pid"] in seen
+                or type(row["created_filetime"]) is not int or row["created_filetime"] <= 0
+                or not isinstance(row["path"], str) or not PureWindowsPath(row["path"]).is_absolute()):
+            raise ValueError("invalid desktop process identity")
+        seen.add(row["pid"])
+    data["processes"].sort(key=lambda row: row["pid"])
+    return data
+
+
+def wddm_snapshot():
+    """Collect a single Windows GPU's desktop identities for private review."""
+    if sys.platform != "win32":
+        raise ValueError("WDDM requires Windows")
+    try:
+        devices = ET.fromstring(command("nvidia-smi", "-q", "-x"))
+    except ET.ParseError as exc:
+        raise ValueError("invalid NVIDIA XML") from exc
+    gpu, = devices.findall("gpu")
+
+    def metric(key, unit):
+        match = re.fullmatch(r"([0-9]+) " + unit, gpu.findtext(key, ""))
+        if not match:
+            raise ValueError("missing GPU metric")
+        return int(match[1])
+
+    processes = []
+    entries, = gpu.findall("processes")
+    for entry in entries:
+        if (entry.tag != "process_info" or not re.fullmatch(r"[1-9][0-9]{0,9}", entry.findtext("pid", ""))
+                or int(entry.findtext("pid")) > 0xffffffff):
+            raise ValueError("unidentified GPU work")
+        identity = windows_identity(int(entry.findtext("pid")))
+        if identity["path"] != entry.findtext("process_name"):
+            raise ValueError("driver and Windows process paths differ")
+        processes.append(dict(identity, type=entry.findtext("type"), used_memory=entry.findtext("used_memory")))
+    # Independently check the compute listing. Never coerce unavailable memory
+    # to zero or ignore a PID missing from either view.
+    rows = command("nvidia-smi", "--query-compute-apps=pid,used_gpu_memory",
+                   "--format=csv,noheader,nounits")
+    if sorted(rows.splitlines()) != sorted(f"{p['pid']}, [N/A]" for p in processes):
+        raise ValueError("unverified GPU compute process")
+    return validate_idle(dict(schema_version=1, gpu_uuid=gpu.findtext("uuid"),
+                              driver_model=gpu.findtext("driver_model/current_dm"),
+                              memory_used_mib=metric("fb_memory_usage/used", "MiB"),
+                              utilization_percent=metric("utilization/gpu_util", "%"),
+                              processes=processes))
+
+
+def idle_baseline(args):
+    path = getattr(args, "idle_baseline", None)
+    digest = getattr(args, "idle_baseline_sha256", None)
+    if path is None and digest is None:
+        return None
+    if path is None or not digest:
+        raise ValueError("both idle baseline and SHA-256 are required")
+    raw = path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("idle baseline pin mismatch")
+
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("duplicate baseline key")
+        return obj
+
+    return validate_idle(json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique))
+
+
+def resources(baseline=None):
     # Compare complete running container identities. Refuse even an apparently
     # idle managed server before invoking application shutdown on this machine.
     containers = command("docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}")
-    gpu = command("nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits")
-    names = [row.split()[1] for row in containers.splitlines()]
+    names = []
+    for row in containers.splitlines():
+        _, name = row.split()
+        names.append(name.casefold())
     managed = {"gemma-local-server", "hunyuanocr-local-server", "mangalmm-local-server",
-               "paddleocr-llamacpp", "paddleocr-spotting-llamacpp"}
-    return {"containers": sorted(containers.splitlines()), "gpu_pids": gpu.splitlines(),
-            "free": not gpu and not any(n in managed or n.startswith("comic-translate-router-")
-                                         for n in names)}
+               "paddleocr-llamacpp", "paddleocr-spotting-llamacpp",
+               "comic-translate-gemma-cache-warm", "comic-translate-gemma-cache-warm-size"}
+    free = not any(n in managed or n.startswith("comic-translate-router-") for n in names)
+    snapshot = {"containers": sorted(containers.splitlines())}
+    if baseline is None:
+        gpu = command("nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits")
+        if gpu:
+            return dict(snapshot, gpu_pids=gpu.splitlines(), free=False)
+        metrics = command("nvidia-smi", "--query-gpu=uuid,utilization.gpu,memory.used",
+                          "--format=csv,noheader,nounits")
+        match = re.fullmatch(f"({GPU_UUID}), ([0-9]+), ([0-9]+)", metrics)
+        if not match:
+            raise ValueError("expected one GPU with measurable utilization and memory")
+        return dict(snapshot, gpu_uuid=match[1], gpu_pids=[], free=free and int(match[2]) <= MAX_IDLE_PERCENT,
+                    gpu_metrics=dict(utilization_percent=int(match[2]), memory_used_mib=int(match[3])))
+    sample = wddm_snapshot()
+    # Use the stricter post-job allowance for both readiness and release.
+    free = (free and sample["gpu_uuid"] == baseline["gpu_uuid"]
+            and sample["processes"] == baseline["processes"]
+            and sample["memory_used_mib"] <= baseline["memory_used_mib"] + MAX_GROWTH_MIB)
+    return dict(snapshot, gpu_pids=[str(p["pid"]) for p in sample["processes"]], free=free,
+                gpu_uuid=sample["gpu_uuid"], processes=sample["processes"], driver_model=sample["driver_model"],
+                gpu_metrics={k: sample[k] for k in ("utilization_percent", "memory_used_mib")})
 
 
 @contextmanager
@@ -226,13 +363,30 @@ def check_output(audit, job, manifest, record):
 
 def attempt(args, run, job, manifest, record, audit):
     write(run / "input.json", manifest)
-    record["before"] = resources()
+    baseline = idle_baseline(args)
+
+    def observe(phase):
+        # Keep fluctuating readings separate from the exact ownership comparison.
+        snapshot = resources(baseline)
+        if "gpu_metrics" in snapshot:
+            metrics = record[f"gpu_{phase}"] = snapshot.pop("gpu_metrics")
+            if (phase == "after" and
+                    metrics["memory_used_mib"] > record["gpu_before"]["memory_used_mib"] + MAX_GROWTH_MIB):
+                snapshot["free"] = False
+        return snapshot
+
+    record["before"] = observe("before")
     if not record["before"]["free"]:
         raise ValueError("resources in use")
     argv = [sys.executable, "-B", "-I", str(Path(__file__).with_name("observe_batch_exit.py")),
             str(args.driver), str(run), str(args.settings_manifest), str(args.timeout)]
     launch(argv, run, args.timeout + args.grace, record)
-    record["after"] = resources()
+    try:
+        record["after"] = observe("after")
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        # Preserve original cancellation/timeout even if the final probe fails.
+        record["probe_error"] = type(exc).__name__
+        record["after"] = None
     record["snapshots_match"] = record["before"] == record["after"]
     record["resources_returned"] = (
         type(record.get("exit_code")) is int and not record.get("timed_out")
@@ -252,8 +406,11 @@ def attempt(args, run, job, manifest, record, audit):
 
 def pins(args):
     check_candidate(args.candidate_sha)
-    return {name: hashlib.sha256(getattr(args, name).read_bytes()).hexdigest()
-            for name in ("driver", "input_manifest", "settings_manifest")}
+    hashes = {name: hashlib.sha256(getattr(args, name).read_bytes()).hexdigest()
+              for name in ("driver", "input_manifest", "settings_manifest")}
+    if idle_baseline(args) is not None:
+        hashes["idle_baseline"] = args.idle_baseline_sha256
+    return hashes
 
 
 def supervise(args, root, audit):
@@ -311,6 +468,8 @@ def main():
     parser.add_argument("--driver", type=Path, required=True)
     parser.add_argument("--input-manifest", type=Path, required=True)
     parser.add_argument("--settings-manifest", type=Path, required=True)
+    parser.add_argument("--idle-baseline", type=Path)
+    parser.add_argument("--idle-baseline-sha256")
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--grace", type=int, default=60)
     args = parser.parse_args()
