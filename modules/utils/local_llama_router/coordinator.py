@@ -352,17 +352,23 @@ class LocalLlamaRouterCoordinator:
             spec,
             cancel_checker=cancel_checker,
         )
-        with self._state_lock:
-            if (
-                self._contract is current_contract
-                and self._pair == spec.pair
-                and self._loaded_model == model_alias
-                and self._state
-                in {RouterState.OCR_LOADED, RouterState.GEMMA_LOADED}
-                and current_contract.fingerprint == requested_contract.fingerprint
-            ):
-                return current_contract
-        return None
+        with self._command_lock:
+            with self._state_lock:
+                if (
+                    self._contract is not current_contract
+                    or self._pair != spec.pair
+                    or self._loaded_model != model_alias
+                    or self._state not in {RouterState.OCR_LOADED, RouterState.GEMMA_LOADED}
+                    or current_contract.fingerprint != requested_contract.fingerprint
+                ):
+                    return None
+            # This path reuses the original lease without entering model_start.
+            try:
+                self._verify_active_target(spec.pair)
+            except _LostRouterTarget as exc:
+                self._mark_release_failed(exc)
+                raise
+            return current_contract
 
     def unload(
         self,
@@ -604,6 +610,7 @@ class LocalLlamaRouterCoordinator:
             and current_contract.fingerprint == contract.fingerprint
             and state in {RouterState.CONTAINER_READY, RouterState.OCR_LOADED, RouterState.GEMMA_LOADED}
         ):
+            self._verify_active_target(spec.pair)
             return current_contract
         if loaded:
             raise RouterStateError(
@@ -643,7 +650,7 @@ class LocalLlamaRouterCoordinator:
             raise RouterSetupError(
                 "Router preparation did not leave zero models and idle slots."
             )
-        self._adapter.verify_running_target(spec.pair)
+        self._verify_active_target(spec.pair)
         with self._state_lock:
             self._state = RouterState.CONTAINER_READY
             self._container_generation += 1
@@ -652,6 +659,14 @@ class LocalLlamaRouterCoordinator:
         # probe belongs to isolated validation because it mutates router-side
         # request state before the product's first explicit model load.
         return contract
+
+    def _verify_active_target(self, pair: RouterPair) -> None:
+        try:
+            self._adapter.verify_running_target(pair)
+        except OperationCancelledError:
+            raise
+        except Exception as exc:
+            raise _LostRouterTarget(str(exc)) from exc
 
     def _load_locked(
         self,
@@ -696,6 +711,8 @@ class LocalLlamaRouterCoordinator:
             model_baseline,
             model_alias=model_alias,
         )
+        # The final PID lookup can return a valid row after its owner disappeared.
+        self._verify_active_target(contract.pair)
         with self._state_lock:
             self._loaded_model = model_alias
             self._model_load_baseline = model_baseline
@@ -1259,6 +1276,11 @@ class LocalLlamaRouterCoordinator:
                 if self._state is not RouterState.PREPARING:
                     self._state = RouterState.DRAINING
                 self._accepting_requests = False
+            if isinstance(startup_error, _LostRouterTarget):
+                # A later lookup must not turn this failed observation into a
+                # successful start cleanup. Only an explicit terminal retry may do so.
+                self._mark_release_failed(startup_error)
+                raise RouterReleaseError("Router startup lost its verified target.") from startup_error
             try:
                 with self._state_lock:
                     deadline = time.monotonic() + self._SLOT_DRAIN_TIMEOUT_SEC

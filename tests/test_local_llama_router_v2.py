@@ -2900,11 +2900,11 @@ class RouterStopBoundaryTests(unittest.TestCase):
                     ), mock.patch.object(self.adapter, "_request_json") as post, mock.patch(
                         "modules.utils.local_llama_router.adapter.run_docker_command", side_effect=docker,
                     ):
-                        try:
+                        if case == "unchanged":
                             coordinator.load(self.spec, alias, service="ocr")
-                        except RouterReleaseError:
-                            if case == "unchanged":
-                                raise
+                        else:
+                            with self.assertRaises(RouterReleaseError):
+                                coordinator.load(self.spec, alias, service="ocr")
                         self.assertTrue(sampled)
                         current = coordinator.snapshot()
                         if case == "unchanged":
@@ -2920,9 +2920,36 @@ class RouterStopBoundaryTests(unittest.TestCase):
                             self.assertEqual(current.model_generation, 0)
                             self.assertTrue(current.failure)
                             self._assert_release_blocks_load(coordinator)
+                            if case == "inspect error":
+                                self.assertIn("final inspection failed", current.failure)
+                            else:
+                                with self.assertRaises(RouterReleaseError):
+                                    coordinator.stop(service="ocr")
+                                self.assertEqual(coordinator.snapshot().failure, current.failure)
+                                self._assert_release_blocks_load(coordinator)
                         post.assert_called_once()
                         self.assertEqual(post.call_args.args, ("POST", f"{self.spec.pair.router_base_url}/models/load"))
                         self.assertEqual(self.stops, [])
+
+    def test_repeated_prepare_and_load_cannot_reuse_a_replaced_target(self) -> None:
+        alias = self.spec.ocr_model.alias
+        for loaded in (False, True):
+            with self.subTest(loaded=loaded):
+                coordinator = self._prepare()
+                if loaded:
+                    self._load_ocr(coordinator)
+                self.current = replace(self.running, started_at="replacement")
+                with mock.patch.object(self.adapter, "load_model") as load, self.assertRaises(RouterReleaseError):
+                    if loaded:
+                        coordinator.load(self.spec, alias, service="ocr")
+                    else:
+                        coordinator.prepare(self.spec, service="ocr")
+                load.assert_not_called()
+                self._assert_release_blocks_load(coordinator)
+                with self.assertRaises(RouterStateError):
+                    with coordinator.inference_lease(pair=self.spec.pair, model_alias=alias):
+                        self.fail("replacement received an inference lease")
+                self.assertEqual(self.stops, [])
 
     def test_acquired_startup_loss_before_readiness_retains_lease_and_cause(self) -> None:
         def start(command, **kwargs):

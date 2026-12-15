@@ -377,10 +377,12 @@ class DockerRouterCommandAdapter:
 
         reuse_stopped = self._can_reuse_stopped_container(previous, contract)
 
-        def retain_failed_stop(inspection: RouterContainerInspection) -> None:
+        def retain_failed_stop(inspection: RouterContainerInspection, verified: bool) -> None:
             self._stop_target = inspection
             self._prepare_fingerprint = contract.fingerprint
             on_start()
+            if verified and on_acquired is not None:
+                on_acquired()
 
         self.stop_owned_port_occupants(
             contract,
@@ -737,9 +739,12 @@ class DockerRouterCommandAdapter:
         inspection: RouterContainerInspection,
         *,
         cancel_checker: Callable[[], bool] | None,
+        on_verified: Callable[[], None] | None = None,
     ) -> None:
         self._raise_if_cancelled(cancel_checker, "before Router container stop")
         self._verify_running_inspection(inspection, action="stop")
+        if on_verified is not None:
+            on_verified()
         completed = run_docker_command(
             [
                 "docker",
@@ -778,7 +783,7 @@ class DockerRouterCommandAdapter:
         *,
         expected_target: RouterContainerInspection | None = None,
         cancel_checker: Callable[[], bool] | None = None,
-        on_stop_failure: Callable[[RouterContainerInspection], None] | None = None,
+        on_stop_failure: Callable[[RouterContainerInspection, bool], None] | None = None,
         require_pair_stopped: bool = False,
     ) -> None:
         self.stop_owned_pair_ports(
@@ -798,7 +803,7 @@ class DockerRouterCommandAdapter:
         cancel_checker: Callable[[], bool] | None = None,
         reject_foreign: bool = True,
         require_ports_free: bool = True,
-        on_stop_failure: Callable[[RouterContainerInspection], None] | None = None,
+        on_stop_failure: Callable[[RouterContainerInspection, bool], None] | None = None,
         require_pair_stopped: bool = False,
         protect_legacy_peers: bool = False,
     ) -> tuple[str, ...]:
@@ -831,6 +836,11 @@ class DockerRouterCommandAdapter:
             for item in occupants.values()
         ):
             raise RouterAdapterOwnershipError("A legacy Compose peer holds a Router port.")
+
+        def mark_verified() -> None:
+            nonlocal verified
+            verified = True
+
         for inspection in occupants.values():
             if not inspection.running:
                 # An exited container does not own a host port. Compose can
@@ -843,11 +853,15 @@ class DockerRouterCommandAdapter:
                         f"{inspection.name}"
                     )
                 continue
+            # Only a failed stop inherits its own completed ID and name checks.
+            verified = False
             try:
-                self._stop_inspection(inspection, cancel_checker=cancel_checker)
+                self._stop_inspection(
+                    inspection, cancel_checker=cancel_checker, on_verified=mark_verified,
+                )
             except BaseException:
                 if on_stop_failure is not None:
-                    on_stop_failure(inspection)
+                    on_stop_failure(inspection, verified)
                 raise
             released.append(inspection.name)
         if require_ports_free:
