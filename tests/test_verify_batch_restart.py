@@ -153,6 +153,8 @@ def synthetic_audit(mode, roster, reports, sha, root, *, run_id):
     runner.write(directory / "audit.json", data)
 
 
+EXTERNAL = "a" * 64 + " external"
+REPLACEMENT = "b" * 64 + " external"
 DESKTOP = dict(pid=42, created_filetime=123456789, path=r"C:\Desktop\Shell.exe", type="C+G", used_memory="N/A")
 IDLE = dict(schema_version=1, driver_model="WDDM", gpu_uuid="GPU-12345678-abcd-1234-5678-123456789abc",
             memory_used_mib=1200, utilization_percent=5, processes=[DESKTOP])
@@ -223,7 +225,7 @@ class DesktopTests(unittest.TestCase):
         self.assertTrue(self.probe(XML.replace("1200", "1584").replace("5 %", "30 %"))["free"])
         self.assertFalse(self.probe(XML.replace("1200", "1585"))["free"])
         for name in ("gemma-local-server", "comic-translate-router-X", "comic-translate-gemma-cache-warm"):
-            self.assertFalse(self.probe(containers=f"a {name}")["free"])
+            self.assertFalse(self.probe(containers="a" * 64 + " " + name)["free"])
 
     def test_unverified_gpu_activity_blocks(self):
         for old, new in (("WDDM", "TCC"), ("C+G", "C"), ("N/A", "1 MiB"), ("Shell", "Changed"),
@@ -439,7 +441,10 @@ class RestartTests(unittest.TestCase):
         self.assertEqual(row["status"], "failed")
 
     def test_pinned_desktop_allows_only_bounded_changes_between_runs(self):
-        with (patch.object(runner, "command", return_value="a external"),
+        other = "b" * 64 + " service_2.demo-1"
+        with (patch.object(runner, "command", side_effect=[
+                  f"{EXTERNAL}\n{other}", f"{other}\n{EXTERNAL}", f"{EXTERNAL}\n{other}", f"{other}\n{EXTERNAL}"
+              ]),
               patch.object(runner, "wddm_snapshot", side_effect=[
                   IDLE, dict(IDLE, memory_used_mib=1250), IDLE, dict(IDLE, utilization_percent=15)
               ])):
@@ -447,12 +452,66 @@ class RestartTests(unittest.TestCase):
             self.assertEqual(result["status"], "passed", result)
             self.assertIn("idle_baseline", result["pins"])
             self.assertTrue(all(row["snapshots_match"] for row in result["runs"]))
+            self.assertTrue(result["runs"][1]["restart_snapshots_match"])
             self.assertEqual(result["runs"][0]["gpu_after"]["memory_used_mib"], 1250)
-        with (patch.object(runner, "command", return_value="a external"),
+        with (patch.object(runner, "command", return_value=EXTERNAL),
               patch.object(runner, "wddm_snapshot", side_effect=[IDLE, dict(IDLE, memory_used_mib=2000)])):
             row, = self.chain(desktop=True)["runs"]
             self.assertFalse(row["resources_returned"])
             self.assertEqual(row["status"], "failed")
+
+    def test_docker_identity_must_be_valid_and_unique_before_launch(self):
+        for listing in ("N/A N/A", "a external", "a" * 64 + " /invalid", "a" * 64 + " bad/name",
+                        "a" * 64 + " name extra", f"{EXTERNAL}\n{REPLACEMENT}",
+                        f"{EXTERNAL}\n{'a' * 64} other"):
+            with (self.subTest(listing=listing), patch.object(runner, "command", return_value=listing),
+                  patch.object(runner, "wddm_snapshot", return_value=IDLE),
+                  patch.object(runner, "launch") as launch):
+                result = self.chain(desktop=True)
+                launch.assert_not_called()
+                self.assertEqual(result["operational"], "failed")
+                self.assertFalse(result.get("restart_confirmed"))
+                row, = result["runs"]
+                self.assertEqual(row["error"], "ValueError")
+
+    def test_identity_change_blocks_second_launch_and_preserves_first(self):
+        for listing in (REPLACEMENT, EXTERNAL.replace("external", "renamed"), "", "N/A N/A"):
+            with (self.subTest(listing=listing),
+                  patch.object(runner, "command", side_effect=[EXTERNAL, EXTERNAL, listing, listing]),
+                  patch.object(runner, "wddm_snapshot", return_value=IDLE),
+                  patch.object(runner, "launch", wraps=runner.launch) as launch):
+                result = self.chain(desktop=True)
+                self.assertEqual(launch.call_count, 1)
+                self.assertFalse(result.get("restart_confirmed"))
+                self.assertEqual(result["operational"], "failed")
+                first, blocked = result["runs"]
+                self.assertEqual(first["status"], "passed")
+                self.assertEqual(blocked["status"], "failed")
+                self.assertNotIn("pid", blocked)
+                if listing != "N/A N/A":
+                    self.assertFalse(blocked["restart_snapshots_match"])
+                job = self.root / "jobs" / first["run_id"]
+                self.assertEqual((job / "resume").read_text(), "checkpoint")
+                self.assertEqual((job / "page").read_text(), "saved")
+                report, = (job / "logs/app/runs").glob("*.json")
+                self.assertEqual(runner.read(report)["run_id"], first["report_id"])
+                run = self.root / "batch-restart" / first["run_id"]
+                self.assertEqual(runner.read(run / "result.json"), first)
+
+    def test_gpu_change_between_batches_blocks_unpinned_restart(self):
+        uuid = IDLE["gpu_uuid"]
+        for changed in (uuid.replace("GPU-1", "GPU-2") + ", 5, 1200", f"{uuid}, 5, 1585"):
+            with self.subTest(changed=changed):
+                snapshots = []
+                for metrics in [f"{uuid}, 5, 1200"] * 2 + [changed] * 2:
+                    with patch.object(runner, "command", side_effect=["", "", metrics]):
+                        snapshots.append(runner.resources())
+                result = self.chain(snapshots=snapshots)
+                first, blocked = result["runs"]
+                self.assertEqual(first["status"], "passed")
+                self.assertFalse(blocked["restart_snapshots_match"])
+                self.assertNotIn("pid", blocked)
+                self.assertEqual(result["operational"], "failed")
 
     def test_unavailable_post_probe_cannot_confirm_return(self):
         for mode, status in (("normal", "failed"), ("cancel", "cancelled")):
@@ -464,8 +523,8 @@ class RestartTests(unittest.TestCase):
 
     def test_read_only_probes(self):
         uuid = IDLE["gpu_uuid"]
-        for containers, gpu, free in (("a external", "", True), ("a gemma-local-server", "", False),
-                                      ("b comic-translate-router-test", "", False), ("", "123", False)):
+        for containers, gpu, free in ((EXTERNAL, "", True), ("a" * 64 + " gemma-local-server", "", False),
+                                      ("b" * 64 + " comic-translate-router-test", "", False), ("", "123", False)):
             with patch.object(runner, "command", side_effect=[containers, gpu, f"{uuid}, 5, 1200"]) as probe:
                 self.assertEqual(runner.resources()["free"], free)
                 self.assertEqual(probe.call_args_list[0].args[:2], ("docker", "ps"))

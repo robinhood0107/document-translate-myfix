@@ -171,10 +171,13 @@ def resources(baseline=None):
     # Compare complete running container identities. Refuse even an apparently
     # idle managed server before invoking application shutdown on this machine.
     containers = command("docker", "ps", "--no-trunc", "--format", "{{.ID}} {{.Names}}")
-    names = []
+    ids, names = set(), set()
     for row in containers.splitlines():
-        _, name = row.split()
-        names.append(name.casefold())
+        match = re.fullmatch(r"([0-9a-f]{64}) ([A-Za-z0-9][A-Za-z0-9_.-]+)", row)
+        if not match or match[1] in ids or match[2].casefold() in names:
+            raise ValueError("invalid or duplicate Docker identity")
+        ids.add(match[1])
+        names.add(match[2].casefold())
     managed = {"gemma-local-server", "hunyuanocr-local-server", "mangalmm-local-server",
                "paddleocr-llamacpp", "paddleocr-spotting-llamacpp",
                "comic-translate-gemma-cache-warm", "comic-translate-gemma-cache-warm-size"}
@@ -361,7 +364,7 @@ def check_output(audit, job, manifest, record):
     return verdict["quality"]
 
 
-def attempt(args, run, job, manifest, record, audit):
+def attempt(args, run, job, manifest, record, audit, *, previous=None):
     write(run / "input.json", manifest)
     baseline = idle_baseline(args)
 
@@ -370,12 +373,16 @@ def attempt(args, run, job, manifest, record, audit):
         snapshot = resources(baseline)
         if "gpu_metrics" in snapshot:
             metrics = record[f"gpu_{phase}"] = snapshot.pop("gpu_metrics")
-            if (phase == "after" and
-                    metrics["memory_used_mib"] > record["gpu_before"]["memory_used_mib"] + MAX_GROWTH_MIB):
+            reference = record["gpu_before"] if phase == "after" else previous and previous["gpu_after"]
+            if reference and metrics["memory_used_mib"] > reference["memory_used_mib"] + MAX_GROWTH_MIB:
                 snapshot["free"] = False
         return snapshot
 
     record["before"] = observe("before")
+    if previous is not None:
+        record["restart_snapshots_match"] = previous["after"] == record["before"]
+        if not record["restart_snapshots_match"]:
+            raise ValueError("resource ownership changed between batches")
     if not record["before"]["free"]:
         raise ValueError("resources in use")
     argv = [sys.executable, "-B", "-I", str(Path(__file__).with_name("observe_batch_exit.py")),
@@ -439,7 +446,8 @@ def supervise(args, root, audit):
                 hashes = [page["source_sha256"] for page in staged["pages"]]
                 if summary.setdefault("source_sha256", hashes) != hashes:
                     raise ValueError("input changed between jobs")
-                status = attempt(args, run, job, staged, record, audit)
+                status = attempt(args, run, job, staged, record, audit,
+                                 previous=results[0] if len(results) == 2 else None)
                 if len(results) == 2 and record.get("report_id") == results[0]["report_id"]:
                     raise ValueError("reused app report")
                 if pins(args) != summary["pins"]:
