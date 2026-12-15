@@ -59,6 +59,7 @@ from modules.utils.local_llama_router.coordinator import (
     RouterReleaseError,
     RouterSetupError,
     RouterState,
+    RouterStateError,
 )
 from modules.utils.textblock import TextBlock
 from pipeline.cache_manager import CacheManager
@@ -2790,6 +2791,138 @@ class RouterStopBoundaryTests(unittest.TestCase):
         samples = _SequenceSampler([_gpu_snapshot(100, set()), _gpu_snapshot(200, {31})])
         self.gpu.side_effect = lambda _contract: samples()
         coordinator.load(self.spec, self.spec.ocr_model.alias, service="ocr")
+
+    def test_verified_port_stop_loss_cannot_release_the_lease_to_a_new_target(self) -> None:
+        replacement = replace(self.running, container_id="2" * 64, started_at="new-start", pid=101)
+        absent = replace(self.exited, exists=False, container_id="", labels={})
+
+        def docker(command, **kwargs):
+            if command[1] == "ps":
+                return SimpleNamespace(returncode=0, stdout=self.current.container_id)
+            result = self._docker(command, **kwargs)
+            if case != "stopped":
+                self.current = absent
+            return result
+
+        def compose(*_args, **_kwargs):
+            self.current = replacement
+
+        def inspect(ref):
+            if self.stops and case == "inspect error" and not post_stop_reads:
+                post_stop_reads.append(ref)
+                raise RouterAdapterError("stop inspection failed")
+            if self.stops:
+                post_stop_reads.append(ref)
+            return self.current
+
+        self.docker.side_effect = docker
+        self.occupants.side_effect = lambda _port: (self.current,) if self.current.running else ()
+        for strict in ("", "1"):
+            for case in ("missing", "inspect error", "stopped"):
+                with self.subTest(strict=strict, case=case):
+                    self.stops.clear()
+                    post_stop_reads = []
+                    coordinator = self._new_coordinator(_gpu_snapshot(100, {7}))
+                    self.current = self.running
+                    self.adapter._run_compose.side_effect = compose
+                    with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: strict}), mock.patch.object(
+                        self.adapter, "_inspect_container", side_effect=inspect,
+                    ), mock.patch.object(
+                        self.adapter, "_request_json", side_effect=RouterAdapterError("unexpected POST"),
+                    ) as post:
+                        if case == "stopped":
+                            coordinator.prepare(self.spec, service="ocr")
+                            self.assertEqual(coordinator.snapshot().state, RouterState.CONTAINER_READY)
+                            self.assertIsNone(coordinator._fallback_arbiter.snapshot().active_model)
+                            self.assertEqual(self.adapter._stop_target, replacement)
+                            self.adapter._run_compose.assert_called_once()
+                        else:
+                            with self.assertRaises(RouterStateError) as raised:
+                                coordinator.prepare(self.spec, service="ocr")
+                            first = coordinator.snapshot()
+                            with self.assertRaises(RuntimeLeaseConflictError):
+                                coordinator.load(self.spec, self.spec.gemma_model.alias, service="gemma")
+                            self.assertIsInstance(raised.exception, RouterReleaseError)
+                            self.assertIn(str(raised.exception.__cause__), first.failure)
+                            self.assertIsNone(first.release_evidence)
+                            self.assertEqual(self.adapter._stop_target, self.running)
+                            self.adapter._run_compose.assert_not_called()
+                            if case == "missing":
+                                self.assertEqual(post_stop_reads[:2], [self.running.container_id, self.running.name])
+                            self.current = replacement
+                            with self.assertRaises(RouterReleaseError):
+                                coordinator.stop(service="ocr")
+                            self.assertEqual(coordinator.snapshot().failure, first.failure)
+                            self._assert_release_blocks_load(coordinator)
+                        post.assert_not_called()
+                        self.assertEqual(self.stops, [self.running.container_id])
+
+    def test_last_load_pid_response_cannot_authorize_inference_on_a_changed_target(self) -> None:
+        targets = {
+            **self._changed_targets(),
+            "name rebound": self.running,
+            "inspect error": self.running,
+            "unchanged": self.running,
+        }
+        alias = self.spec.ocr_model.alias
+        for strict in ("", "1"):
+            for case, target in targets.items():
+                with self.subTest(strict=strict, case=case):
+                    self.stops.clear()
+                    coordinator = self._prepare()
+                    self.adapter.model_snapshot.return_value = RouterModelSnapshot((alias,), 1, True, (), {}, {})
+                    self.gpu.side_effect = [_gpu_snapshot(100, set()), _gpu_snapshot(200, {31})]
+                    sampled = False
+                    failed_lookup = False
+
+                    def inspect(ref):
+                        nonlocal failed_lookup
+                        if sampled and case == "inspect error" and not failed_lookup:
+                            failed_lookup = True
+                            raise RouterAdapterError("final inspection failed")
+                        if sampled and case == "name rebound" and ref == self.running.name:
+                            return replace(self.running, container_id="2" * 64)
+                        return self.current
+
+                    def docker(command, **kwargs):
+                        nonlocal sampled
+                        if command[1] == "top":
+                            return SimpleNamespace(returncode=0, stdout="PID")
+                        if command[1] == "exec":
+                            self.assertEqual(command[2:], [self.running.container_id, "ps", "-eo", "pid"])
+                            sampled = True
+                            self.current = target
+                            return SimpleNamespace(returncode=0, stdout="PID\n31")
+                        return self._docker(command, **kwargs)
+
+                    with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: strict}), mock.patch.object(
+                        self.adapter, "_inspect_container", side_effect=inspect,
+                    ), mock.patch.object(self.adapter, "_request_json") as post, mock.patch(
+                        "modules.utils.local_llama_router.adapter.run_docker_command", side_effect=docker,
+                    ):
+                        try:
+                            coordinator.load(self.spec, alias, service="ocr")
+                        except RouterReleaseError:
+                            if case == "unchanged":
+                                raise
+                        self.assertTrue(sampled)
+                        current = coordinator.snapshot()
+                        if case == "unchanged":
+                            self.assertEqual(current.state, RouterState.OCR_LOADED)
+                            with coordinator.inference_lease(pair=self.spec.pair, model_alias=alias) as granted:
+                                self.assertEqual(granted, alias)
+                        else:
+                            with self.assertRaises(RouterStateError):
+                                with coordinator.inference_lease(pair=self.spec.pair, model_alias=alias):
+                                    self.fail(f"inference admitted in {current.state.value}")
+                            self.assertFalse(current.accepting_requests)
+                            self.assertIsNone(current.loaded_model)
+                            self.assertEqual(current.model_generation, 0)
+                            self.assertTrue(current.failure)
+                            self._assert_release_blocks_load(coordinator)
+                        post.assert_called_once()
+                        self.assertEqual(post.call_args.args, ("POST", f"{self.spec.pair.router_base_url}/models/load"))
+                        self.assertEqual(self.stops, [])
 
     def test_acquired_startup_loss_before_readiness_retains_lease_and_cause(self) -> None:
         def start(command, **kwargs):
