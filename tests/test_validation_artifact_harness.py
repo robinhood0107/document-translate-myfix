@@ -87,6 +87,35 @@ class ValidationArtifactHarnessTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["process_rss_bytes"]["status"], "not_enabled")
         self.assertEqual(report["metrics"]["process_rss_bytes"]["reason_code"], "collection_not_enabled")
 
+    def test_verify_cli_reports_status_without_private_details(self) -> None:
+        run = self.create_run()
+        run.complete()
+        args = ["verify", "--run-root", str(run.run_root)]
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as error:
+            self.assertEqual(harness.main(args), 0)
+        self.assertEqual(output.getvalue(), "Validation artifact manifest verification passed.\n")
+        self.assertEqual(error.getvalue(), "")
+
+        (run.artifact_root / "fixture-private-title.txt").write_text("test", encoding="utf-8")
+        private_errors = run.verify()
+        self.assertIn("Unexpected archived entry: artifacts/fixture-private-title.txt", private_errors)
+        with redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()) as error:
+            self.assertEqual(harness.main(args), 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(
+            error.getvalue(),
+            f"[VALIDATION-ARCHIVE] Manifest verification failed. Check failures: {len(private_errors)}.\n",
+        )
+
+        with (
+            mock.patch.object(harness, "verify_run", side_effect=OSError(str(run.run_root))),
+            redirect_stdout(StringIO()) as output,
+            redirect_stderr(StringIO()) as error,
+        ):
+            self.assertEqual(harness.main(args), 2)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(error.getvalue(), "[VALIDATION-ARCHIVE] Verification could not finish.\n")
+
     def test_public_finalizers_record_metrics_and_keep_terminal_status_separate(self) -> None:
         measured = {
             "source_units": {

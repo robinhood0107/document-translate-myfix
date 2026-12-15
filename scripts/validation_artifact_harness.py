@@ -930,10 +930,14 @@ def _run_command(args: argparse.Namespace) -> int:
 
 
 def _verify_command(args: argparse.Namespace) -> int:
-    errors = verify_run(Path(args.run_root))
+    try:
+        errors = verify_run(Path(args.run_root))
+    except Exception:
+        # 검사기의 예외 메시지나 traceback에도 비공개 경로가 섞일 수 있다.
+        print("[VALIDATION-ARCHIVE] Verification could not finish.", file=sys.stderr)
+        return 2
     if errors:
-        for error in errors:
-            print(f"[VALIDATION-ARCHIVE] {error}", file=sys.stderr)
+        print(f"[VALIDATION-ARCHIVE] Manifest verification failed. Check failures: {len(errors)}.", file=sys.stderr)
         return 1
     print("Validation artifact manifest verification passed.")
     return 0
