@@ -233,11 +233,14 @@ def attempt(args, run, job, manifest, record, audit):
             str(args.driver), str(run), str(args.settings_manifest), str(args.timeout)]
     launch(argv, run, args.timeout + args.grace, record)
     record["after"] = resources()
-    record["resources_returned"] = record["before"] == record["after"]
+    record["snapshots_match"] = record["before"] == record["after"]
+    record["resources_returned"] = (
+        type(record.get("exit_code")) is int and not record.get("timed_out")
+        and record.get("tree_empty") is True and record["snapshots_match"]
+    )
     record["observed_ns"] = time.time_ns()
     natural = (run / "events.jsonl").exists() and check_events(run, record, manifest["expected_pages"])
-    record["natural_exit"] = (natural and record.get("exit_code") == 0
-                              and record["tree_empty"] and record["resources_returned"])
+    record["natural_exit"] = natural and record.get("exit_code") == 0 and record["resources_returned"]
     if record.get("terminal") == "cancelled":
         return "cancelled"
     if record.get("timed_out"):

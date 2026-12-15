@@ -75,12 +75,12 @@ class Window:
                     processing_status='completed',
                     output_summary=dict(input_count=1, output_count=1, fallbacks=[], missing=[]))
             (folder / ('run_demo_' + rid + '.json')).write_text(json.dumps(report))
-        return dict(terminal_status='cancelled' if mode == 'cancel' else 'completed',
+        return dict(terminal_status='cancelled' if mode.startswith('cancel') else 'completed',
                     report_status='failed' if mode == 'report_failed' else 'completed',
                     cleanup_status='completed')
 
     def shutdown(self):
-        if mode == 'hang':
+        if mode in ('hang', 'cancel_hang'):
             time.sleep(2)
         if mode == 'orphan':
             code = '''
@@ -118,7 +118,7 @@ def _main(args):
     window.shutdown()
     if mode == 'forced':
         os._exit(0)
-    return int(mode in ('code1', 'cancel'))
+    return int(mode == 'code1' or mode.startswith('cancel'))
 """
 
 def synthetic_audit(mode, roster, reports, sha, root, *, run_id):
@@ -155,10 +155,11 @@ class RestartTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = self.root = Path(temp.name)
+        hangs = mode in ("hang", "cancel_hang")
         args = argparse.Namespace(
             candidate_sha="a" * 40, driver=root / "driver.py",
             input_manifest=root / "manifest.json", settings_manifest=root / "settings",
-            timeout=1 if mode == "hang" else 5, grace=0 if mode == "hang" else 1,
+            timeout=1 if hangs else 5, grace=0 if hangs else 1,
         )
         args.driver.write_text(DRIVER, encoding="utf-8")
         args.settings_manifest.write_text(mode, encoding="utf-8")
@@ -197,6 +198,8 @@ class RestartTests(unittest.TestCase):
         self.assertLessEqual(first["observed_ns"], second["launched_ns"])
         for row in result["runs"]:
             self.assertTrue(row["started"] and row["tree_empty"])
+            self.assertTrue(row["snapshots_match"])
+            self.assertTrue(row["resources_returned"])
             self.assertEqual(row["saved"], 1)
             self.assertEqual(row["exit_code"], 0)
             self.assertEqual(row["quality"], "passed")
@@ -217,20 +220,46 @@ class RestartTests(unittest.TestCase):
                 result = self.chain(mode)
                 self.assertEqual(result["status"], expected)
                 row, = result["runs"]
+                self.assertNotEqual(row["exit_code"], 0)
+                self.assertTrue(row["tree_empty"])
+                self.assertTrue(row["snapshots_match"])
+                self.assertTrue(row["resources_returned"])
+                self.assertFalse(row["natural_exit"])
                 job = self.root / "jobs" / row["run_id"]
                 self.assertEqual((job / "resume").read_text(), "checkpoint")
                 self.assertEqual((job / "page").read_text(), "saved")
 
     def test_hang_after_save_is_not_success(self):
-        result = self.chain("hang")
-        row, = result["runs"]
-        self.assertEqual(row["saved"], 1)
-        self.assertEqual(row["terminal"], "completed")
-        self.assertEqual(result["status"], "timed_out")
-        self.assertNotIn("exit_code", row)
-        self.assertFalse(row["tree_empty"])
-        # The synthetic child ends by itself. Wait before removing its fixture.
-        time.sleep(2)
+        for mode, terminal, status in (("hang", "completed", "timed_out"),
+                                       ("cancel_hang", "cancelled", "cancelled")):
+            with self.subTest(mode=mode):
+                result = self.chain(mode)
+                # Let the synthetic child exit itself before removing its fixture.
+                self.addCleanup(time.sleep, 2)
+                row, = result["runs"]
+                self.assertEqual(row["saved"], 1)
+                self.assertEqual(row["terminal"], terminal)
+                self.assertEqual(result["status"], status)
+                self.assertTrue(row["timed_out"])
+                self.assertNotIn("exit_code", row)
+                self.assertFalse(row["tree_empty"])
+                self.assertTrue(row["snapshots_match"])
+                self.assertFalse(row["resources_returned"])
+                self.assertFalse(row["natural_exit"])
+                job = self.root / "jobs" / row["run_id"]
+                self.assertEqual((job / "resume").read_text(), "checkpoint")
+                self.assertEqual((job / "page").read_text(), "saved")
+
+    def test_resource_return_requires_complete_exit_evidence(self):
+        for evidence in (dict(tree_empty=True), dict(exit_code=0),
+                         dict(exit_code=0, tree_empty=True, timed_out=True)):
+            with self.subTest(evidence=evidence), patch.object(
+                runner, "launch", side_effect=lambda argv, run, timeout, record: record.update(evidence)
+            ):
+                row, = self.chain()["runs"]
+                self.assertTrue(row["snapshots_match"])
+                self.assertFalse(row["resources_returned"])
+                self.assertEqual(row["status"], "timed_out" if evidence.get("timed_out") else "failed")
 
     def test_descendant_outlives_app(self):
         row, = self.chain("orphan")["runs"]
@@ -245,6 +274,8 @@ class RestartTests(unittest.TestCase):
         self.assertEqual((job / "ready").read_text(), (job / "ended").read_text())
         self.assertEqual(row["exit_code"], 0)
         self.assertFalse(row["tree_empty"])
+        self.assertTrue(row["snapshots_match"])
+        self.assertFalse(row["resources_returned"])
         self.assertEqual(row["status"], "failed")
 
     def test_failed_second_run_or_replayed_verdict(self):
@@ -305,6 +336,9 @@ class RestartTests(unittest.TestCase):
         self.assertNotIn("pid", row)
         row, = self.chain(snapshots=[{"free": True, "containers": ["external"]},
                                      {"free": True, "containers": []}])["runs"]
+        self.assertEqual(row["exit_code"], 0)
+        self.assertTrue(row["tree_empty"])
+        self.assertFalse(row["snapshots_match"])
         self.assertFalse(row["resources_returned"])
         self.assertEqual(row["status"], "failed")
 
