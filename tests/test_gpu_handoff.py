@@ -185,6 +185,27 @@ class GPUHandoffTests(unittest.TestCase):
         self.assertEqual(report["before_processes"], sorted(baseline_ids))
         self.assertEqual(report["after_processes"], sorted(baseline_ids))
 
+    def test_hidden_worker_pid_collision_does_not_explain_host_process_churn(self) -> None:
+        # A Docker VM worker and an unrelated host process can share PID 31.
+        for case, baseline, before, after, expected in (
+            ("stable collision", {7, 31}, {7, 31}, {7, 31}, True),
+            ("host pid appeared and vanished", {7}, {7, 31}, {7}, False),
+            ("baseline host pid vanished", {7, 31}, {7, 31}, {7}, False),
+        ):
+            with self.subTest(case=case):
+                report = wait_for_router_container_stop_release(
+                    _router_snapshot(used_mb=1200, process_ids=before),
+                    container_baseline=_router_snapshot(used_mb=100, process_ids=baseline),
+                    owned_router_process_ids=frozenset({31}),
+                    owned_router_host_process_ids=frozenset(),
+                    terminal_worker_evidence=frozenset({31}),
+                    container_stop_verified=True,
+                    allow_hidden_worker_empty_delta=True,
+                    timeout_sec=0,
+                    sampler=lambda: _router_snapshot(used_mb=100, process_ids=after),
+                )
+                self.assertEqual(report["observed"], expected)
+
     def test_router_stop_attributes_only_a_native_host_visible_worker(self) -> None:
         baseline_ids = set(range(1, 23))
         baseline = _router_snapshot(used_mb=2206.5, process_ids=baseline_ids)

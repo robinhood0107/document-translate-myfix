@@ -2516,6 +2516,192 @@ class LocalLlamaRouterManagerBoundaryTests(unittest.TestCase):
         coordinator.load.assert_called_once()
 
 
+class RouterStopBoundaryTests(unittest.TestCase):
+    """Exercise real ownership, terminal capture and release across mocked I/O."""
+
+    def setUp(self) -> None:
+        self.spec = _spec()
+        self.adapter = DockerRouterCommandAdapter(request_session=mock.Mock())
+        self.contract, self.exited, self.running = LocalLlamaRouterContractTests._stopped_reuse_fixture(
+            self.adapter, self.spec,
+        )
+        self.current = self.running
+        self.stops = []
+        self.enterContext(mock.patch(
+            "modules.utils.local_llama_router.adapter.run_docker_command", side_effect=self._docker,
+        ))
+        self.enterContext(mock.patch.object(
+            self.adapter, "_inspect_container", side_effect=lambda _ref: self.current,
+        ))
+        self.occupants = self.enterContext(mock.patch.object(
+            self.adapter, "_containers_publishing_port", return_value=(),
+        ))
+        self.enterContext(mock.patch.object(self.adapter, "_assert_host_port_available"))
+
+    def _docker(self, command, **_kwargs):
+        if command[1] == "stop":
+            self.stops.append(command[-1])
+            self.current = replace(self.current, running=False, status="exited", pid=None, ports={})
+        else:
+            self.assertEqual(command[1], "ps")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    def test_port_cleanup_requires_consistent_name_and_fingerprint(self) -> None:
+        labels = dict(self.running.labels)
+        del labels[ROUTER_FINGERPRINT_LABEL]
+        for case, occupant in (
+            ("missing fingerprint", replace(self.running, labels=labels)),
+            ("wrong name", replace(self.running, name="foreign")),
+            ("both", replace(self.running, name="foreign", labels=labels)),
+            ("invalid fingerprint", replace(self.running, labels={**labels, ROUTER_FINGERPRINT_LABEL: "?"})),
+        ):
+            for strict in (True, False):
+                with self.subTest(case=case, strict=strict):
+                    self.current = occupant
+                    self.occupants.return_value = (occupant,)
+                    self.stops.clear()
+                    rejected = False
+                    try:
+                        released = self.adapter.stop_owned_pair_ports(
+                            self.spec.pair, reject_foreign=strict, require_ports_free=False,
+                        )
+                    except RouterAdapterOwnershipError:
+                        rejected = True
+                    self.assertEqual(self.stops, [])
+                    self.assertEqual(rejected, strict)
+                    if not rejected:
+                        self.assertEqual(released, ())
+
+    def test_port_cleanup_rechecks_lifetime_after_discovery(self) -> None:
+        self.occupants.return_value = (self.running,)
+        self.current = replace(self.running, started_at="another-start", pid=101)
+        try:
+            self.adapter.stop_owned_pair_ports(self.spec.pair)
+        except RouterAdapterOwnershipError:
+            pass
+        self.assertEqual(self.stops, [])
+
+    def test_port_cleanup_stops_previous_valid_fingerprint_once_and_skips_exited(self) -> None:
+        previous = _contract(replace(
+            self.spec, ocr_model=replace(self.spec.ocr_model, source_fingerprint="older"),
+        ))
+        self.assertNotEqual(previous.fingerprint, self.contract.fingerprint)
+        self.current = replace(self.running, labels=previous.ownership_labels)
+        self.occupants.return_value = (self.current,)
+        self.assertEqual(self.adapter.stop_owned_pair_ports(self.spec.pair), (self.running.name,))
+        self.occupants.return_value = (self.current,)
+        self.assertEqual(self.adapter.stop_owned_pair_ports(self.spec.pair), ())
+        self.assertEqual(self.stops, [self.running.container_id])
+
+    def test_cancel_before_port_stop_preserves_owner(self) -> None:
+        self.occupants.return_value = (self.running,)
+        with self.assertRaises(OperationCancelledError):
+            self.adapter.stop_owned_pair_ports(self.spec.pair, cancel_checker=lambda: True)
+        self.assertEqual(self.stops, [])
+
+    def _prepare(self, *after):
+        def compose_up(*_args, **_kwargs):
+            self.current = self.running
+
+        self.current = replace(self.exited, exists=False, container_id="")
+        self.enterContext(mock.patch.object(self.adapter, "build_contract", return_value=self.contract))
+        self.enterContext(mock.patch.object(self.adapter, "_run_compose", side_effect=compose_up))
+        self.enterContext(mock.patch.object(self.adapter, "_wait_for_health"))
+        self.enterContext(mock.patch.object(
+            self.adapter, "model_snapshot", return_value=RouterModelSnapshot((), 0, True, (), {}, {}),
+        ))
+        self.enterContext(mock.patch.dict(os.environ, {
+            "WSL_INTEROP": "synthetic", GPU_RELEASE_ENFORCEMENT_ENV: "1",
+        }))
+        self.pids = self.enterContext(mock.patch.object(
+            self.adapter, "_container_process_ids", return_value=frozenset({1}),
+        ))
+        self.gpu = self.enterContext(mock.patch.object(
+            self.adapter, "gpu_snapshot", return_value=_gpu_snapshot(200, set(), router_worker_ids=set()),
+        ))
+        coordinator = LocalLlamaRouterCoordinator(
+            adapter=self.adapter, router_release_timeout_sec=0,
+            gpu_sampler=_SequenceSampler([_gpu_snapshot(100, {7}), _gpu_snapshot(200, {7}), *after]),
+        )
+        coordinator.prepare(self.spec, service="ocr")
+        return coordinator
+
+    def test_compose_target_cannot_be_replaced_by_another_lifetime(self) -> None:
+        self._prepare()
+        for changes in ({"started_at": "new-start"}, {"pid": 101}, {"started_at": "new-start", "pid": 101}):
+            with self.subTest(changes=changes):
+                self.current = replace(self.running, **changes)
+                self.stops.clear()
+                try:
+                    self.adapter.stop_pair(self.contract)
+                except RouterAdapterOwnershipError:
+                    pass
+                self.assertEqual(self.stops, [])
+
+    def test_vm_worker_pid_is_never_proof_of_windows_host_ownership(self) -> None:
+        self._prepare()
+        self.pids.return_value = frozenset({31})
+        self.gpu.return_value = _gpu_snapshot(200, {31})
+        for platform, interop in (("nt", ""), ("posix", "synthetic")):
+            with self.subTest(platform=platform), mock.patch(
+                "modules.utils.local_llama_router.adapter.os.name", platform,
+            ), mock.patch.dict(os.environ, {"WSL_INTEROP": interop}):
+                evidence = self.adapter.terminal_gpu_evidence(self.contract)
+                self.assertTrue(evidence.pid_namespace_hidden)
+                self.assertEqual(evidence.internal_process_ids, frozenset({31}))
+                self.assertEqual(evidence.host_process_ids, frozenset())
+
+    def test_failed_pid_query_cannot_turn_visible_driver_into_verified_idle_stop(self) -> None:
+        coordinator = self._prepare(_gpu_snapshot(100, {7}))
+        self.pids.return_value = None
+        self.gpu.return_value = _gpu_snapshot(200, {31})
+        with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: ""}):
+            result = coordinator.finish(service="ocr", stop_container=True)
+        self.assertEqual(self.stops, [self.running.container_id])
+        self.assertFalse(result.verified)
+
+    def test_strict_failed_pid_query_retains_release_failure(self) -> None:
+        coordinator = self._prepare(_gpu_snapshot(100, {7}))
+        self.pids.return_value = None
+        self.gpu.return_value = _gpu_snapshot(200, {31})
+        with self.assertRaises(RouterReleaseError):
+            coordinator.finish(service="ocr", stop_container=True)
+        self.assertEqual(self.stops, [self.running.container_id])
+        self.assertEqual(coordinator.snapshot().state, RouterState.RELEASE_FAILED)
+
+    def test_confirmed_empty_worker_set_allows_terminal_cleanup_despite_cancel(self) -> None:
+        coordinator = self._prepare(_gpu_snapshot(100, {7}))
+        result = coordinator.finish(service="ocr", stop_container=True, cancel_checker=lambda: True)
+        self.assertTrue(result.verified)
+        self.assertEqual(self.stops, [self.running.container_id])
+        self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+
+    def test_strict_workerless_retry_accepts_baseline_only_for_original_stop(self) -> None:
+        coordinator = self._prepare(_gpu_snapshot(200, {7}), _gpu_snapshot(100, {7}))
+        with self.assertRaisesRegex(RouterReleaseError, "timeout"):
+            coordinator.finish(service="ocr", stop_container=True)
+        self.assertEqual(coordinator.snapshot().state, RouterState.RELEASE_FAILED)
+        self.assertEqual(self.stops, [self.running.container_id])
+        try:
+            result = coordinator.finish(service="ocr", stop_container=True)
+        except RouterReleaseError as exc:
+            self.fail(f"Same-lifetime retry rejected the restored GPU baseline: {exc}")
+        self.assertTrue(result.verified)
+        self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+        self.gpu.assert_called_once()
+        self.assertEqual(self.stops, [self.running.container_id])
+
+    def test_workerless_retry_rejects_restart_even_after_baseline_returns(self) -> None:
+        coordinator = self._prepare(_gpu_snapshot(200, {7}), _gpu_snapshot(100, {7}))
+        with self.assertRaisesRegex(RouterReleaseError, "timeout"):
+            coordinator.finish(service="ocr", stop_container=True)
+        self.current = replace(self.running, started_at="another-start", pid=101)
+        with self.assertRaises(RouterReleaseError):
+            coordinator.finish(service="ocr", stop_container=True)
+        self.assertEqual(self.stops, [self.running.container_id])
+        self.assertEqual(coordinator.snapshot().state, RouterState.RELEASE_FAILED)
+
+
 class RouterTerminalLifecycleEvidenceTests(unittest.TestCase):
     def setUp(self) -> None:
         self.spec = _spec()
