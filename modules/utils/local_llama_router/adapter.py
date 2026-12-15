@@ -1245,11 +1245,18 @@ class DockerRouterCommandAdapter:
         }
         workers: list[dict[str, Any]] = []
         for raw_line in (listing.stdout or "").splitlines():
-            parts = raw_line.strip().split(maxsplit=1)
-            if len(parts) != 2 or not parts[0].isdigit():
+            if not raw_line.strip():
                 continue
+            parts = raw_line.strip().split(maxsplit=1)
+            if len(parts) != 2 or not parts[0].isdecimal() or int(parts[0]) <= 0:
+                return {
+                    "query_available": False,
+                    "rows": [],
+                    "source": "owned-router-container-proc",
+                    "reason": "router-worker-process-list-invalid",
+                }
             pid = int(parts[0])
-            if pid <= 1:
+            if pid == 1:
                 continue
             command = parts[1]
             try:

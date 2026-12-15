@@ -107,7 +107,7 @@ class _TerminalStopAttempt:
     verified_zero_model_idle_stop: bool = False
 
     def process_proof_failed(self, vram: dict[str, Any]) -> bool:
-        # No target after a failed Compose startup has no GPU ownership to transfer.
+        # A failed Compose startup may have created no target at all.
         return self.capture_failed or bool(
             self.gpu and (not self.gpu.process_evidence_available or vram.get("process_set_verified") is False)
         )
@@ -957,8 +957,10 @@ class LocalLlamaRouterCoordinator:
         except Exception:
             if not stop_container:
                 raise
-            vram = {"required": True, "measurement_available": False, "process_set_verified": False,
-                    "observed": False, "status": "unavailable"}
+            vram = {
+                "required": True, "measurement_available": False, "process_set_verified": False,
+                "observed": False, "status": "unavailable",
+            }
         evidence = RouterReleaseEvidence(
             model_alias=model_alias,
             container_stopped=stop_container,
@@ -973,8 +975,9 @@ class LocalLlamaRouterCoordinator:
                 "Router 모델 unload 후 GPU 반환을 증명하지 못했습니다: "
                 f"{vram.get('status', 'unknown')}"
             )
-            if (terminal_attempt.process_proof_failed(vram) if terminal_attempt
-                    else vram.get("process_set_verified") is False):
+            if vram.get("process_set_verified") is False or (
+                terminal_attempt and terminal_attempt.process_proof_failed(vram)
+            ):
                 raise _UnprovenRouterProcesses(detail)
             if gpu_release_enforcement_enabled():
                 raise RouterReleaseError(detail)
@@ -1126,8 +1129,10 @@ class LocalLlamaRouterCoordinator:
                 sampler=self._gpu_sampler,
             )
         except Exception:
-            vram = {"required": True, "measurement_available": False, "process_set_verified": False,
-                    "observed": False, "status": "unavailable"}
+            vram = {
+                "required": True, "measurement_available": False, "process_set_verified": False,
+                "observed": False, "status": "unavailable",
+            }
         evidence = RouterReleaseEvidence(
             model_alias="",
             container_stopped=True,
@@ -1165,7 +1170,6 @@ class LocalLlamaRouterCoordinator:
             host_before = self._gpu_sampler()
         except Exception:
             host_before = None
-        capture_failed = False
         try:
             gpu = self._adapter.terminal_gpu_evidence(contract)
             capture_failed = gpu is None and self._state not in (RouterState.PREPARING, RouterState.RELEASE_FAILED)

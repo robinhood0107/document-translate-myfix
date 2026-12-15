@@ -1479,10 +1479,13 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                 coordinator = LocalLlamaRouterCoordinator(
                     adapter=adapter, gpu_sampler=lambda: _gpu_snapshot(100, set()),
                 )
-                before = (
-                    replace(original, running=False, pid=None, status="exited", started_at="previous-start")
-                    if case == "previous" else replace(released, container_id="")
-                )
+                before = replace(released, container_id="")
+                if case == "previous":
+                    # A valid older fingerprint takes the Compose recreation path.
+                    before = replace(
+                        original, running=False, pid=None, status="exited", started_at="previous-start",
+                        labels={**original.labels, ROUTER_FINGERPRINT_LABEL: "a" * 64},
+                    )
                 target = original if case != "foreign" else replace(original, labels={})
                 if case == "replacement":
                     # 처음 확인한 ID는 사라졌고 이름은 다른 객체가 가져갔다.
@@ -2671,6 +2674,19 @@ class RouterStopBoundaryTests(unittest.TestCase):
                 self.assertFalse(evidence.process_evidence_available)
                 fallback.assert_not_called()
 
+    def test_empty_driver_table_requires_a_complete_worker_listing(self) -> None:
+        with mock.patch.object(self.adapter, "_container_process_ids", return_value=frozenset({1})):
+            for listing, available in (("1 router", True), ("1 router\nN/A worker", False), ("1 router\n32", False)):
+                with self.subTest(listing=listing):
+                    self.docker.side_effect = [
+                        SimpleNamespace(returncode=0, stdout="0, GPU-router-test, RTX, 12282, 200, 12082, 0, 0"),
+                        SimpleNamespace(returncode=0, stdout=""),
+                        SimpleNamespace(returncode=0, stdout=listing),
+                    ]
+                    evidence = self.adapter.terminal_gpu_evidence(self.contract)
+                    self.assertEqual(evidence.process_evidence_available, available)
+                    self.assertEqual(evidence.internal_process_ids, frozenset())
+
     def test_port_cleanup_requires_consistent_name_and_fingerprint(self) -> None:
         labels = dict(self.running.labels)
         del labels[ROUTER_FINGERPRINT_LABEL]
@@ -2829,6 +2845,7 @@ class RouterStopBoundaryTests(unittest.TestCase):
                 with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: ""}):
                     result = coordinator.finish(service="ocr", stop_container=True)
                 self.assertEqual(result.vram["status"], "timeout")
+                self.assertTrue(result.vram["process_set_verified"])
                 self.assertFalse(result.verified)
                 self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
                 self.assertIsNone(coordinator._fallback_arbiter.snapshot().active_model)
