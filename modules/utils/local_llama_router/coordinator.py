@@ -627,20 +627,23 @@ class LocalLlamaRouterCoordinator:
                 self._container_baseline = container_baseline
                 self._failure = ""
 
+        def register_acquisition() -> None:
+            # An attempted start alone does not establish a container lifetime.
+            with self._state_lock:
+                self._container_acquired = True
+
         inspection = self._adapter.prepare(
-            contract, on_start=register_start, cancel_checker=cancel_checker,
+            contract, on_start=register_start, on_acquired=register_acquisition,
+            cancel_checker=cancel_checker,
         )
         if not inspection.owned_by(contract):
             raise RouterAdapterOwnershipError("Router container ownership changed during prepare.")
-        # register_start alone only means that Compose may have been attempted.
-        # Keep acquisition across release failures, including a failed model GET.
-        with self._state_lock:
-            self._container_acquired = True
         snapshot = self._adapter.model_snapshot(spec.pair)
         if snapshot.loaded_count != 0 or not snapshot.slots_idle:
             raise RouterSetupError(
                 "Router preparation did not leave zero models and idle slots."
             )
+        self._adapter.verify_running_target(spec.pair)
         with self._state_lock:
             self._state = RouterState.CONTAINER_READY
             self._container_generation += 1
@@ -1015,16 +1018,19 @@ class LocalLlamaRouterCoordinator:
         evidence: RouterReleaseEvidence,
     ) -> None:
         # A restart during the GPU wait invalidates even an observed baseline.
-        if attempt is not None and attempt.gpu is not None:
-            try:
+        try:
+            if not evidence.container_stopped:
+                self._adapter.verify_running_target(contract.pair)
+            elif attempt is not None and attempt.gpu is not None:
                 self._adapter.verify_terminal_stop(contract, attempt.gpu, require_stopped=True)
-            except Exception:
-                with self._state_lock:
-                    self._last_release_evidence = replace(
-                        evidence, container_stopped=False,
-                        vram={**evidence.vram, "observed": False, "status": "terminal-stop-unproven"},
-                    )
-                raise
+        except Exception:
+            status = "terminal-stop-unproven" if evidence.container_stopped else "running-target-unproven"
+            with self._state_lock:
+                self._last_release_evidence = replace(
+                    evidence, container_stopped=False,
+                    vram={**evidence.vram, "observed": False, "status": status},
+                )
+            raise
         with self._state_lock:
             self._last_release_evidence = evidence
 
@@ -1187,9 +1193,8 @@ class LocalLlamaRouterCoordinator:
         except RouterAdapterOwnershipError:
             raise
         except Exception:
-            if self._state is RouterState.PREPARING:
-                # Failed startup may not yet have established a stop target.
-                # Do not retry a failed identity lookup against a new object.
+            if self._state in {RouterState.PREPARING, RouterState.RELEASE_FAILED}:
+                # Do not cache a failed identity lookup or stop a newly visible object.
                 raise
             gpu = None
             capture_failed = True
@@ -1226,22 +1231,22 @@ class LocalLlamaRouterCoordinator:
         *,
         cancel_checker: Callable[[], bool] | None,
     ) -> Iterator[None]:
-        failed_in_body = False
+        startup_error: BaseException | None = None
         with ExitStack() as locks:
             with arbiter.model_start(
                 token,
                 cancel_checker=cancel_checker,
-                stale_cleanup=lambda: self._abort_failed_start_locked(cancelled=not failed_in_body),
+                stale_cleanup=lambda: self._abort_failed_start_locked(startup_error=startup_error),
             ):
                 # Arbiter 뒤에 잠그고 실패 정리가 끝날 때까지 유지한다.
                 locks.enter_context(self._command_lock)
                 try:
                     yield
-                except BaseException:
-                    failed_in_body = True
+                except BaseException as exc:
+                    startup_error = exc
                     raise
 
-    def _abort_failed_start_locked(self, *, cancelled: bool) -> None:
+    def _abort_failed_start_locked(self, *, startup_error: BaseException | None) -> None:
         """Settle failed startup while the Arbiter still owns its lease."""
 
         with self._command_lock:
@@ -1269,9 +1274,11 @@ class LocalLlamaRouterCoordinator:
                     cancel_checker=None,
                 )
             except BaseException as exc:
-                self._mark_release_failed(exc)
                 # 본문 실패는 Arbiter가 원인으로 연결한다. 완료 직후 취소는 여기서 보존한다.
-                cause = OperationCancelledError("Router startup was cancelled.") if cancelled else exc
+                cause = startup_error if startup_error is not None else OperationCancelledError(
+                    "Router startup was cancelled."
+                )
+                self._mark_release_failed(cause)
                 failure = RouterReleaseError(f"Router failed-start cleanup failed: {exc}")
                 failure._cleanup_error = exc
                 raise failure from cause
@@ -1393,7 +1400,7 @@ class LocalLlamaRouterCoordinator:
 
     def _mark_release_failed(self, exc: BaseException) -> None:
         with self._state_lock:
-            if self._state is RouterState.RELEASE_FAILED and isinstance(exc, _LostRouterTarget):
+            if self._state is RouterState.RELEASE_FAILED:
                 # The caller receives the retry error. Keep the original failure in the snapshot.
                 return
             self._state = RouterState.RELEASE_FAILED

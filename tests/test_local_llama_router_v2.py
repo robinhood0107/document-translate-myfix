@@ -198,10 +198,12 @@ class _FakeAdapter:
         assert spec.pair == self.contract.pair
         return self.contract
 
-    def prepare(self, contract, *, on_start=None, **_kwargs):
+    def prepare(self, contract, *, on_start=None, on_acquired=None, **_kwargs):
         if on_start is not None:
             on_start()
         self.container_running = True
+        if on_acquired is not None:
+            on_acquired()
         return RouterContainerInspection(
             name=contract.pair.container_name,
             exists=True,
@@ -217,6 +219,9 @@ class _FakeAdapter:
             pid=100,
             container_id="1" * 64,
         )
+
+    def verify_running_target(self, pair):
+        assert self.container_running and pair == self.contract.pair
 
     def model_snapshot(self, _pair, **_kwargs):
         loaded = (self.loaded_model,) if self.loaded_model else ()
@@ -2823,6 +2828,22 @@ class RouterStopBoundaryTests(unittest.TestCase):
                             load.assert_not_called()
                             self.assertEqual(self.stops, [])
 
+    def test_successful_readiness_response_cannot_release_a_replaced_target(self) -> None:
+        coordinator = self._new_coordinator()
+        idle = self.adapter.model_snapshot.return_value
+
+        def second_read(_pair):
+            if self.adapter.model_snapshot.call_count == 2:
+                self.current = replace(self.running, started_at="replacement")
+            return idle
+
+        self.adapter.model_snapshot.side_effect = second_read
+        with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: ""}):
+            with self.assertRaises(RouterReleaseError):
+                coordinator.prepare(self.spec, service="ocr")
+        self.assertEqual(self.stops, [])
+        self._assert_release_blocks_load(coordinator)
+
     def _changed_targets(self):
         return {
             "missing": replace(self.exited, exists=False, container_id="", labels={}),
@@ -2835,9 +2856,14 @@ class RouterStopBoundaryTests(unittest.TestCase):
         }
 
     def test_keep_requires_original_running_target_after_last_worker_sample(self) -> None:
+        targets = {
+            **self._changed_targets(),
+            "rebound": self.running,
+            "inspect error": self.running,
+            "unchanged": self.running,
+        }
         for strict in ("", "1"):
-            for case, target in {**self._changed_targets(), "rebound": self.running,
-                                 "inspect error": self.running, "unchanged": self.running}.items():
+            for case, target in targets.items():
                 with self.subTest(strict=strict, case=case):
                     coordinator = self._prepare()
                     self._load_ocr(coordinator)
@@ -2900,8 +2926,15 @@ class RouterStopBoundaryTests(unittest.TestCase):
                     ), self.assertRaisesRegex(RouterReleaseError, "503"):
                         coordinator.stop(service="ocr")
                     first = coordinator.snapshot()
-                    for case, self.current in self._changed_targets().items():
+                    with mock.patch.object(
+                        self.adapter, "_inspect_container", side_effect=RouterAdapterError("inspect failed"),
+                    ), self.assertRaises(RouterReleaseError):
+                        coordinator.stop(service="ocr")
+                    self.assertEqual(coordinator.snapshot().failure, first.failure)
+                    self._assert_release_blocks_load(coordinator)
+                    for case, target in self._changed_targets().items():
                         with self.subTest(case=case):
+                            self.current = target
                             with self.assertRaises(RouterReleaseError):
                                 coordinator.stop(service="ocr")
                             self.assertEqual(coordinator.snapshot().failure, first.failure)

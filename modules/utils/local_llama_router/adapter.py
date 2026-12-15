@@ -80,6 +80,16 @@ class RouterContainerInspection:
     started_at: str = ""
     configured_ports: Mapping[str, Any] | None = None
 
+    def has_running_lifecycle(self) -> bool:
+        return bool(
+            self.exists
+            and _CONTAINER_ID.fullmatch(self.container_id)
+            and self.started_at
+            and self.running
+            and self.status == "running"
+            and self.pid is not None
+        )
+
     def owned_by_router(self) -> bool:
         pair = self.labels.get(ROUTER_PAIR_LABEL, "")
         return bool(
@@ -145,8 +155,11 @@ class RouterCommandAdapter(Protocol):
         contract: RouterRuntimeContract,
         *,
         on_start: Callable[[], None],
+        on_acquired: Callable[[], None] | None = None,
         cancel_checker: Callable[[], bool] | None = None,
     ) -> RouterContainerInspection: ...
+
+    def verify_running_target(self, pair: RouterPair) -> None: ...
 
     def model_snapshot(
         self,
@@ -351,6 +364,7 @@ class DockerRouterCommandAdapter:
         contract: RouterRuntimeContract,
         *,
         on_start: Callable[[], None],
+        on_acquired: Callable[[], None] | None = None,
         cancel_checker: Callable[[], bool] | None = None,
     ) -> RouterContainerInspection:
         self._stop_target = None
@@ -410,6 +424,9 @@ class DockerRouterCommandAdapter:
             )
             inspection = self._inspect_prepared_container(contract)
         self._assert_container_contract(inspection, contract)
+        # Both Compose and exact restart have pinned a lifecycle before HTTP readiness.
+        if on_acquired is not None and inspection.has_running_lifecycle():
+            on_acquired()
         self._wait_for_health(contract.pair, cancel_checker=cancel_checker)
         snapshot = self.model_snapshot(contract.pair)
         if snapshot.loaded_count != 0 or not snapshot.slots_idle:
@@ -586,7 +603,7 @@ class DockerRouterCommandAdapter:
             transitional_models=tuple(sorted(transitional)),
         )
 
-    def _verify_model_target(self, pair: RouterPair) -> None:
+    def verify_running_target(self, pair: RouterPair) -> None:
         # A successful GET can come from a replacement serving the same alias.
         target = self._stop_target
         if (
@@ -597,7 +614,7 @@ class DockerRouterCommandAdapter:
             or target.labels.get(ROUTER_FINGERPRINT_LABEL) != self._prepare_fingerprint
         ):
             raise RouterAdapterOwnershipError("Router model target was not prepared.")
-        self._verify_running_inspection(target, action="model change")
+        self._verify_running_inspection(target, action="Router transition")
 
     def load_model(
         self,
@@ -608,7 +625,7 @@ class DockerRouterCommandAdapter:
         cancel_checker: Callable[[], bool] | None = None,
     ) -> None:
         self._raise_if_cancelled(cancel_checker, "before Router model load")
-        self._verify_model_target(pair)
+        self.verify_running_target(pair)
         self._request_json(
             "POST",
             f"{pair.router_base_url}/models/load",
@@ -626,7 +643,7 @@ class DockerRouterCommandAdapter:
         cancel_checker: Callable[[], bool] | None = None,
     ) -> None:
         self._raise_if_cancelled(cancel_checker, "before Router model unload")
-        self._verify_model_target(pair)
+        self.verify_running_target(pair)
         self._request_json(
             "POST",
             f"{pair.router_base_url}/models/unload",
@@ -700,14 +717,7 @@ class DockerRouterCommandAdapter:
     def _verify_running_inspection(
         self, inspection: RouterContainerInspection, *, action: str,
     ) -> None:
-        if (
-            not inspection.exists
-            or _CONTAINER_ID.fullmatch(inspection.container_id) is None
-            or not inspection.started_at
-            or not inspection.running
-            or inspection.status != "running"
-            or inspection.pid is None
-        ):
+        if not inspection.has_running_lifecycle():
             raise RouterAdapterOwnershipError(f"Router lifecycle is incomplete before {action}.")
         for stage, reference in (("container-id", inspection.container_id), ("name-alias", inspection.name)):
             current = self._inspect_container(reference)
