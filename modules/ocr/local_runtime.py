@@ -8,10 +8,10 @@ import os
 import socket
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import urlopen
@@ -98,7 +98,9 @@ from modules.utils.local_llama_router import (
     RouterModelMaterial,
     RouterPair,
     RouterPairKind,
+    RouterReleaseError,
     RouterRuntimeSpec,
+    RouterState,
 )
 from modules.utils.local_llama_router.contracts import router_pair_for_engine_key
 from modules.utils.llama_cpp_runtime import (
@@ -497,6 +499,25 @@ class LocalOCRRuntimeManager:
         if pair is None or coordinator is None:
             return False
         return coordinator.snapshot().pair == pair.kind.value
+
+    @contextmanager
+    def _track_router_start(
+        self, coordinator: LocalLlamaRouterCoordinator, pair: RouterPair,
+    ) -> Iterator[None]:
+        """Keep the cleanup route for a failed acquisition without publishing a loaded model."""
+        before = coordinator.snapshot()
+        try:
+            yield
+        except RouterReleaseError:
+            failed = coordinator.snapshot()
+            if (
+                before.state is not RouterState.RELEASE_FAILED
+                and failed.state is RouterState.RELEASE_FAILED
+                and failed.pair == pair.kind.value
+                and failed.loaded_model in (None, pair.ocr_alias)
+            ):
+                self._router_pair = pair
+            raise
 
     def router_inference_lease(
         self,
@@ -1201,12 +1222,13 @@ class LocalOCRRuntimeManager:
                 if callable(release_gemma):
                     release_gemma()
                 spec = self._router_runtime_spec(engine_key, settings_page, pair)
-                coordinator.prepare(
-                    spec,
-                    arbiter=resource_arbiter,
-                    service=runtime_service or self._router_service_name(engine_key),
-                    cancel_checker=cancel_checker,
-                )
+                with self._track_router_start(coordinator, pair):
+                    coordinator.prepare(
+                        spec,
+                        arbiter=resource_arbiter,
+                        service=runtime_service or self._router_service_name(engine_key),
+                        cancel_checker=cancel_checker,
+                    )
             except OperationCancelledError:
                 raise
             except Exception:
@@ -1276,13 +1298,14 @@ class LocalOCRRuntimeManager:
         spec = self._router_runtime_spec(engine_key, settings_page, pair)
         service = runtime_service or self._router_service_name(engine_key)
         try:
-            coordinator.load(
-                spec,
-                pair.ocr_alias,
-                arbiter=resource_arbiter,
-                service=service,
-                cancel_checker=cancel_checker,
-            )
+            with self._track_router_start(coordinator, pair):
+                coordinator.load(
+                    spec,
+                    pair.ocr_alias,
+                    arbiter=resource_arbiter,
+                    service=service,
+                    cancel_checker=cancel_checker,
+                )
         except OperationCancelledError:
             # The coordinator already ran its owned-container cleanup through
             # the Arbiter. Preserve cancellation so the stage does not record
@@ -1582,9 +1605,16 @@ class LocalOCRRuntimeManager:
         runtime_service: str = "",
         cancel_checker: Callable[[], bool] | None = None,
         allow_foreign_owner_teardown: bool = False,
+        failed_start_cleanup: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self.router_is_active():
+                if failed_start_cleanup and self._router_coordinator is not None:
+                    snapshot = self._router_coordinator.snapshot()
+                    if snapshot.state is RouterState.RELEASE_FAILED:
+                        # The nested start already failed to prove release. Only an
+                        # explicit terminal command may retry against that lifetime.
+                        raise RouterReleaseError(snapshot.failure)
                 return self._router_finish(
                     stop_container=True,
                     resource_arbiter=resource_arbiter,

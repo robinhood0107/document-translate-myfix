@@ -1400,12 +1400,16 @@ class StageBatchedProcessor(BatchProcessor):
 
         before = query_cuda_handoff_metrics()
         if self._router_runtime_is_active(runtime_manager):
+            cleanup_options = (
+                {"failed_start_cleanup": True} if isinstance(runtime_manager, LocalOCRRuntimeManager) else {}
+            )
             release_report = runtime_manager.shutdown(
                 resource_arbiter=self._runtime_resource_arbiter(),
                 runtime_service=service,
                 # 이미 취소된 적재를 되돌리는 정리다. 취소 검사기를 넘기면 정리
                 # 자체가 즉시 취소되어 컨테이너가 남는다.
                 cancel_checker=self._cleanup_cancel_checker,
+                **cleanup_options,
             )
         else:
             release_report = runtime_manager.shutdown()

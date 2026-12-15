@@ -3258,6 +3258,52 @@ class RouterStopBoundaryTests(unittest.TestCase):
                     stage._await_gemma_runtime()
                     stage.main_page.local_translation_runtime_manager.ensure_server.assert_called_once()
 
+    def test_nested_ocr_outer_cleanup_cannot_retry_a_transient_loss(self) -> None:
+        for strict in ("", "1"):
+            with self.subTest(strict=strict):
+                coordinator, stage, _, post = self._nested_ocr_stage(
+                    strict, "health", self._changed_targets()["missing"],
+                )
+                transitions = []
+
+                def restore(service, state, _previous, _outcome):
+                    if service == "paddleocr_vl":
+                        transitions.append(state.value)
+                        if state.value == "release_failed":
+                            self.current = self.running
+
+                arbiter = RuntimeResourceArbiter(transition_callback=restore)
+                stage.main_page.runtime_resource_arbiter = arbiter
+                with self.assertRaisesRegex(RouterReleaseError, "health 503") as caught:
+                    stage._await_ocr_runtime(self._ocr_policy)
+                self.assertIsInstance(caught.exception.__cause__, LocalServiceSetupError)
+                self.assertEqual(self.current, self.running)
+                self.assertNotIn("stopped", transitions)
+                self.assertNotIn("releasing", transitions)
+                post.assert_not_called()
+                self._assert_nested_ocr_blocked(coordinator, stage, arbiter, coordinator.snapshot())
+
+    def test_nested_ocr_prewarm_preflight_does_not_reserve_a_failed_pair(self) -> None:
+        for strict in ("", "1"):
+            with self.subTest(strict=strict):
+                coordinator, stage, arbiter, post = self._nested_ocr_stage(strict, "preflight")
+                self.adapter.build_contract.side_effect = RouterAdapterError("preflight failed")
+                try:
+                    stage._start_ocr_container_prewarm(self._ocr_policy)
+                    stage._await_ocr_container_prewarm()
+                finally:
+                    stage._shutdown_prewarm_executor()
+                self.adapter.build_contract.assert_called_once()
+                self.assertFalse(stage.main_page.local_ocr_runtime_manager.router_is_active())
+                self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+                self.assertIsNone(arbiter.snapshot().active_model)
+                stage._shutdown_managed_runtimes(ocr_service="paddleocr_vl", raise_on_failure=True)
+                arbiter.reset()
+                stage._await_gemma_runtime()
+                stage.main_page.local_translation_runtime_manager.ensure_server.assert_called_once()
+                post.assert_not_called()
+                self.assertEqual(self.stops, [])
+
     def test_nested_ocr_preflight_failure_and_inflight_cancel_have_distinct_outcomes(self) -> None:
         for strict in ("", "1"):
             for phase in ("preflight", "cancel", "lost_cancel"):
