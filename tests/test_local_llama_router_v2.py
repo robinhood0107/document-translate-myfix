@@ -2757,7 +2757,8 @@ class RouterStopBoundaryTests(unittest.TestCase):
             self.enterContext(mock.patch.object(self.adapter, method, side_effect=getattr(models, method)))
         self.enterContext(mock.patch.object(self.adapter, "owned_gpu_process_ids", return_value=frozenset({31})))
         self.pids.return_value = frozenset({31})
-        self.gpu.side_effect = _SequenceSampler([_gpu_snapshot(100, set()), _gpu_snapshot(200, {31})])
+        samples = _SequenceSampler([_gpu_snapshot(100, set()), _gpu_snapshot(200, {31})])
+        self.gpu.side_effect = lambda _contract: samples()
         coordinator.load(self.spec, self.spec.ocr_model.alias, service="ocr")
 
     def test_lifetime_must_still_be_stopped_after_last_gpu_sample(self) -> None:
