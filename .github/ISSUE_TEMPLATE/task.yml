@@ -1,6 +1,6 @@
 name: Task
 description: Track one independently reviewable implementation or maintenance task.
-title: "task: "
+title: "[영역] "
 body:
   - type: markdown
     attributes:

@@ -43,6 +43,22 @@ def _visible_text(lines: list[str]) -> str:
     return text.strip()
 
 
+def _issue_references_without_examples(body: str) -> str:
+    body = re.sub(r"<!--.*?-->", "", body, flags=re.DOTALL)
+    body = re.sub(r"(?ms)^ {0,3}(`{3,}|~{3,})[^\n]*\n.*?(?:^ {0,3}\1[ \t]*$|\Z)", "", body)
+    return "\n".join(_sections(body).get("Issue references", []))
+
+
+def closing_issue_numbers(body: str) -> set[int]:
+    return {
+        int(number)
+        for number in re.findall(
+            r"(?im)^Closes[ \t]+#([1-9][0-9]*)[ \t]*$",
+            _issue_references_without_examples(body),
+        )
+    }
+
+
 def _has_reason(text: str) -> bool:
     normalized = re.sub(r"[`*_]", "", text).strip().lower()
     return len(re.sub(r"[^a-z0-9가-힣]", "", normalized)) >= 3 and not PLACEHOLDER_RE.search(normalized)
@@ -58,9 +74,12 @@ def validate_pr_body(body: str) -> list[str]:
         if not _visible_text(sections[section]):
             errors.append(f"Required section is empty: {section}.")
 
-    issue_text = _visible_text(sections.get("Issue references", []))
+    issue_text = _issue_references_without_examples(body)
     if issue_text and not ISSUE_REFERENCE_RE.search(issue_text):
         errors.append("Issue references must contain Refs #N or Closes #N.")
+    declared_closures = re.findall(r"(?im)^Closes[ \t]+#([1-9][0-9]*)\b", issue_text)
+    if {int(number) for number in declared_closures} - closing_issue_numbers(body):
+        errors.append("Write each Closes #N on its own line in Issue references.")
 
     denominator = _visible_text(sections.get("Measurement denominator", []))
     if denominator and not _has_reason(denominator):

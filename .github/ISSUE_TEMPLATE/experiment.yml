@@ -1,6 +1,6 @@
 name: Experiment
 description: Record one bounded experiment, including inconclusive and failed outcomes.
-title: "experiment: "
+title: "[영역] "
 body:
   - type: markdown
     attributes:

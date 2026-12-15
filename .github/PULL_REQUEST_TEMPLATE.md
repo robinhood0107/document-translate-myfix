@@ -8,7 +8,7 @@
 
 ## Issue references
 
-<Use `Closes #N` when this PR completes an issue; use `Refs #N` when work remains.>
+<해결하는 이슈는 `Closes #N`을 한 줄씩 적습니다. 작업이 남은 이슈는 `Refs #N`으로 연결합니다.>
 
 ## Measurement denominator
 
