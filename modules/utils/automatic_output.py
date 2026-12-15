@@ -5,8 +5,9 @@ import os
 import re
 import shutil
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import BinaryIO, Callable, Iterable, Iterator, Mapping
 
 import numpy as np
 from PIL import Image
@@ -430,6 +431,11 @@ def _ensure_uint8_rgb(image: np.ndarray) -> np.ndarray:
 
 def write_image_with_format(output_path: str, image: np.ndarray, output_format: str) -> str:
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    _encode_image(output_path, image, output_format)
+    return output_path
+
+
+def _encode_image(output_path: str | BinaryIO, image: np.ndarray, output_format: str) -> None:
     pil_image = Image.fromarray(_ensure_uint8_rgb(image), mode="RGB")
     fmt = str(output_format or "").strip().lower()
     if fmt == OUTPUT_IMAGE_FORMAT_PNG:
@@ -453,11 +459,34 @@ def write_image_with_format(output_path: str, image: np.ndarray, output_format: 
         pil_image.save(output_path, format="BMP")
     else:
         pil_image.save(output_path, format="PNG", compress_level=0, optimize=False)
-    return output_path
 
 
-def _remove_staged_image(path: str, error: BaseException | None = None) -> None:
+@contextmanager
+def _close_after_write(close: Callable[[], None]) -> Iterator[None]:
+    """A second I/O error during close must not replace the original failure."""
     try:
+        yield
+    except BaseException as error:
+        try:
+            close()
+        except OSError as close_error:
+            error.add_note(f"Could not close staged image: {close_error}")
+        raise
+    else:
+        close()
+
+
+def _check_staged_image(path: str, owner: os.stat_result) -> None:
+    # Do not follow a replacement symlink, even one pointing to the original.
+    if not owner.st_ino or not os.path.samestat(owner, os.lstat(path)):
+        raise OSError("Staged image identity changed")
+
+
+def _remove_staged_image(
+    path: str, owner: os.stat_result, error: BaseException | None = None
+) -> None:
+    try:
+        _check_staged_image(path, owner)
         os.unlink(path)
     except FileNotFoundError:
         pass
@@ -485,18 +514,26 @@ def write_output_image(
     directory = os.path.dirname(output_path)
     os.makedirs(directory, exist_ok=True)
     descriptor, staged = tempfile.mkstemp(dir=directory, prefix=".image-", suffix=".tmp")
+    owner = None
     try:
-        os.close(descriptor)
-        write_image_with_format(staged, image, effective)
+        with _close_after_write(lambda: os.close(descriptor)):
+            owner = os.fstat(descriptor)
+            _check_staged_image(staged, owner)
+            stream = os.fdopen(descriptor, "w+b", closefd=False)
+            with _close_after_write(stream.close):
+                _encode_image(stream, image, effective)
+                stream.flush()
         # Name selection is advisory. Only publish if the target is still free.
+        _check_staged_image(staged, owner)
         if os.name == "nt":
             os.rename(staged, output_path)
             return output_path
         os.link(staged, output_path)
     except BaseException as error:
-        _remove_staged_image(staged, error)
+        if owner is not None:
+            _remove_staged_image(staged, owner, error)
         raise
-    _remove_staged_image(staged)
+    _remove_staged_image(staged, owner)
     return output_path
 
 
