@@ -9,6 +9,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -27,7 +28,7 @@ from modules.utils.exceptions import (
     LocalServiceSetupError,
     OperationCancelledError,
 )
-from modules.utils.gpu_handoff import GPU_RELEASE_ENFORCEMENT_ENV
+from modules.utils.gpu_handoff import GPU_RELEASE_ENFORCEMENT_ENV, wait_for_global_vram_release
 from modules.utils.local_llama_router.adapter import (
     DockerRouterCommandAdapter,
     RouterAdapterError,
@@ -3098,6 +3099,244 @@ class RouterStopBoundaryTests(unittest.TestCase):
                     fallback = mock.Mock()
                     stage._run_runtime_fallback(service="gemma", fallback=fallback)
                     fallback.assert_called_once_with()
+
+    _ocr_policy = {"primary_ocr_engine": "PaddleOCR VL"}
+
+    def _nested_ocr_stage(self, strict, phase, target=None):
+        self.stops.clear()
+        coordinator = self._new_coordinator(_gpu_snapshot(100, {7}))
+        stage, arbiter = self._shared_stage()
+        stage._prewarm_jobs = {}
+        stage._prewarm_executor = None
+        stage._performance_telemetry().resource_sampling_enabled = False
+        ocr = LocalOCRRuntimeManager(router_coordinator=coordinator)
+        gemma = LocalGemmaRuntimeManager(router_coordinator=coordinator)
+        ocr.set_router_gemma_manager(gemma)
+        stage.main_page.settings_page = _RouterSettingsPage()
+        stage.main_page.local_ocr_runtime_manager = ocr
+        stage.main_page.local_translation_runtime_manager = gemma
+        self.enterContext(mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: strict}))
+        self.enterContext(mock.patch.object(ocr, "_running_managed_container_names", return_value=[]))
+        self.enterContext(mock.patch.object(ocr, "_inspect_managed_container", return_value=None))
+        self.enterContext(mock.patch.object(ocr, "_router_runtime_spec", return_value=self.spec))
+        self.enterContext(mock.patch.object(gemma, "_stop_managed_container", return_value=False))
+        self.enterContext(mock.patch.object(gemma, "ensure_server"))
+        self.enterContext(mock.patch(
+            "pipeline.stage_batched_processor.wait_for_global_vram_release",
+            partial(wait_for_global_vram_release, sampler=lambda: _gpu_snapshot(100, {7})),
+        ))
+        post = self.enterContext(mock.patch.object(self.adapter, "_request_json"))
+        idle = self.adapter.model_snapshot.return_value
+        alias = self.spec.ocr_model.alias
+        loaded = RouterModelSnapshot((alias,), 1, True, (), {}, {})
+
+        def fail(*_args, **_kwargs):
+            self.assertEqual(self.adapter._stop_target, self.running)
+            if target is not None:
+                self.current = target
+            if phase == "cancel":
+                raise OperationCancelledError("cancelled during health")
+            raise RouterAdapterError(f"{phase} 503")
+
+        def docker(command, **kwargs):
+            if command[1] in {"top", "exec"}:
+                if phase == "pid" and command[1] == "exec":
+                    self.current = target
+                return SimpleNamespace(returncode=0, stdout="PID\n31")
+            return self._docker(command, **kwargs)
+
+        self.docker.side_effect = docker
+        self.pids.return_value = frozenset({31})
+        self.gpu.side_effect = lambda _contract: _gpu_snapshot(200, {31}) if (
+            self.gpu.call_count > 1 or phase in {"health", "models", "cancel"}
+        ) else _gpu_snapshot(100, set())
+        if phase in {"health", "cancel"}:
+            self.adapter._wait_for_health.side_effect = fail
+        self.adapter.model_snapshot.side_effect = fail if phase == "models" else lambda _pair: (
+            loaded if post.called else idle
+        )
+        return coordinator, stage, arbiter, post
+
+    def _assert_nested_ocr_blocked(self, coordinator, stage, arbiter, first):
+        before = arbiter.snapshot()
+        gemma = stage.main_page.local_translation_runtime_manager
+        try:
+            stage._await_gemma_runtime()
+        except RuntimeLeaseConflictError:
+            pass
+        self.assertEqual(
+            (before.active_model, before.states["paddleocr_vl"], gemma.ensure_server.call_count,
+             arbiter.snapshot().active_model),
+            ("paddleocr_vl", "release_failed", 0, "paddleocr_vl"),
+        )
+        self.assertEqual(coordinator.snapshot(), first)
+        self.assertEqual(first.state, RouterState.RELEASE_FAILED)
+        self.assertTrue(first.failure)
+        self.assertFalse(first.accepting_requests)
+        self.assertEqual(self.stops, [])
+        with self.assertRaises(RouterStateError):
+            with stage.main_page.local_ocr_runtime_manager.router_inference_lease(
+                "PaddleOCR VL", stage.main_page.settings_page, resource_arbiter=arbiter,
+            ):
+                self.fail("failed OCR startup admitted inference")
+
+    def test_nested_ocr_acquired_loss_retains_shared_lease_across_retries(self) -> None:
+        targets = {**self._changed_targets(), "name": replace(self.running, name="other")}
+        for strict in ("", "1"):
+            for phase in ("health", "models", "pid"):
+                for case, target in targets.items():
+                    for retries in (0, 1, 3):
+                        with self.subTest(strict=strict, phase=phase, case=case, retries=retries):
+                            coordinator, stage, arbiter, post = self._nested_ocr_stage(strict, phase, target)
+                            with self.assertRaises((LocalServiceSetupError, RouterReleaseError)):
+                                stage._await_ocr_runtime(self._ocr_policy)
+                            first = coordinator.snapshot()
+                            if phase != "pid":
+                                self.assertIn(f"{phase} 503", first.failure)
+                            else:
+                                self.assertIn("changed", first.failure)
+                            for _ in range(retries):
+                                with self.assertRaises((RuntimeLeaseConflictError, LocalServiceSetupError, RouterReleaseError)):
+                                    stage._await_ocr_runtime(self._ocr_policy)
+                            self.assertEqual(post.call_count, int(phase == "pid"))
+                            self._assert_nested_ocr_blocked(coordinator, stage, arbiter, first)
+
+    def test_nested_ocr_prewarm_loss_survives_shutdown_and_generation_reset(self) -> None:
+        for strict in ("", "1"):
+            for phase in ("health", "models"):
+                for case in ("missing", "id", "pid", "start"):
+                    for keep in (False, True):
+                        with self.subTest(strict=strict, phase=phase, case=case, keep=keep):
+                            coordinator, stage, arbiter, post = self._nested_ocr_stage(
+                                strict, phase, self._changed_targets()[case],
+                            )
+                            try:
+                                stage._start_ocr_container_prewarm(self._ocr_policy)
+                                stage._await_ocr_container_prewarm()
+                            finally:
+                                stage._shutdown_prewarm_executor()
+                            first = coordinator.snapshot()
+                            self.assertIn(f"{phase} 503", first.failure)
+                            self.assertEqual(arbiter.snapshot().states["paddleocr_vl"], "release_failed")
+                            failed = False
+                            try:
+                                stage._shutdown_managed_runtimes(
+                                    ocr_service="paddleocr_vl", preserve_sleeping_paddle=keep, raise_on_failure=True,
+                                )
+                            except RouterReleaseError:
+                                failed = True
+                            arbiter.reset()
+                            post.assert_not_called()
+                            self._assert_nested_ocr_blocked(coordinator, stage, arbiter, first)
+                            self.assertTrue(failed)
+
+    def test_nested_ocr_reuse_loss_and_explicit_verified_return(self) -> None:
+        for strict in ("", "1"):
+            for phase in ("reuse", "health"):
+                with self.subTest(strict=strict, phase=phase):
+                    missing = self._changed_targets()["missing"]
+                    coordinator, stage, arbiter, post = self._nested_ocr_stage(strict, phase, missing)
+                    if phase == "reuse":
+                        stage._await_ocr_runtime(self._ocr_policy)
+                        stage._await_ocr_runtime(self._ocr_policy)
+                        self.assertEqual(coordinator.snapshot().state, RouterState.OCR_LOADED)
+                        post.assert_called_once()
+                        post.reset_mock()
+                        self.current = missing
+                    with self.assertRaises((LocalServiceSetupError, RouterReleaseError)):
+                        stage._await_ocr_runtime(self._ocr_policy)
+                    first = coordinator.snapshot()
+                    self._assert_nested_ocr_blocked(coordinator, stage, arbiter, first)
+                    self.current = self.running
+                    coordinator._gpu_sampler = _SequenceSampler([_gpu_snapshot(200, {7}), _gpu_snapshot(100, {7})])
+                    stage._shutdown_managed_runtimes(ocr_service="paddleocr_vl", raise_on_failure=True)
+                    self.assertTrue(coordinator.snapshot().release_evidence.verified)
+                    self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+                    self.assertIsNone(arbiter.snapshot().active_model)
+                    self.assertEqual(self.stops, [self.running.container_id])
+                    post.assert_not_called()
+                    stage._await_gemma_runtime()
+                    stage.main_page.local_translation_runtime_manager.ensure_server.assert_called_once()
+
+    def test_nested_ocr_preflight_failure_and_inflight_cancel_have_distinct_outcomes(self) -> None:
+        for strict in ("", "1"):
+            for phase in ("preflight", "cancel", "lost_cancel"):
+                with self.subTest(strict=strict, phase=phase):
+                    lost = phase == "lost_cancel"
+                    coordinator, stage, arbiter, post = self._nested_ocr_stage(
+                        strict, "cancel", self._changed_targets()["missing"] if lost else None,
+                    )
+                    if phase == "preflight":
+                        self.adapter.build_contract.side_effect = RouterAdapterError("preflight failed")
+                        with self.assertRaisesRegex(LocalServiceSetupError, "preflight failed"):
+                            stage._await_ocr_runtime(self._ocr_policy)
+                    elif lost:
+                        with self.assertRaises((LocalServiceSetupError, RouterReleaseError)):
+                            stage._await_ocr_runtime(self._ocr_policy)
+                        first = coordinator.snapshot()
+                        self.assertIn("OperationCancelledError: cancelled during health", first.failure)
+                        self._assert_nested_ocr_blocked(coordinator, stage, arbiter, first)
+                    else:
+                        with self.assertRaisesRegex(OperationCancelledError, "cancelled during health"):
+                            stage._await_ocr_runtime(self._ocr_policy)
+                        self.assertTrue(coordinator.snapshot().release_evidence.verified)
+                    post.assert_not_called()
+                    if not lost:
+                        self.assertEqual(self.stops, [self.running.container_id] if phase == "cancel" else [])
+                        self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+                        self.assertIsNone(arbiter.snapshot().active_model)
+                        stage._await_gemma_runtime()
+                        stage.main_page.local_translation_runtime_manager.ensure_server.assert_called_once()
+
+    def test_nested_ocr_queued_reentry_cannot_release_failed_start(self) -> None:
+        for strict in ("", "1"):
+            with self.subTest(strict=strict):
+                coordinator, stage, arbiter, post = self._nested_ocr_stage(
+                    strict, "health", self._changed_targets()["missing"],
+                )
+                fail = self.adapter._wait_for_health.side_effect
+                acquired = threading.Event()
+                queued = threading.Event()
+
+                def pause(*args, **kwargs):
+                    acquired.set()
+                    if not queued.wait(5):
+                        raise TimeoutError("second OCR request did not enter")
+                    fail(*args, **kwargs)
+
+                self.adapter._wait_for_health.side_effect = pause
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(stage._await_ocr_runtime, self._ocr_policy)
+                    self.assertTrue(acquired.wait(5))
+                    stage.main_page.is_current_task_cancelled = lambda: queued.set() or False
+                    second = pool.submit(stage._await_ocr_runtime, self._ocr_policy)
+                    with self.assertRaises((LocalServiceSetupError, RouterReleaseError)):
+                        first.result(timeout=5)
+                    failed = coordinator.snapshot()
+                    self.assertIn("health 503", failed.failure)
+                    with self.assertRaises((RuntimeLeaseConflictError, LocalServiceSetupError, RouterReleaseError)):
+                        second.result(timeout=5)
+                post.assert_not_called()
+                self._assert_nested_ocr_blocked(coordinator, stage, arbiter, failed)
+
+    def test_nested_ocr_never_claims_a_foreign_service(self) -> None:
+        coordinator, stage, arbiter, post = self._nested_ocr_stage("1", "health")
+        with arbiter.model_start(arbiter.token("other")):
+            pass
+        with self.assertRaises(RuntimeLeaseConflictError):
+            stage._await_ocr_runtime(self._ocr_policy)
+        manager = stage.main_page.local_ocr_runtime_manager
+        with self.assertRaises(LocalServiceSetupError):
+            manager.ensure_engine(
+                "PaddleOCR VL", stage.main_page.settings_page, resource_arbiter=arbiter, runtime_service="paddleocr_vl",
+            )
+        self.assertFalse(manager.router_is_active())
+        self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+        self.assertEqual(arbiter.snapshot().active_model, "other")
+        self.assertEqual(arbiter.snapshot().states, {"other": "model_ready"})
+        self.adapter._run_compose.assert_not_called()
+        post.assert_not_called()
+        self.assertEqual(self.stops, [])
 
     def test_acquired_startup_loss_before_readiness_retains_lease_and_cause(self) -> None:
         def start(command, **kwargs):
