@@ -3407,7 +3407,7 @@ class RouterStopBoundaryTests(unittest.TestCase):
             resident = (json_payload["model"],) if url.endswith("/load") else ()
 
         post.side_effect = request
-        self.adapter.model_snapshot.side_effect = lambda _pair: RouterModelSnapshot(
+        self.adapter.model_snapshot.side_effect = lambda _pair, *, include_slots=True: RouterModelSnapshot(
             resident, len(resident), True, (), {}, {},
         )
         self.gpu.side_effect = lambda _contract: (
