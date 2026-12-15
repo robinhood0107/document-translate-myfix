@@ -1479,7 +1479,10 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                 coordinator = LocalLlamaRouterCoordinator(
                     adapter=adapter, gpu_sampler=lambda: _gpu_snapshot(100, set()),
                 )
-                before = replace(original, running=False) if case == "previous" else replace(released, container_id="")
+                before = (
+                    replace(original, running=False, pid=None, status="exited", started_at="previous-start")
+                    if case == "previous" else replace(released, container_id="")
+                )
                 target = original if case != "foreign" else replace(original, labels={})
                 if case == "replacement":
                     # 처음 확인한 ID는 사라졌고 이름은 다른 객체가 가져갔다.
@@ -1517,6 +1520,9 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                 spec, adapter, coordinator = self._coordinator(stopped=True)
                 arbiter = RuntimeResourceArbiter()
                 read_snapshot = adapter.model_snapshot
+                coordinator._gpu_sampler = _SequenceSampler([
+                    _gpu_snapshot(100, set()), _gpu_snapshot(200, {100}), _gpu_snapshot(100, set()),
+                ])
                 cleanup_error = RouterAdapterError("synthetic stop failure")
 
                 def cancel_after_read(pair):

@@ -19,6 +19,7 @@ import requests
 
 from modules.utils.exceptions import OperationCancelledError
 from modules.utils.gpu_handoff import router_gpu_process_set
+from modules.utils.gpu_metrics import parse_router_gpu_compute_processes
 from modules.utils.llama_cpp_runtime import (
     DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC,
     inspect_llama_cpp_version_from_image,
@@ -367,6 +368,7 @@ class DockerRouterCommandAdapter:
 
         self.stop_owned_port_occupants(
             contract,
+            expected_target=previous,
             cancel_checker=cancel_checker,
             on_stop_failure=retain_failed_stop,
             require_pair_stopped=reuse_stopped,
@@ -377,11 +379,23 @@ class DockerRouterCommandAdapter:
             )
         else:
             environment = router_environment(contract)
-            current = self._inspect_container(contract.pair.container_name)
-            if current.container_id != previous.container_id:
-                raise RouterAdapterOwnershipError("Router target changed before Compose startup.")
-            self._assert_project_selection(contract, current, cancel_checker=cancel_checker)
+            self._assert_project_selection(contract, previous, cancel_checker=cancel_checker)
             self._raise_if_cancelled(cancel_checker, "before Router Compose startup")
+            current = self._inspect_container(contract.pair.container_name)
+            if (
+                current.exists != previous.exists
+                or current.container_id != previous.container_id
+                or (current.exists and (
+                    current.name != previous.name
+                    or current.labels != previous.labels
+                    or not current.started_at
+                    or current.started_at != previous.started_at
+                    or current.running
+                    or current.status != "exited"
+                    or current.pid is not None
+                ))
+            ):
+                raise RouterAdapterOwnershipError("Router target changed before Compose startup.")
             on_start()
             self._pre_start_container_id = previous.container_id
             self._prepare_fingerprint = contract.fingerprint
@@ -728,12 +742,14 @@ class DockerRouterCommandAdapter:
         self,
         contract: RouterRuntimeContract,
         *,
+        expected_target: RouterContainerInspection | None = None,
         cancel_checker: Callable[[], bool] | None = None,
         on_stop_failure: Callable[[RouterContainerInspection], None] | None = None,
         require_pair_stopped: bool = False,
     ) -> None:
         self.stop_owned_pair_ports(
             contract.pair,
+            expected_target=expected_target,
             cancel_checker=cancel_checker,
             on_stop_failure=on_stop_failure,
             require_pair_stopped=require_pair_stopped,
@@ -744,6 +760,7 @@ class DockerRouterCommandAdapter:
         self,
         pair: RouterPair,
         *,
+        expected_target: RouterContainerInspection | None = None,
         cancel_checker: Callable[[], bool] | None = None,
         reject_foreign: bool = True,
         require_ports_free: bool = True,
@@ -770,6 +787,8 @@ class DockerRouterCommandAdapter:
                 if occupants.setdefault(inspection.name, inspection) != inspection:
                     raise RouterAdapterOwnershipError("Router changed during port discovery.")
         target = occupants.get(pair.container_name)
+        if expected_target is not None and target is not None and target.running and target != expected_target:
+            raise RouterAdapterOwnershipError("Router target changed before port cleanup.")
         if require_pair_stopped and target is not None and target.running:
             raise RouterAdapterOwnershipError("Stopped Router changed during port cleanup.")
         if protect_legacy_peers and any(
@@ -1097,23 +1116,19 @@ class DockerRouterCommandAdapter:
         if gpu.returncode != 0:
             return self._unavailable_gpu_snapshot("owned-router-nvidia-smi-failed")
         rows = self._parse_nvidia_gpu_rows(gpu.stdout or "")
-        process_rows = (
-            self._parse_nvidia_compute_rows(processes.stdout or "")
-            if processes.returncode == 0
-            else []
-        )
+        process_table = parse_router_gpu_compute_processes(processes.returncode == 0, processes.stdout or "")
         worker_processes = (
             self._router_worker_processes(
                 inspection,
                 contract,
                 gpu_rows=rows,
             )
-            if not process_rows
+            if process_table["query_available"] and not process_table["rows"]
             else {
                 "query_available": False,
                 "rows": [],
                 "source": "owned-router-container-proc",
-                "reason": "nvml-active-process-visible",
+                "reason": "nvml-active-process-visible" if process_table["query_available"] else "nvml-query-failed",
             }
         )
         return {
@@ -1135,16 +1150,7 @@ class DockerRouterCommandAdapter:
                 "reason": "router-container-driver-view",
             },
             "driver_processes": {
-                "query_available": processes.returncode == 0,
-                "rows": process_rows,
-                "gpu_uuids": sorted(
-                    {
-                        str(row.get("gpu_uuid") or "").strip()
-                        for row in process_rows
-                    }
-                )
-                if processes.returncode == 0
-                else [],
+                **process_table,
                 "source": "owned-router-container",
             },
             "router_worker_processes": worker_processes,
@@ -1338,32 +1344,6 @@ class DockerRouterCommandAdapter:
                 )
             except ValueError:
                 continue
-        return rows
-
-    @staticmethod
-    def _parse_nvidia_compute_rows(output: str) -> list[dict[str, Any]]:
-        rows: list[dict[str, Any]] = []
-        for raw_line in output.splitlines():
-            parts = [part.strip() for part in raw_line.split(",")]
-            if len(parts) < 4:
-                continue
-            try:
-                pid = int(parts[0])
-            except ValueError:
-                continue
-            try:
-                memory_used: float | None = float(parts[-1])
-            except ValueError:
-                memory_used = None
-            rows.append(
-                {
-                    "pid": pid,
-                    "gpu_uuid": parts[1],
-                    "process_name": ",".join(parts[2:-1]).strip(),
-                    "memory_used_mb": memory_used,
-                    "memory_reported": memory_used is not None,
-                }
-            )
         return rows
 
     def _compose_environment_for_spec(
@@ -1965,17 +1945,38 @@ class DockerRouterCommandAdapter:
                 "docker",
                 "ps",
                 "--all",
+                "--no-trunc",
                 "--filter",
                 f"publish={int(port)}",
                 "--format",
-                "{{.Names}}",
+                "{{.ID}} {{.Names}}",
             ],
             check=False,
         )
         if completed.returncode != 0:
             raise RouterAdapterError(f"Unable to inspect Docker port {port} ownership.")
-        names = [line.strip() for line in (completed.stdout or "").splitlines() if line.strip()]
-        return tuple(self._inspect_container(name) for name in names)
+        occupants = []
+        for line in (completed.stdout or "").splitlines():
+            if not line.strip():
+                continue
+            fields = line.split()
+            if len(fields) != 2 or not _CONTAINER_ID.fullmatch(fields[0]):
+                raise RouterAdapterOwnershipError("Router port discovery returned an invalid identity.")
+            container_id, name = fields
+            item = self._inspect_container(container_id)
+            if not item.exists or item.container_id != container_id or item.name != name:
+                raise RouterAdapterOwnershipError("Router port owner changed during discovery.")
+            if item.running and item.owned_by_router():
+                bindings = item.ports.get("8080/tcp") if isinstance(item.ports, Mapping) else None
+                if not isinstance(bindings, list) or not any(
+                    isinstance(binding, Mapping)
+                    and binding.get("HostIp") == "127.0.0.1"
+                    and binding.get("HostPort") == str(port)
+                    for binding in bindings
+                ):
+                    raise RouterAdapterOwnershipError("Router does not publish the discovered host port.")
+            occupants.append(item)
+        return tuple(occupants)
 
     def _wait_for_health(
         self,

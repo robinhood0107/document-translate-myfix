@@ -103,11 +103,14 @@ class _TerminalStopAttempt:
     host_before: dict[str, Any] | None
     gpu: RouterTerminalGpuEvidence | None
     gpu_correlated: bool
+    capture_failed: bool = False
     verified_zero_model_idle_stop: bool = False
 
-    @property
-    def process_query_failed(self) -> bool:
-        return bool(self.gpu and self.gpu.container_pid is not None and not self.gpu.process_evidence_available)
+    def process_proof_failed(self, vram: dict[str, Any]) -> bool:
+        # No target after a failed Compose startup has no GPU ownership to transfer.
+        return self.capture_failed or bool(
+            self.gpu and (not self.gpu.process_evidence_available or vram.get("process_set_verified") is False)
+        )
 
     @property
     def process_ids(self) -> frozenset[int]:
@@ -954,7 +957,8 @@ class LocalLlamaRouterCoordinator:
         except Exception:
             if not stop_container:
                 raise
-            vram = {"required": True, "measurement_available": False, "observed": False, "status": "unavailable"}
+            vram = {"required": True, "measurement_available": False, "process_set_verified": False,
+                    "observed": False, "status": "unavailable"}
         evidence = RouterReleaseEvidence(
             model_alias=model_alias,
             container_stopped=stop_container,
@@ -963,16 +967,14 @@ class LocalLlamaRouterCoordinator:
             vram=vram,
             completed_at=time.time(),
         )
-        # 증거는 성공·실패와 무관하게 스냅샷에 남긴다. 나중의 정리 로그가 해제
-        # 실패 사실을 덮지 못하게 하기 위한 진단 자료다.
-        with self._state_lock:
-            self._last_release_evidence = evidence
+        self._record_release_evidence(contract, terminal_attempt, evidence)
         if not evidence.verified:
             detail = (
                 "Router 모델 unload 후 GPU 반환을 증명하지 못했습니다: "
                 f"{vram.get('status', 'unknown')}"
             )
-            if terminal_attempt and terminal_attempt.process_query_failed:
+            if (terminal_attempt.process_proof_failed(vram) if terminal_attempt
+                    else vram.get("process_set_verified") is False):
                 raise _UnprovenRouterProcesses(detail)
             if gpu_release_enforcement_enabled():
                 raise RouterReleaseError(detail)
@@ -990,6 +992,26 @@ class LocalLlamaRouterCoordinator:
             else:
                 self._state = RouterState.CONTAINER_READY
         return evidence
+
+    def _record_release_evidence(
+        self,
+        contract: RouterRuntimeContract,
+        attempt: _TerminalStopAttempt | None,
+        evidence: RouterReleaseEvidence,
+    ) -> None:
+        # A restart during the GPU wait invalidates even an observed baseline.
+        if attempt is not None and attempt.gpu is not None:
+            try:
+                self._adapter.verify_terminal_stop(contract, attempt.gpu, require_stopped=True)
+            except Exception:
+                with self._state_lock:
+                    self._last_release_evidence = replace(
+                        evidence, container_stopped=False,
+                        vram={**evidence.vram, "observed": False, "status": "terminal-stop-unproven"},
+                    )
+                raise
+        with self._state_lock:
+            self._last_release_evidence = evidence
 
     def _stop_container_without_model_locked(
         self,
@@ -1104,7 +1126,8 @@ class LocalLlamaRouterCoordinator:
                 sampler=self._gpu_sampler,
             )
         except Exception:
-            vram = {"required": True, "measurement_available": False, "observed": False, "status": "unavailable"}
+            vram = {"required": True, "measurement_available": False, "process_set_verified": False,
+                    "observed": False, "status": "unavailable"}
         evidence = RouterReleaseEvidence(
             model_alias="",
             container_stopped=True,
@@ -1113,14 +1136,13 @@ class LocalLlamaRouterCoordinator:
             vram=vram,
             completed_at=time.time(),
         )
-        with self._state_lock:
-            self._last_release_evidence = evidence
+        self._record_release_evidence(contract, terminal_attempt, evidence)
         if not evidence.verified:
             detail = (
                 "Router 컨테이너 정지 후 GPU 반환을 증명하지 못했습니다: "
                 f"{vram.get('status', 'unknown')}"
             )
-            if terminal_attempt.process_query_failed:
+            if terminal_attempt.process_proof_failed(vram):
                 raise _UnprovenRouterProcesses(detail)
             if gpu_release_enforcement_enabled():
                 raise RouterReleaseError(detail)
@@ -1143,8 +1165,10 @@ class LocalLlamaRouterCoordinator:
             host_before = self._gpu_sampler()
         except Exception:
             host_before = None
+        capture_failed = False
         try:
             gpu = self._adapter.terminal_gpu_evidence(contract)
+            capture_failed = gpu is None and self._state not in (RouterState.PREPARING, RouterState.RELEASE_FAILED)
         except RouterAdapterOwnershipError:
             raise
         except Exception:
@@ -1153,6 +1177,7 @@ class LocalLlamaRouterCoordinator:
                 # Do not retry a failed identity lookup against a new object.
                 raise
             gpu = None
+            capture_failed = True
         host_uuid, host_used = self._router_gpu_memory(host_before or {})
         gpu_correlated = bool(
             gpu is not None
@@ -1167,6 +1192,7 @@ class LocalLlamaRouterCoordinator:
             host_before=host_before,
             gpu=gpu,
             gpu_correlated=gpu_correlated,
+            capture_failed=capture_failed,
         )
         with self._state_lock:
             self._terminal_stop_attempt = attempt

@@ -487,6 +487,7 @@ def wait_for_router_vram_release(
         return {
             "required": True,
             "measurement_available": False,
+            "process_set_verified": False,
             "observed": False,
             "status": "unavailable",
             "gpu_uuid": gpu_uuid,
@@ -526,6 +527,7 @@ def wait_for_router_vram_release(
             and after_used <= float(required_baseline) + allowed_residual
         )
         process_set_ok = False
+        process_set_reason = ""
         if after_processes is None:
             process_set_reason = "process-set-unavailable"
         elif container_kept:
@@ -562,6 +564,7 @@ def wait_for_router_vram_release(
     return {
         "required": True,
         "measurement_available": True,
+        "process_set_verified": process_set_ok and same_gpu,
         "observed": observed,
         "status": "observed" if observed else "timeout",
         "gpu_uuid": gpu_uuid,
@@ -666,6 +669,7 @@ def wait_for_router_container_stop_release(
         return {
             "required": True,
             "measurement_available": False,
+            "process_set_verified": False,
             "observed": False,
             "status": "unavailable",
             "gpu_uuid": gpu_uuid,
@@ -722,6 +726,7 @@ def wait_for_router_container_stop_release(
             )
         )
         process_set_ok = False
+        process_set_reason = ""
         if after_processes is None:
             process_set_reason = "process-set-unavailable"
         else:
@@ -761,6 +766,7 @@ def wait_for_router_container_stop_release(
     return {
         "required": True,
         "measurement_available": True,
+        "process_set_verified": process_set_ok and after_uuid == gpu_uuid and after_used is not None,
         "observed": observed,
         "status": "observed" if observed else "timeout",
         "gpu_uuid": gpu_uuid,

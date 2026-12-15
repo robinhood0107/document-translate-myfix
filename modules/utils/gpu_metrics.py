@@ -268,19 +268,39 @@ def query_process_driver_gpu_metrics(
 def _parse_gpu_compute_processes(
     query_succeeded: bool,
     output: str,
+    *,
+    strict_router: bool = False,
 ) -> dict[str, Any]:
     """Parse a driver process listing, retaining PID-only WSL entries."""
 
     rows: list[dict[str, Any]] = []
     if query_succeeded:
         for raw_line in output.splitlines():
+            if not raw_line.strip():
+                continue
             parts = [part.strip() for part in raw_line.split(",")]
+            if strict_router and (
+                len(parts) < 4
+                or not parts[0].isascii()
+                or not parts[0].isdecimal()
+                or not parts[1].startswith("GPU-")
+                or not any(parts[2:-1])
+                or not parts[-1]
+            ):
+                query_succeeded = False
+                break
             if len(parts) < 4:
                 continue
             try:
                 pid = int(parts[0])
             except ValueError:
+                if strict_router:
+                    query_succeeded = False
+                    break
                 continue
+            if strict_router and pid <= 0:
+                query_succeeded = False
+                break
             try:
                 used_mb: float | None = float(parts[-1])
             except ValueError:
@@ -299,6 +319,8 @@ def _parse_gpu_compute_processes(
                     "memory_reported": used_mb is not None,
                 }
             )
+    if not query_succeeded:
+        rows.clear()
     return {
         "query_available": query_succeeded,
         "rows": rows,
@@ -331,6 +353,12 @@ def query_gpu_compute_processes() -> dict[str, Any]:
     return _parse_gpu_compute_processes(query_succeeded, output)
 
 
+def parse_router_gpu_compute_processes(query_succeeded: bool, output: str) -> dict[str, Any]:
+    """A partial list cannot establish absence, even if some PIDs parsed."""
+
+    return _parse_gpu_compute_processes(query_succeeded, output, strict_router=True)
+
+
 def query_router_gpu_compute_processes() -> dict[str, Any]:
     """Return process identities from the same Linux view as a Docker Router."""
 
@@ -340,7 +368,7 @@ def query_router_gpu_compute_processes() -> dict[str, Any]:
             "--format=csv,noheader,nounits",
         ]
     )
-    return _parse_gpu_compute_processes(query_succeeded, output)
+    return parse_router_gpu_compute_processes(query_succeeded, output)
 
 
 def query_process_cuda_metrics() -> dict[str, Any]:
