@@ -2728,6 +2728,15 @@ class RouterStopBoundaryTests(unittest.TestCase):
                 evidence = self.adapter.terminal_gpu_evidence(self.contract)
                 self.assertFalse(evidence.process_evidence_available)
 
+    def test_pid_probe_timeout_preserves_stop_identity_and_blocks_next_load(self) -> None:
+        coordinator = self._prepare(_gpu_snapshot(100, {7}))
+        self.pids.side_effect = RuntimeError("process query timed out")
+        with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: ""}):
+            result = coordinator.finish(service="ocr", stop_container=True)
+        self.assertFalse(result.verified)
+        self.assertEqual(self.stops, [self.running.container_id])
+        self._assert_release_blocks_load(coordinator)
+
     def test_confirmed_empty_worker_set_allows_terminal_cleanup_despite_cancel(self) -> None:
         coordinator = self._prepare(_gpu_snapshot(100, {7}))
         result = coordinator.finish(service="ocr", stop_container=True, cancel_checker=lambda: True)
@@ -2752,6 +2761,18 @@ class RouterStopBoundaryTests(unittest.TestCase):
         self.assertIsNone(coordinator._fallback_arbiter.snapshot().active_model)
         self.gpu.assert_called_once()
         self.assertEqual(self.stops, [self.running.container_id])
+
+        # The next generation can acquire the lease and load a different model.
+        self.current = replace(self.exited, exists=False, container_id="")
+        models = _FakeAdapter(self.contract)
+        self.gpu.side_effect = [_gpu_snapshot(100, set()), _gpu_snapshot(1200, {31})]
+        with mock.patch.object(self.adapter, "model_snapshot", side_effect=models.model_snapshot), mock.patch.object(
+            self.adapter, "load_model", side_effect=models.load_model,
+        ), mock.patch.object(self.adapter, "owned_gpu_process_ids", return_value=frozenset({31})):
+            coordinator.load(self.spec, self.spec.gemma_model.alias, service="gemma")
+        self.assertEqual(models.load_calls, [self.spec.gemma_model.alias])
+        self.assertEqual(coordinator.snapshot().state, RouterState.GEMMA_LOADED)
+        self.assertEqual(coordinator._fallback_arbiter.snapshot().active_model, "gemma")
 
     def test_workerless_retry_rejects_restart_even_after_baseline_returns(self) -> None:
         coordinator = self._prepare(_gpu_snapshot(200, {7}), _gpu_snapshot(100, {7}))

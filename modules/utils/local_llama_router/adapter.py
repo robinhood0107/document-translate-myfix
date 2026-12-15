@@ -916,19 +916,14 @@ class DockerRouterCommandAdapter:
 
         # Windows/WSL Docker PID는 같은 숫자의 driver PID와 비교하지 않는다.
         pid_namespace_hidden = bool(os.name == "nt" or os.environ.get("WSL_INTEROP"))
-        host_processes = (
-            self._container_process_ids(inspection, host=True)
-            if not pid_namespace_hidden and inspection.running
-            else frozenset()
-        )
-        container_processes = (
-            self._container_process_ids(inspection, host=False)
-            if inspection.running
-            else None
-        )
+        host_processes = frozenset()
+        container_processes = None
         snapshot = {}
         if inspection.running:
             try:
+                if not pid_namespace_hidden:
+                    host_processes = self._container_process_ids(inspection, host=True)
+                container_processes = self._container_process_ids(inspection, host=False)
                 snapshot = self.gpu_snapshot(contract)
             except RouterAdapterOwnershipError:
                 raise
@@ -1719,8 +1714,9 @@ class DockerRouterCommandAdapter:
         if self._prepare_fingerprint not in (None, contract.fingerprint):
             raise RouterAdapterOwnershipError("Router prepare contract changed.")
         target = self._stop_target
-        if target is not None or self._reuse_container_id is not None:
-            inspection = self._inspect_container(self._reuse_container_id or target.container_id)
+        reference = target.container_id if target is not None else self._reuse_container_id
+        if reference is not None:
+            inspection = self._inspect_container(reference)
             if inspection.exists and (
                 target is None
                 or inspection.container_id != target.container_id

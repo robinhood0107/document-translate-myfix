@@ -106,6 +106,10 @@ class _TerminalStopAttempt:
     verified_zero_model_idle_stop: bool = False
 
     @property
+    def process_query_failed(self) -> bool:
+        return bool(self.gpu and self.gpu.container_pid is not None and not self.gpu.process_evidence_available)
+
+    @property
     def process_ids(self) -> frozenset[int]:
         if self.gpu is None or not self.gpu_correlated:
             return frozenset()
@@ -968,7 +972,7 @@ class LocalLlamaRouterCoordinator:
                 "Router 모델 unload 후 GPU 반환을 증명하지 못했습니다: "
                 f"{vram.get('status', 'unknown')}"
             )
-            if terminal_attempt and terminal_attempt.gpu and not terminal_attempt.gpu.process_evidence_available:
+            if terminal_attempt and terminal_attempt.process_query_failed:
                 raise _UnprovenRouterProcesses(detail)
             if gpu_release_enforcement_enabled():
                 raise RouterReleaseError(detail)
@@ -1116,7 +1120,7 @@ class LocalLlamaRouterCoordinator:
                 "Router 컨테이너 정지 후 GPU 반환을 증명하지 못했습니다: "
                 f"{vram.get('status', 'unknown')}"
             )
-            if terminal_attempt.gpu and terminal_attempt.gpu.container_pid and not terminal_attempt.gpu.process_evidence_available:
+            if terminal_attempt.process_query_failed:
                 raise _UnprovenRouterProcesses(detail)
             if gpu_release_enforcement_enabled():
                 raise RouterReleaseError(detail)
