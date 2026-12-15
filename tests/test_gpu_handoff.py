@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import unittest
+from unittest import mock
 
+from modules.utils import gpu_metrics
 from modules.utils.gpu_handoff import (
     estimate_torch_cuda_storage_mb,
     router_gpu_process_set,
@@ -80,6 +82,40 @@ def _router_snapshot(
             ],
         },
     }
+
+
+class RouterProcessQueryTests(unittest.TestCase):
+    def test_router_rejects_incomplete_process_lists_but_keeps_wddm_pids(self):
+        valid = "31, GPU-router, [Not Found], [N/A]\n"
+        for output, expected in (
+            ("", frozenset()),
+            (valid, frozenset({31})),
+            ("N/A, GPU-router, worker, 1", None),
+            (valid + "N/A, GPU-router, worker, 1", None),
+            (valid + "32, GPU-router", None),
+            ("0, GPU-router, worker, 1", None),
+            ("31, , worker, 1", None),
+        ):
+            with self.subTest(output=output), mock.patch.object(
+                gpu_metrics, "_run_router_nvidia_smi", return_value=(True, output),
+            ):
+                report = gpu_metrics.query_router_gpu_compute_processes()
+                ids, _ = router_gpu_process_set({"driver_processes": report}, gpu_uuid="GPU-router")
+                self.assertEqual(ids, expected)
+                self.assertEqual(report["query_available"], expected is not None)
+                if expected:
+                    self.assertIsNone(report["rows"][0]["memory_used_mb"])
+                else:
+                    self.assertEqual(report["rows"], [])
+
+    def test_general_compute_query_still_keeps_valid_rows_from_partial_response(self):
+        with mock.patch.object(
+            gpu_metrics, "_run_capture_status",
+            return_value=(True, "31, GPU-router, [Not Found], [N/A]\nN/A, GPU-router, worker, 1\n32"),
+        ):
+            report = gpu_metrics.query_gpu_compute_processes()
+        self.assertTrue(report["query_available"])
+        self.assertEqual([row["pid"] for row in report["rows"]], [31])
 
 
 class _FakeStorage:
