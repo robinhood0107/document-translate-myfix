@@ -2783,6 +2783,115 @@ class RouterStopBoundaryTests(unittest.TestCase):
         self.gpu.side_effect = lambda _contract: samples()
         coordinator.load(self.spec, self.spec.ocr_model.alias, service="ocr")
 
+    def test_missing_prepared_target_after_models_error_keeps_first_failure_and_lease(self) -> None:
+        for strict in ("", "1"):
+            with self.subTest(strict=strict):
+                coordinator = self._prepare()
+                self._load_ocr(coordinator)
+                self.adapter.load_model.reset_mock()
+                missing = replace(self.exited, exists=False, container_id="", started_at="", labels={})
+                unavailable = _gpu_snapshot(100, set())
+                unavailable["driver_processes"]["query_available"] = False
+                coordinator._gpu_sampler = mock.Mock(return_value=unavailable)
+                with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: strict}):
+                    with mock.patch.object(
+                        self.adapter, "model_snapshot", side_effect=RouterAdapterError("GET /models 503"),
+                    ), self.assertRaisesRegex(RouterReleaseError, "503"):
+                        coordinator.finish(service="ocr", stop_container=True)
+                    first = coordinator.snapshot()
+                    self.current = missing
+                    with self.assertRaises(RouterReleaseError):
+                        coordinator.finish(service="ocr", stop_container=True)
+                    self.assertIn("503", coordinator.snapshot().failure)
+                    self.assertIs(coordinator.snapshot().release_evidence, first.release_evidence)
+                    self._assert_release_blocks_load(coordinator)
+                    self.adapter.unload_model.assert_not_called()
+                    self.adapter.load_model.assert_not_called()
+                    self.assertEqual(self.stops, [])
+
+    def test_prepared_idle_target_loss_is_not_an_absent_startup_target(self) -> None:
+        coordinator = self._prepare()
+        self.current = replace(self.exited, exists=False, container_id="", started_at="", labels={})
+        with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: ""}), mock.patch.object(
+            self.adapter, "stop_pair", wraps=self.adapter.stop_pair,
+        ) as stop:
+            for _ in range(2):
+                with self.assertRaises(RouterReleaseError):
+                    coordinator.finish(service="ocr", stop_container=True)
+                self._assert_release_blocks_load(coordinator)
+            stop.assert_not_called()
+        self.assertEqual(self.stops, [])
+
+    def test_same_alias_cannot_authorize_a_post_after_target_loss(self) -> None:
+        for strict in ("", "1"):
+            for terminal in (False, True):
+                with self.subTest(strict=strict, terminal=terminal):
+                    coordinator = self._prepare()
+                    self._load_ocr(coordinator)
+                    self.adapter.load_model.reset_mock()
+                    self.current = replace(self.exited, exists=False, container_id="", started_at="", labels={})
+                    self.adapter.unload_model.side_effect = lambda *a, **kw: DockerRouterCommandAdapter.unload_model(
+                        self.adapter, *a, **kw,
+                    )
+                    with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: strict}), mock.patch.object(
+                        self.adapter, "_request_json", side_effect=RouterAdapterError("unexpected POST"),
+                    ) as post:
+                        with self.assertRaises(RouterReleaseError):
+                            coordinator.finish(service="ocr", stop_container=terminal)
+                        post.assert_not_called()
+                        self._assert_release_blocks_load(coordinator)
+                    self.assertEqual(self.stops, [])
+                    self.adapter.load_model.assert_not_called()
+
+    def test_model_posts_recheck_prepared_lifetime_after_cancellation_probe(self) -> None:
+        self._prepare()
+        for method in (self.adapter.load_model, self.adapter.unload_model):
+            for field, changed in (
+                ("missing", replace(self.exited, exists=False, container_id="")),
+                ("id", replace(self.running, container_id="2" * 64)),
+                ("start", replace(self.running, started_at="another-start")),
+                ("pid", replace(self.running, pid=101)),
+                ("name", replace(self.running, name="replacement")),
+                ("labels", replace(self.running, labels={})),
+                ("bindings", replace(self.running, ports={})),
+                ("exited", replace(self.running, running=False, status="exited", pid=None)),
+            ):
+                with self.subTest(method=method.__name__, field=field), mock.patch.object(
+                    self.adapter, "_request_json",
+                ) as post:
+                    self.current = self.running
+
+                    def change_target():
+                        self.current = changed
+                        return False
+
+                    with self.assertRaises(RouterAdapterOwnershipError):
+                        method(self.spec.pair, self.spec.ocr_model.alias, cancel_checker=change_target)
+                    post.assert_not_called()
+            with mock.patch.object(self.adapter, "_request_json") as post:
+                self.current = self.running
+                method(self.spec.pair, self.spec.ocr_model.alias)
+                post.assert_called_once()
+
+    def test_name_rebound_after_successful_gpu_sample_blocks_terminal_post(self) -> None:
+        coordinator = self._prepare()
+        self._load_ocr(coordinator)
+        self.adapter.load_model.reset_mock()
+        self.adapter.unload_model.side_effect = lambda *a, **kw: DockerRouterCommandAdapter.unload_model(
+            self.adapter, *a, **kw,
+        )
+        replacement = replace(self.running, container_id="2" * 64)
+        with mock.patch.object(
+            self.adapter, "_inspect_container",
+            side_effect=lambda ref: self.running if ref == self.running.container_id else replacement,
+        ), mock.patch.object(self.adapter, "_request_json", side_effect=RouterAdapterError("unexpected POST")) as post:
+            with self.assertRaises(RouterReleaseError):
+                coordinator.finish(service="ocr", stop_container=True)
+            post.assert_not_called()
+            self._assert_release_blocks_load(coordinator)
+        self.assertEqual(self.stops, [])
+        self.adapter.load_model.assert_not_called()
+
     def test_lifetime_must_still_be_stopped_after_last_gpu_sample(self) -> None:
         for phase in ("workerless", "loaded", "strict retry"):
             with self.subTest(phase=phase):
