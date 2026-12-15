@@ -154,6 +154,10 @@ _ROUTER_PAIRS: tuple[RouterPair, ...] = (
 )
 
 
+def router_container_name(kind: RouterPairKind) -> str:
+    return next(pair.container_name for pair in _ROUTER_PAIRS if pair.kind == kind)
+
+
 def canonical_sha256(value: Any) -> str:
     """Return the stable fingerprint used for Router identity and cache keys."""
 

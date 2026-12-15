@@ -266,6 +266,7 @@ class _FakeAdapter:
             driver_process_ids=frozenset({100}),
             worker_process_ids=frozenset(),
             gpu_uuid="GPU-router-test",
+            process_evidence_available=True,
         )
 
     def verify_terminal_stop(self, _contract, evidence, *, require_stopped):
@@ -752,10 +753,11 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
         ended = replace(running, running=False, pid=None, status="exited")
         start = mock.Mock()
         target_state = [stopped]
+        peer_state = [other_pair]
 
         def inspect(reference):
-            if reference == other_pair.container_id:
-                return other_ended
+            if reference in (other_pair.container_id, other_pair.name):
+                return peer_state[0]
             return target_state[0]
 
         def docker_command(command, **_kwargs):
@@ -764,6 +766,8 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
                 return SimpleNamespace(returncode=0, stdout=running.container_id)
             if command[1] == "stop" and command[-1] == running.container_id:
                 target_state[0] = ended
+            if command[1] == "stop" and command[-1] == other_pair.container_id:
+                peer_state[0] = other_ended
             return SimpleNamespace(returncode=0, stdout=running.container_id)
 
         with mock.patch.object(
@@ -802,7 +806,7 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
             6,
         )
         self.assertTrue(all(
-            reference in {other_pair.container_id, stopped.container_id, contract.pair.container_name}
+            reference in {other_pair.container_id, other_pair.name, stopped.container_id, contract.pair.container_name}
             for reference in (call.args[0] for call in inspect.call_args_list)
         ))
 
@@ -866,14 +870,17 @@ class LocalLlamaRouterContractTests(unittest.TestCase):
                 failure = RouterAdapterError("start inspection failed")
                 port_failure = RouterAdapterError("other pair stop failed")
                 other_contract = _contract(_spec("HunyuanOCR"))
-                other_pair = replace(_FakeAdapter(other_contract).prepare(other_contract), container_id="2" * 64)
+                other_pair = replace(
+                    _FakeAdapter(other_contract).prepare(other_contract),
+                    container_id="2" * 64, status="running", started_at="peer-start",
+                )
                 replacement = replace(running, started_at="2026-01-01T00:00:03Z")
                 reusing = [stopped, stopped]
                 outcomes = {
                     "cancelled": ((), [*reusing, running], cancel),
                     "inspect_failed": ((), [*reusing, failure, running], success),
                     "replaced_lifecycle": ((), [*reusing, running, replacement], success),
-                    "port_stop_failed": ((other_pair,), [stopped, failure], port_failure),
+                    "port_stop_failed": ((other_pair,), [stopped, other_pair, other_pair, failure], port_failure),
                 }
                 occupants, inspections, result = outcomes[case]
                 with mock.patch.object(adapter, "build_contract", return_value=contract), mock.patch.object(
@@ -1331,7 +1338,9 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
 
     def test_partial_prepare_releases_only_after_exact_stop_is_proven(self) -> None:
         spec = _spec()
-        contract = _contract(spec)
+        contract, _, running = LocalLlamaRouterContractTests._stopped_reuse_fixture(
+            DockerRouterCommandAdapter(), spec,
+        )
         name = spec.pair.container_name
         container_id = "1" * 64
         startup_error = RouterAdapterError("synthetic up failure")
@@ -1374,8 +1383,21 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                         return SimpleNamespace(returncode=1, stdout="", stderr="synthetic Docker access failure")
                     payload = [{
                         "Id": container_id, "Name": f"/{name}",
-                        "State": {"Running": phase != "stopped"},
-                        "Config": {"Labels": dict(contract.ownership_labels)},
+                        "State": {
+                            "Running": phase != "stopped", "StartedAt": running.started_at,
+                            "Status": "exited" if phase == "stopped" else "running",
+                            "Pid": 0 if phase == "stopped" else running.pid,
+                        },
+                        "Config": {
+                            "Labels": dict(contract.ownership_labels),
+                            "Cmd": running.command, "Entrypoint": running.entrypoint,
+                        },
+                        "Image": running.image_id,
+                        "Mounts": running.mounts,
+                        "HostConfig": {
+                            "PortBindings": running.configured_ports,
+                            "DeviceRequests": running.device_requests,
+                        },
                     }]
                     return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
 
@@ -1418,7 +1440,7 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
         with mock.patch.object(adapter, "build_contract", return_value=contract), mock.patch.object(
             adapter, "_containers_publishing_port", return_value=(existing,),
         ), mock.patch.object(
-            adapter, "_inspect_container", side_effect=[existing, cleanup_error, absent, absent, absent],
+            adapter, "_inspect_container", side_effect=[existing, cleanup_error, absent, absent],
         ) as inspect, mock.patch.object(
             adapter, "_run_compose",
         ) as compose, mock.patch.object(
@@ -1441,7 +1463,7 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
         self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
         self.assertEqual(
             [call.args[0] for call in inspect.call_args_list],
-            [spec.pair.container_name, *([existing.container_id] * 4)],
+            [spec.pair.container_name, *([existing.container_id] * 3)],
         )
 
     def test_prepare_cleanup_keeps_previous_or_replacement_container_untouched(self) -> None:
@@ -1928,7 +1950,8 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
                     router_worker_ids={100},
                     router_worker_alias=DEFAULT_GEMMA_ROUTER_MODEL,
                 ),
-                _gpu_snapshot(108.0, set(), router_worker_ids=set()),
+                _gpu_snapshot(1200.0, set()),  # The WSL worker remains hidden from the host.
+                _gpu_snapshot(108.0, set()),
             ]
         )
         coordinator2 = LocalLlamaRouterCoordinator(
@@ -1937,13 +1960,19 @@ class LocalLlamaRouterCoordinatorTests(unittest.TestCase):
             router_release_timeout_sec=0.0,
             router_attribution_timeout_sec=0.0,
         )
-        with mock.patch(
+        hidden = replace(
+            adapter2.terminal_gpu_evidence(adapter2.contract),
+            pid_namespace_hidden=True, host_process_ids=frozenset(),
+        )
+        with mock.patch.object(adapter2, "terminal_gpu_evidence", return_value=hidden), mock.patch(
             "modules.utils.local_llama_router.coordinator."
             "gpu_release_enforcement_enabled",
             return_value=True,
         ):
             with self.assertRaisesRegex(RouterSetupError, "GPU worker"):
                 coordinator2.load(spec, spec.ocr_model.alias, service="ocr")
+        self.assertEqual(adapter2.stop_calls, 1)
+        self.assertEqual(coordinator2.snapshot().state, RouterState.IDLE)
 
     def test_kept_container_release_allows_only_owned_worker_pid_to_disappear(self) -> None:
         spec = _spec()
@@ -2626,6 +2655,20 @@ class RouterStopBoundaryTests(unittest.TestCase):
         coordinator.prepare(self.spec, service="ocr")
         return coordinator
 
+    def _assert_release_blocks_load(self, coordinator):
+        self.assertEqual(coordinator.snapshot().state, RouterState.RELEASE_FAILED)
+        self.assertEqual(coordinator._fallback_arbiter.snapshot().active_model, "ocr")
+        with self.assertRaises(RuntimeLeaseConflictError):
+            coordinator.load(self.spec, self.spec.gemma_model.alias, service="gemma")
+
+    def test_restarted_compose_target_retains_lease_on_cancelled_cleanup(self) -> None:
+        coordinator = self._prepare()
+        self.current = replace(self.running, pid=101)
+        with self.assertRaises(RouterReleaseError):
+            coordinator.finish(service="ocr", stop_container=True, cancel_checker=lambda: True)
+        self._assert_release_blocks_load(coordinator)
+        self.assertEqual(self.stops, [])
+
     def test_compose_target_cannot_be_replaced_by_another_lifetime(self) -> None:
         self._prepare()
         for changes in ({"started_at": "new-start"}, {"pid": 101}, {"started_at": "new-start", "pid": 101}):
@@ -2659,6 +2702,7 @@ class RouterStopBoundaryTests(unittest.TestCase):
             result = coordinator.finish(service="ocr", stop_container=True)
         self.assertEqual(self.stops, [self.running.container_id])
         self.assertFalse(result.verified)
+        self._assert_release_blocks_load(coordinator)
 
     def test_strict_failed_pid_query_retains_release_failure(self) -> None:
         coordinator = self._prepare(_gpu_snapshot(100, {7}))
@@ -2667,7 +2711,22 @@ class RouterStopBoundaryTests(unittest.TestCase):
         with self.assertRaises(RouterReleaseError):
             coordinator.finish(service="ocr", stop_container=True)
         self.assertEqual(self.stops, [self.running.container_id])
-        self.assertEqual(coordinator.snapshot().state, RouterState.RELEASE_FAILED)
+        self._assert_release_blocks_load(coordinator)
+        self.assertFalse(coordinator.snapshot().release_evidence.verified)
+        with self.assertRaises(RouterReleaseError):
+            coordinator.finish(service="ocr", stop_container=True)
+        self.assertEqual(self.stops, [self.running.container_id])
+        self._assert_release_blocks_load(coordinator)
+
+    def test_unmatched_pid_and_failed_worker_probe_are_not_empty_sets(self) -> None:
+        self._prepare()
+        unavailable = _gpu_snapshot(200, set(), router_worker_ids=set())
+        unavailable["router_worker_processes"]["query_available"] = False
+        for snapshot in (_gpu_snapshot(200, {31}), unavailable):
+            with self.subTest(snapshot=snapshot):
+                self.gpu.return_value = snapshot
+                evidence = self.adapter.terminal_gpu_evidence(self.contract)
+                self.assertFalse(evidence.process_evidence_available)
 
     def test_confirmed_empty_worker_set_allows_terminal_cleanup_despite_cancel(self) -> None:
         coordinator = self._prepare(_gpu_snapshot(100, {7}))
@@ -2675,12 +2734,14 @@ class RouterStopBoundaryTests(unittest.TestCase):
         self.assertTrue(result.verified)
         self.assertEqual(self.stops, [self.running.container_id])
         self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+        self.assertIsNone(coordinator._fallback_arbiter.snapshot().active_model)
 
     def test_strict_workerless_retry_accepts_baseline_only_for_original_stop(self) -> None:
         coordinator = self._prepare(_gpu_snapshot(200, {7}), _gpu_snapshot(100, {7}))
         with self.assertRaisesRegex(RouterReleaseError, "timeout"):
             coordinator.finish(service="ocr", stop_container=True)
-        self.assertEqual(coordinator.snapshot().state, RouterState.RELEASE_FAILED)
+        self._assert_release_blocks_load(coordinator)
+        self.assertEqual(coordinator.snapshot().release_evidence.vram["status"], "timeout")
         self.assertEqual(self.stops, [self.running.container_id])
         try:
             result = coordinator.finish(service="ocr", stop_container=True)
@@ -2688,6 +2749,7 @@ class RouterStopBoundaryTests(unittest.TestCase):
             self.fail(f"Same-lifetime retry rejected the restored GPU baseline: {exc}")
         self.assertTrue(result.verified)
         self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+        self.assertIsNone(coordinator._fallback_arbiter.snapshot().active_model)
         self.gpu.assert_called_once()
         self.assertEqual(self.stops, [self.running.container_id])
 
@@ -2699,7 +2761,8 @@ class RouterStopBoundaryTests(unittest.TestCase):
         with self.assertRaises(RouterReleaseError):
             coordinator.finish(service="ocr", stop_container=True)
         self.assertEqual(self.stops, [self.running.container_id])
-        self.assertEqual(coordinator.snapshot().state, RouterState.RELEASE_FAILED)
+        self._assert_release_blocks_load(coordinator)
+        self.assertEqual(coordinator.snapshot().release_evidence.vram["status"], "timeout")
 
 
 class RouterTerminalLifecycleEvidenceTests(unittest.TestCase):
@@ -2719,6 +2782,7 @@ class RouterTerminalLifecycleEvidenceTests(unittest.TestCase):
             driver_process_ids=frozenset({31}),
             worker_process_ids=frozenset(),
             gpu_uuid="GPU-router-test",
+            process_evidence_available=True,
         )
 
     def _inspection(self, **changes):
@@ -2755,7 +2819,7 @@ class RouterTerminalLifecycleEvidenceTests(unittest.TestCase):
 
     def test_stopped_retry_accepts_exact_captured_stale_fingerprint(self) -> None:
         stale_labels = dict(self.contract.ownership_labels)
-        stale_labels[ROUTER_FINGERPRINT_LABEL] = "previous-fingerprint"
+        stale_labels[ROUTER_FINGERPRINT_LABEL] = "a" * 64
         inspection = self._inspection(
             labels=stale_labels,
             configured_ports={

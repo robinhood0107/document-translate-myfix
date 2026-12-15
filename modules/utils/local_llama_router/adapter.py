@@ -18,6 +18,7 @@ from urllib.parse import quote
 import requests
 
 from modules.utils.exceptions import OperationCancelledError
+from modules.utils.gpu_handoff import router_gpu_process_set
 from modules.utils.llama_cpp_runtime import (
     DEFAULT_MANAGED_RUNTIME_STOP_TIMEOUT_SEC,
     inspect_llama_cpp_version_from_image,
@@ -41,6 +42,7 @@ from .contracts import (
     build_router_contract,
     canonical_sha256,
     expected_router_server_args,
+    router_container_name,
     router_environment,
 )
 
@@ -82,6 +84,8 @@ class RouterContainerInspection:
         return bool(
             str(self.labels.get(ROUTER_OWNER_LABEL, "")) == ROUTER_OWNER_VALUE
             and pair in _ROUTER_PAIR_LABEL_VALUES
+            and self.name == router_container_name(RouterPairKind(pair))
+            and re.fullmatch(r"[0-9a-f]{64}", self.labels.get(ROUTER_FINGERPRINT_LABEL) or "")
             and self.labels.get(ROUTER_SERVICE_LABEL) == ROUTER_SERVICE_NAME
             and self.labels.get(ROUTER_PROJECT_LABEL)
             in {ROUTER_PROJECT_NAME, RouterPairKind(pair).compose_project}
@@ -110,7 +114,7 @@ class RouterModelSnapshot:
 class RouterTerminalGpuEvidence:
     container_id: str
     started_at: str
-    container_pid: int
+    container_pid: int | None
     ownership_labels: Mapping[str, str]
     pid_namespace_hidden: bool
     host_process_ids: frozenset[int]
@@ -118,6 +122,7 @@ class RouterTerminalGpuEvidence:
     driver_process_ids: frozenset[int]
     worker_process_ids: frozenset[int]
     gpu_uuid: str
+    process_evidence_available: bool
 
     @property
     def internal_process_ids(self) -> frozenset[int]:
@@ -206,7 +211,7 @@ class RouterCommandAdapter(Protocol):
     def terminal_gpu_evidence(
         self,
         contract: RouterRuntimeContract,
-    ) -> RouterTerminalGpuEvidence: ...
+    ) -> RouterTerminalGpuEvidence | None: ...
 
     def verify_terminal_stop(
         self,
@@ -636,7 +641,9 @@ class DockerRouterCommandAdapter:
         inspection = self._inspect_prepared_container(contract)
         if not inspection.exists:
             return
-        if not inspection.owned_by_router():
+        if not inspection.owned_by_router() or (
+            self._stop_target is None and inspection.name != contract.pair.container_name
+        ):
             raise RouterAdapterOwnershipError(
                 f"Refusing to stop foreign container {contract.pair.container_name}."
             )
@@ -656,7 +663,6 @@ class DockerRouterCommandAdapter:
         self._stop_inspection(
             inspection,
             cancel_checker=cancel_checker,
-            exact_lifecycle=True,
         )
 
     def _stop_inspection(
@@ -664,19 +670,18 @@ class DockerRouterCommandAdapter:
         inspection: RouterContainerInspection,
         *,
         cancel_checker: Callable[[], bool] | None,
-        exact_lifecycle: bool = False,
     ) -> None:
         self._raise_if_cancelled(cancel_checker, "before Router container stop")
-        reused = inspection.container_id == self._reuse_container_id
-        if exact_lifecycle:
-            if (
-                _CONTAINER_ID.fullmatch(inspection.container_id) is None
-                or not inspection.started_at
-                or not inspection.running
-                or inspection.pid is None
-            ):
-                raise RouterAdapterOwnershipError("Router stop lifecycle is incomplete.")
-            current = self._inspect_container(inspection.container_id)
+        if (
+            _CONTAINER_ID.fullmatch(inspection.container_id) is None
+            or not inspection.started_at
+            or not inspection.running
+            or inspection.status != "running"
+            or inspection.pid is None
+        ):
+            raise RouterAdapterOwnershipError("Router stop lifecycle is incomplete.")
+        for stage, reference in (("container-id", inspection.container_id), ("name-alias", inspection.name)):
+            current = self._inspect_container(reference)
             changed_fields = tuple(
                 field.name
                 for field in fields(inspection)
@@ -685,28 +690,8 @@ class DockerRouterCommandAdapter:
             if changed_fields:
                 raise RouterAdapterOwnershipError(
                     "Router changed before stop "
-                    f"(stage=container-id; fields={','.join(changed_fields)})."
+                    f"(stage={stage}; fields={','.join(changed_fields)})."
                 )
-            named = self._inspect_container(inspection.name)
-            changed_name_fields = tuple(
-                field
-                for field, unchanged in (
-                    ("exists", named.exists),
-                    ("container_id", named.container_id == inspection.container_id),
-                    ("name", named.name == inspection.name),
-                    ("labels", named.labels == inspection.labels),
-                    ("started_at", named.started_at == inspection.started_at),
-                    ("running", named.running),
-                )
-                if not unchanged
-            )
-            if changed_name_fields:
-                raise RouterAdapterOwnershipError(
-                    "Router changed before stop "
-                    f"(stage=name-alias; fields={','.join(changed_name_fields)})."
-                )
-        elif reused and self._inspect_container(inspection.container_id) != inspection:
-            raise RouterAdapterOwnershipError("Reused Router changed before stop.")
         completed = run_docker_command(
             [
                 "docker",
@@ -719,20 +704,21 @@ class DockerRouterCommandAdapter:
             cancel_checker=cancel_checker,
         )
         after = self._inspect_container(inspection.container_id)
-        named_after = self._inspect_container(inspection.name) if exact_lifecycle else after
-        if exact_lifecycle and (
+        named_after = self._inspect_container(inspection.name)
+        if (
             not after.exists
             or not named_after.exists
             or after.container_id != inspection.container_id
             or named_after.container_id != inspection.container_id
             or after.name != inspection.name
+            or named_after.name != inspection.name
             or after.labels != inspection.labels
             or named_after.labels != inspection.labels
             or after.started_at != inspection.started_at
             or named_after.started_at != inspection.started_at
         ):
             raise RouterAdapterOwnershipError("Router lifecycle changed during stop.")
-        if after.running or (exact_lifecycle and (after.status != "exited" or after.pid is not None)):
+        if any(item.running or item.status != "exited" or item.pid is not None for item in (after, named_after)):
             raise RouterAdapterError(
                 f"Owned Router container is still running after Docker stop "
                 f"(exit={completed.returncode}): {inspection.name}."
@@ -781,7 +767,8 @@ class DockerRouterCommandAdapter:
         released: list[str] = []
         for port in (pair.ocr_port, pair.gemma_port):
             for inspection in self._containers_publishing_port(port):
-                occupants[inspection.name] = inspection
+                if occupants.setdefault(inspection.name, inspection) != inspection:
+                    raise RouterAdapterOwnershipError("Router changed during port discovery.")
         target = occupants.get(pair.container_name)
         if require_pair_stopped and target is not None and target.running:
             raise RouterAdapterOwnershipError("Stopped Router changed during port cleanup.")
@@ -908,7 +895,7 @@ class DockerRouterCommandAdapter:
     def terminal_gpu_evidence(
         self,
         contract: RouterRuntimeContract,
-    ) -> RouterTerminalGpuEvidence:
+    ) -> RouterTerminalGpuEvidence | None:
         inspection = self._inspect_prepared_container(contract)
         stale_owned_target = bool(
             self._stop_target is not None
@@ -917,7 +904,7 @@ class DockerRouterCommandAdapter:
             and inspection.labels.get(ROUTER_PAIR_LABEL) == contract.pair.kind.value
         )
         if not inspection.exists:
-            raise RouterAdapterError("Router terminal GPU evidence is unavailable.")
+            return None
         if (
             not (inspection.owned_by(contract) or stale_owned_target)
             or _CONTAINER_ID.fullmatch(inspection.container_id) is None
@@ -933,66 +920,38 @@ class DockerRouterCommandAdapter:
             self._container_process_ids(inspection, host=True)
             if not pid_namespace_hidden and inspection.running
             else frozenset()
-        ) or frozenset()
+        )
         container_processes = (
             self._container_process_ids(inspection, host=False)
             if inspection.running
-            else frozenset()
-        ) or frozenset()
-        snapshot: Mapping[str, Any] = {}
+            else None
+        )
+        snapshot = {}
         if inspection.running:
             try:
                 snapshot = self.gpu_snapshot(contract)
+            except RouterAdapterOwnershipError:
+                raise
             except Exception:
                 pass
         gpu = snapshot.get("driver")
         primary = gpu.get("primary") if isinstance(gpu, Mapping) else None
         gpu_uuid = str(primary.get("uuid") or "").strip() if isinstance(primary, Mapping) else ""
-        driver_payload = snapshot.get("driver_processes")
-        driver_ids: set[int] = set()
-        if isinstance(driver_payload, Mapping) and driver_payload.get("query_available"):
-            driver_rows = driver_payload.get("rows")
-            if isinstance(driver_rows, list):
-                for row in driver_rows:
-                    if not isinstance(row, Mapping):
-                        driver_ids.clear()
-                        break
-                    if str(row.get("gpu_uuid") or "").strip() != gpu_uuid:
-                        continue
-                    pid = row.get("pid")
-                    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-                        driver_ids.clear()
-                        break
-                    driver_ids.add(pid)
-        worker_payload = snapshot.get("router_worker_processes")
-        worker_ids: set[int] = set()
-        if isinstance(worker_payload, Mapping) and worker_payload.get("query_available"):
-            worker_rows = worker_payload.get("rows")
-            if isinstance(worker_rows, list):
-                for row in worker_rows:
-                    if not isinstance(row, Mapping):
-                        worker_ids.clear()
-                        break
-                    if str(row.get("gpu_uuid") or "").strip() != gpu_uuid:
-                        worker_ids.clear()
-                        break
-                    pid = row.get("pid")
-                    if (
-                        isinstance(pid, bool)
-                        or not isinstance(pid, int)
-                        or pid <= 0
-                        or not bool(row.get("gpu_device_attached"))
-                    ):
-                        worker_ids.clear()
-                        break
-                    worker_ids.add(pid)
-        if pid_namespace_hidden:
-            if not driver_ids.issubset(container_processes):
-                driver_ids.clear()
-        elif not driver_ids.issubset(host_processes):
-            driver_ids.clear()
-        if not worker_ids.issubset(container_processes):
-            worker_ids.clear()
+        ids, source = router_gpu_process_set(snapshot, gpu_uuid=gpu_uuid)
+        # An unavailable process list or an unmatched PID is not an empty worker set.
+        namespace = (
+            container_processes if pid_namespace_hidden or source == "router-worker-dxg" else host_processes
+        )
+        process_evidence_available = bool(
+            ids is not None
+            and host_processes is not None
+            and container_processes is not None
+            and ids.issubset(namespace)
+            and (ids or source == "router-worker-dxg")
+        )
+        proven_ids = ids if process_evidence_available and ids else frozenset()
+        driver_ids = proven_ids if source == "driver" else frozenset()
+        worker_ids = proven_ids if source == "router-worker-dxg" else frozenset()
         current = self._inspect_prepared_container(contract)
         if (
             current.container_id != inspection.container_id
@@ -1009,13 +968,12 @@ class DockerRouterCommandAdapter:
             container_pid=inspection.pid,
             ownership_labels=dict(inspection.labels),
             pid_namespace_hidden=pid_namespace_hidden,
-            host_process_ids=(
-                frozenset(driver_ids) if not pid_namespace_hidden else frozenset()
-            ),
-            container_process_ids=container_processes,
-            driver_process_ids=frozenset(driver_ids),
-            worker_process_ids=frozenset(worker_ids),
+            host_process_ids=driver_ids if not pid_namespace_hidden else frozenset(),
+            container_process_ids=container_processes or frozenset(),
+            driver_process_ids=driver_ids,
+            worker_process_ids=worker_ids,
             gpu_uuid=gpu_uuid,
+            process_evidence_available=process_evidence_available,
         )
 
     def verify_terminal_stop(
@@ -1046,6 +1004,10 @@ class DockerRouterCommandAdapter:
                 or inspection.container_id != evidence.container_id
                 or inspection.name != contract.pair.container_name
                 or inspection.started_at != evidence.started_at
+                or (inspection.running and inspection.pid != evidence.container_pid)
+                or inspection.running != by_id.running
+                or inspection.pid != by_id.pid
+                or inspection.status != by_id.status
                 or dict(inspection.labels) != dict(evidence.ownership_labels)
                 or not (inspection.owned_by(contract) or stale_owned_target)
             ):
@@ -1757,21 +1719,17 @@ class DockerRouterCommandAdapter:
         if self._prepare_fingerprint not in (None, contract.fingerprint):
             raise RouterAdapterOwnershipError("Router prepare contract changed.")
         target = self._stop_target
-        if self._reuse_container_id is not None:
-            inspection = self._inspect_container(self._reuse_container_id)
+        if target is not None or self._reuse_container_id is not None:
+            inspection = self._inspect_container(self._reuse_container_id or target.container_id)
             if inspection.exists and (
                 target is None
                 or inspection.container_id != target.container_id
                 or inspection.name != target.name
                 or inspection.labels != target.labels
                 or inspection.started_at != target.started_at
+                or (inspection.running and (not target.running or inspection.pid != target.pid))
             ):
-                raise RouterAdapterOwnershipError("Reused Router lifecycle ownership is unproven.")
-            return inspection
-        if target is not None:
-            inspection = self._inspect_container(target.container_id)
-            if inspection.exists and inspection.labels != target.labels:
-                raise RouterAdapterOwnershipError("Router stop target ownership changed.")
+                raise RouterAdapterOwnershipError("Router stop target lifecycle changed.")
             return inspection
 
         inspection = self._inspect_container(contract.pair.container_name)

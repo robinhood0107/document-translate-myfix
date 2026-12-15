@@ -6,7 +6,7 @@ import logging
 import threading
 import time
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import Any, Callable, Iterator
 
@@ -69,6 +69,10 @@ class RouterReleaseError(RouterStateError):
     pass
 
 
+class _UnprovenRouterProcesses(RouterReleaseError):
+    """An exact stop could not establish which processes owned the GPU."""
+
+
 class RouterOwnershipError(RouterSetupError):
     pass
 
@@ -99,6 +103,7 @@ class _TerminalStopAttempt:
     host_before: dict[str, Any] | None
     gpu: RouterTerminalGpuEvidence | None
     gpu_correlated: bool
+    verified_zero_model_idle_stop: bool = False
 
     @property
     def process_ids(self) -> frozenset[int]:
@@ -467,6 +472,10 @@ class LocalLlamaRouterCoordinator:
             return self._last_release_evidence
         except Exception as exc:
             self._mark_release_failed(exc)
+            if isinstance(exc, _UnprovenRouterProcesses) and not gpu_release_enforcement_enabled():
+                # The arbiter has retained the lease. Preserve diagnostic-mode
+                # reporting without allowing a second model to start.
+                return self._last_release_evidence
             raise RouterReleaseError(f"Router terminal cleanup failed: {exc}") from exc
 
     def stop(
@@ -959,6 +968,8 @@ class LocalLlamaRouterCoordinator:
                 "Router 모델 unload 후 GPU 반환을 증명하지 못했습니다: "
                 f"{vram.get('status', 'unknown')}"
             )
+            if terminal_attempt and terminal_attempt.gpu and not terminal_attempt.gpu.process_evidence_available:
+                raise _UnprovenRouterProcesses(detail)
             if gpu_release_enforcement_enabled():
                 raise RouterReleaseError(detail)
             # 드라이버 보고 노이즈 하나로 실행 전체를 멈추지 않는다. 상태 전이는
@@ -1030,13 +1041,14 @@ class LocalLlamaRouterCoordinator:
                 "Router baseline evidence is missing for forced terminal cleanup."
             )
         terminal_attempt = self._terminal_stop_attempt_for(contract)
-        if terminal_attempt.gpu is not None:
-            self._adapter.verify_terminal_stop(
-                contract,
-                terminal_attempt.gpu,
-                require_stopped=False,
-            )
-        self._adapter.stop_pair(contract, cancel_checker=cancel_checker)
+        if not terminal_attempt.verified_zero_model_idle_stop:
+            if terminal_attempt.gpu is not None:
+                self._adapter.verify_terminal_stop(
+                    contract,
+                    terminal_attempt.gpu,
+                    require_stopped=False,
+                )
+            self._adapter.stop_pair(contract, cancel_checker=cancel_checker)
         if terminal_attempt.gpu is not None:
             self._adapter.verify_terminal_stop(
                 contract,
@@ -1046,15 +1058,19 @@ class LocalLlamaRouterCoordinator:
         host_uuid, host_used = self._router_gpu_memory(
             terminal_attempt.host_before or {}
         )
-        zero_model_workerless_stop = bool(
+        zero_model_workerless_stop = terminal_attempt.verified_zero_model_idle_stop or bool(
             allow_zero_model_workerless_stop
             and terminal_attempt.gpu is not None
+            and terminal_attempt.gpu.process_evidence_available
             and not terminal_attempt.gpu.internal_process_ids
             and bool(host_uuid)
             and bool(terminal_attempt.gpu.gpu_uuid)
             and host_uuid == terminal_attempt.gpu.gpu_uuid
             and isinstance(host_used, (int, float))
         )
+        if zero_model_workerless_stop and not terminal_attempt.verified_zero_model_idle_stop:
+            with self._state_lock:
+                self._terminal_stop_attempt = replace(terminal_attempt, verified_zero_model_idle_stop=True)
         try:
             vram = wait_for_router_container_stop_release(
                 terminal_attempt.host_before or {},
@@ -1085,14 +1101,6 @@ class LocalLlamaRouterCoordinator:
             )
         except Exception:
             vram = {"required": True, "measurement_available": False, "observed": False, "status": "unavailable"}
-        if not bool(vram.get("observed", False)):
-            detail = (
-                "Router 컨테이너 정지 후 GPU 반환을 증명하지 못했습니다: "
-                f"{vram.get('status', 'unknown')}"
-            )
-            if gpu_release_enforcement_enabled():
-                raise RouterReleaseError(detail)
-            logger.warning("%s 컨테이너는 이미 정지했으므로 계속합니다.", detail)
         evidence = RouterReleaseEvidence(
             model_alias="",
             container_stopped=True,
@@ -1103,6 +1111,17 @@ class LocalLlamaRouterCoordinator:
         )
         with self._state_lock:
             self._last_release_evidence = evidence
+        if not evidence.verified:
+            detail = (
+                "Router 컨테이너 정지 후 GPU 반환을 증명하지 못했습니다: "
+                f"{vram.get('status', 'unknown')}"
+            )
+            if terminal_attempt.gpu and terminal_attempt.gpu.container_pid and not terminal_attempt.gpu.process_evidence_available:
+                raise _UnprovenRouterProcesses(detail)
+            if gpu_release_enforcement_enabled():
+                raise RouterReleaseError(detail)
+            logger.warning("%s 컨테이너는 이미 정지했으므로 계속합니다.", detail)
+        with self._state_lock:
             self._clear_container_locked()
 
     def _terminal_stop_attempt_for(
@@ -1114,12 +1133,6 @@ class LocalLlamaRouterCoordinator:
         if attempt is not None:
             if attempt.fingerprint != contract.fingerprint:
                 raise RouterReleaseError("Router terminal stop evidence belongs to another contract.")
-            if attempt.gpu is not None:
-                self._adapter.verify_terminal_stop(
-                    contract,
-                    attempt.gpu,
-                    require_stopped=False,
-                )
             return attempt
 
         try:
@@ -1131,10 +1144,15 @@ class LocalLlamaRouterCoordinator:
         except RouterAdapterOwnershipError:
             raise
         except Exception:
+            if self._state is RouterState.PREPARING:
+                # Failed startup may not yet have established a stop target.
+                # Do not retry a failed identity lookup against a new object.
+                raise
             gpu = None
         host_uuid, host_used = self._router_gpu_memory(host_before or {})
         gpu_correlated = bool(
             gpu is not None
+            and gpu.process_evidence_available
             and host_uuid
             and host_uuid == gpu.gpu_uuid
             and isinstance(host_used, (int, float))
