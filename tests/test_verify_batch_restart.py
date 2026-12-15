@@ -1,0 +1,252 @@
+"""Model-free process tests for the short-batch restart supervisor."""
+
+import argparse
+import importlib.util
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify_batch_restart.py"
+spec = importlib.util.spec_from_file_location("verify_batch_restart", SCRIPT)
+runner = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runner)
+
+DRIVER = """
+import json, os, subprocess, sys, time, uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+def _install_isolated_qsettings():
+    sys.modules['comic'] = SimpleNamespace()
+    sys.modules['controller'] = SimpleNamespace(ComicTranslate=Window)
+    sys.modules['PySide6'] = SimpleNamespace(QtWidgets=SimpleNamespace(QApplication=App))
+
+class App:
+    def __init__(self):
+        self.aboutToQuit = SimpleNamespace(connect=lambda fn: setattr(self, 'quit', fn))
+
+    def exec(self):
+        window._start_batch_process_for_paths(['a'])
+        (job / 'resume').write_text('checkpoint')
+        (job / 'page').write_text('saved')
+        if mode == 'stage':
+            window.image_ctrl.update_processing_summary(source, {'translated_page_image_path': job / 'page'})
+        else:
+            window.register_batch_output(source, job / 'page')
+        if mode == 'mid_failure':
+            raise RuntimeError('second page failed')
+        window._finalize_batch_report()
+        if mode != 'missing_quit':
+            self.quit()
+        return int(mode == 'qt_error')
+
+class Window:
+    image_ctrl = SimpleNamespace(update_processing_summary=lambda *args: {})
+    batch_report_ctrl = SimpleNamespace(_current_batch_report={})
+    threadpool = SimpleNamespace(activeThreadCount=lambda: int(mode == 'worker'))
+
+    def _start_batch_process_for_paths(self, paths):
+        return mode != 'refused'
+
+    def register_batch_output(self, image_path, output_path):
+        return mode != 'unsaved'
+
+    def _finalize_batch_report(self):
+        folder = job / 'logs/app/runs'
+        folder.mkdir(parents=True)
+        if mode != 'missing_report':
+            report = dict(run_id='c' * 32 if mode == 'wrong_report' else rid,
+                          terminal_status='completed', report_status='completed', cleanup_status='completed')
+            (folder / ('run_demo_' + rid + '.json')).write_text(json.dumps(report))
+        return dict(terminal_status='cancelled' if mode == 'cancel' else 'completed',
+                    report_status='failed' if mode == 'report_failed' else 'completed',
+                    cleanup_status='completed')
+
+    def shutdown(self):
+        if mode == 'hang':
+            time.sleep(2)
+        if mode == 'orphan':
+            subprocess.Popen([sys.executable, '-B', '-I', '-c', 'import time; time.sleep(1)'])
+
+def _main(args):
+    global window, job, mode, source, rid
+    source = json.loads(Path(args.input_manifest).read_text())["page_paths"][0]
+    job = Path(os.environ['CT_VALIDATION_OUTPUT_DIR']) / 'jobs' / json.loads(
+        Path(args.input_manifest).read_text())['job']
+    assert job.is_dir()
+    mode = Path(args.settings_manifest).read_text()
+    if mode == 'second_fails' and len(list(job.parent.iterdir())) == 2:
+        mode = 'code1'
+    _install_isolated_qsettings()
+    app = sys.modules['PySide6'].QtWidgets.QApplication()
+    window = Window()
+    rid = 'd' * 32 if mode == 'same_report' else uuid.uuid4().hex
+    window.batch_report_ctrl._current_batch_report['run_report_id'] = rid
+    app.exec()
+    window.shutdown()
+    if mode == 'forced':
+        os._exit(0)
+    return int(mode in ('code1', 'cancel'))
+"""
+
+def synthetic_audit(mode, roster, reports, sha, root, *, run_id):
+    assert Path(roster["pages"][0]["image_path"]).read_text() == "source"
+    assert Path(roster["pages"][0]["output_path"]).read_text() == "saved"
+    directory = root / run_id
+    directory.mkdir()
+    if mode == "missing_audit":
+        return
+    if mode == "replay":
+        prior = list(root.parent.parent.glob("*/audits/*/audit.json"))
+        if prior:
+            run_id = prior[0].parent.name
+    data = dict(schema_version=1, candidate_sha=sha, run_id=run_id,
+                storage="passed", quality="passed", issues=[], report_ids=[reports[0]["run_id"]])
+    if mode == "bad_sha":
+        data["candidate_sha"] = "b" * 40
+    if mode == "invalid":
+        data["schema_version"] = True
+    if mode == "quality":
+        data["quality"] = "unassessed"
+        data["issues"] = [dict(area="quality", code="semantic_review", status="unassessed")]
+    if mode == "storage":
+        data["storage"] = "failed"
+    if mode == "bad_quality":
+        data["quality"] = "failed"
+    if mode == "stale_report":
+        data["report_ids"] = ["a" * 32]
+    runner.write(directory / "audit.json", data)
+
+
+class RestartTests(unittest.TestCase):
+    def chain(self, mode="normal", snapshots=None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = self.root = Path(temp.name)
+        args = argparse.Namespace(
+            candidate_sha="a" * 40, driver=root / "driver.py",
+            input_manifest=root / "manifest.json", settings_manifest=root / "settings",
+            timeout=1 if mode == "hang" else 5, grace=0 if mode == "hang" else 1,
+        )
+        args.driver.write_text(DRIVER, encoding="utf-8")
+        args.settings_manifest.write_text(mode, encoding="utf-8")
+        source = root / "a"
+        source.write_text("source")
+        runner.write(args.input_manifest, dict(expected_pages=1, page_paths=[str(source)]))
+        with (patch.dict(os.environ, CT_VALIDATION_OUTPUT_DIR=str(root)),
+              patch.object(runner, "check_candidate"),
+              patch.object(runner, "resources", side_effect=snapshots, return_value={"free": True})):
+            result = runner.supervise(args, root, lambda *a, **kw: synthetic_audit(mode, *a, **kw))
+        self.assertEqual(source.read_text(), "source")
+        self.assertEqual(result, runner.read(root / "batch-restart" / "summary.json"))
+        return result
+
+    def test_two_sequential_processes(self):
+        result = self.chain()
+        first, second = result["runs"]
+        self.assertEqual(result["status"], "passed", result)
+        self.assertNotEqual(first["run_id"], second["run_id"])
+        self.assertLessEqual(first["observed_ns"], second["launched_ns"])
+        for row in result["runs"]:
+            self.assertTrue(row["started"] and row["tree_empty"])
+            self.assertEqual(row["saved"], 1)
+            self.assertEqual(row["exit_code"], 0)
+            self.assertEqual(row["quality"], "passed")
+
+    def test_no_restart_on_incomplete_or_failed_exit(self):
+        for mode in ("missing_quit", "qt_error", "worker", "forced", "code1",
+                     "report_failed", "unsaved", "refused"):
+            with self.subTest(mode=mode):
+                result = self.chain(mode)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(result["operational"], "failed")
+                self.assertEqual(len(result["runs"]), 1)
+                self.assertNotIn("storage", result["runs"][0])
+
+    def test_preserves_cancelled_and_failed_work(self):
+        for mode, expected in (("cancel", "cancelled"), ("mid_failure", "failed")):
+            with self.subTest(mode=mode):
+                result = self.chain(mode)
+                self.assertEqual(result["status"], expected)
+                row, = result["runs"]
+                job = self.root / "jobs" / row["run_id"]
+                self.assertEqual((job / "resume").read_text(), "checkpoint")
+                self.assertEqual((job / "page").read_text(), "saved")
+
+    def test_hang_after_save_is_not_success(self):
+        result = self.chain("hang")
+        row, = result["runs"]
+        self.assertEqual(row["saved"], 1)
+        self.assertEqual(row["terminal"], "completed")
+        self.assertEqual(result["status"], "timed_out")
+        self.assertNotIn("exit_code", row)
+        self.assertFalse(row["tree_empty"])
+        # The synthetic child ends by itself. Wait before removing its fixture.
+        self.wait_fixture()
+
+    def wait_fixture(self):
+        import time
+        time.sleep(2)
+
+    def test_descendant_outlives_app(self):
+        row, = self.chain("orphan")["runs"]
+        self.assertEqual(row["exit_code"], 0)
+        self.assertFalse(row["tree_empty"])
+        self.assertEqual(row["status"], "failed")
+        self.wait_fixture()
+
+    def test_failed_second_run_or_replayed_verdict(self):
+        for mode in ("second_fails", "replay", "same_report"):
+            with self.subTest(mode=mode):
+                result = self.chain(mode)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual([r["status"] for r in result["runs"]], ["passed", "failed"])
+
+    def test_reject_unbound_or_incomplete_checks(self):
+        for mode in ("bad_sha", "invalid", "bad_quality", "storage", "missing_audit",
+                     "missing_report", "wrong_report", "stale_report"):
+            with self.subTest(mode=mode):
+                result = self.chain(mode)
+                self.assertEqual(result["status"], "failed")
+                self.assertEqual(len(result["runs"]), 1)
+
+    def test_unassessed_quality_allows_restart_only(self):
+        result = self.chain("quality")
+        self.assertTrue(result["restart_confirmed"])
+        self.assertEqual(result["operational"], "passed")
+        self.assertEqual(result["status"], "unassessed")
+        self.assertEqual(result["d2"], "unassessed")
+        self.assertEqual(len(result["runs"]), 2)
+        for row in result["runs"]:
+            self.assertTrue(row["natural_exit"])
+            self.assertEqual(row["storage"], "passed")
+
+    def test_stage_batched_image_summary(self):
+        self.assertEqual(self.chain("stage")["status"], "passed")
+
+    def test_busy_or_changed_external_resources(self):
+        row, = self.chain(snapshots=[{"free": False}])["runs"]
+        self.assertNotIn("pid", row)
+        row, = self.chain(snapshots=[{"free": True, "containers": ["external"]},
+                                     {"free": True, "containers": []}])["runs"]
+        self.assertFalse(row["resources_returned"])
+        self.assertEqual(row["status"], "failed")
+
+    def test_read_only_probes(self):
+        for containers, gpu, free in (("a external", "", True), ("a gemma-local-server", "", False),
+                                      ("b comic-translate-router-test", "", False), ("", "123", False)):
+            with patch.object(runner, "command", side_effect=[containers, gpu]) as probe:
+                self.assertEqual(runner.resources()["free"], free)
+                self.assertEqual(probe.call_args_list[0].args[:2], ("docker", "ps"))
+                self.assertEqual(probe.call_args_list[1].args[0], "nvidia-smi")
+
+    def test_candidate_must_be_clean_and_pinned(self):
+        for sha, dirty in (("b" * 40, ""), ("a" * 40, " M script.py")):
+            with patch.object(runner, "command", side_effect=[sha, dirty]), self.assertRaises(ValueError):
+                runner.check_candidate("a" * 40)
+
+
+if __name__ == "__main__":
+    unittest.main()
