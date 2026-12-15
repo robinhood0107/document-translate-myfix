@@ -3102,7 +3102,7 @@ class RouterStopBoundaryTests(unittest.TestCase):
 
     _ocr_policy = {"primary_ocr_engine": "PaddleOCR VL"}
 
-    def _nested_ocr_stage(self, strict, phase, target=None):
+    def _nested_ocr_stage(self, strict, phase, target=None, *, mock_gemma=True):
         self.stops.clear()
         coordinator = self._new_coordinator(_gpu_snapshot(100, {7}))
         stage, arbiter = self._shared_stage()
@@ -3120,7 +3120,8 @@ class RouterStopBoundaryTests(unittest.TestCase):
         self.enterContext(mock.patch.object(ocr, "_inspect_managed_container", return_value=None))
         self.enterContext(mock.patch.object(ocr, "_router_runtime_spec", return_value=self.spec))
         self.enterContext(mock.patch.object(gemma, "_stop_managed_container", return_value=False))
-        self.enterContext(mock.patch.object(gemma, "ensure_server"))
+        if mock_gemma:
+            self.enterContext(mock.patch.object(gemma, "ensure_server"))
         self.enterContext(mock.patch(
             "pipeline.stage_batched_processor.wait_for_global_vram_release",
             partial(wait_for_global_vram_release, sampler=lambda: _gpu_snapshot(100, {7})),
@@ -3383,6 +3384,239 @@ class RouterStopBoundaryTests(unittest.TestCase):
         self.adapter._run_compose.assert_not_called()
         post.assert_not_called()
         self.assertEqual(self.stops, [])
+
+    def _gemma_handoff(self, strict, *, transition_callback=None):
+        coordinator, stage, arbiter, post = self._nested_ocr_stage(strict, "handoff", mock_gemma=False)
+        if transition_callback is not None:
+            arbiter = RuntimeResourceArbiter(transition_callback=transition_callback)
+            stage.main_page.runtime_resource_arbiter = arbiter
+        stage.inpainting = mock.Mock()
+        self.enterContext(mock.patch("pipeline.stage_batched_processor.get_inpainter_runtime", return_value={
+            "device": "cuda",
+        }))
+        gemma = stage.main_page.local_translation_runtime_manager
+        self.enterContext(mock.patch.object(
+            gemma, "_load_runtime_contract", side_effect=AssertionError("unexpected standalone startup"),
+        ))
+        resident = ()
+
+        def request(method, url, *, json_payload, **_kwargs):
+            nonlocal resident
+            self.assertEqual(method, "POST")
+            self.assertEqual(self.current, self.running)
+            resident = (json_payload["model"],) if url.endswith("/load") else ()
+
+        post.side_effect = request
+        self.adapter.model_snapshot.side_effect = lambda _pair: RouterModelSnapshot(
+            resident, len(resident), True, (), {}, {},
+        )
+        self.gpu.side_effect = lambda _contract: (
+            _gpu_snapshot(200, {31}) if resident else _gpu_snapshot(100, set())
+        )
+        stage._await_ocr_runtime(self._ocr_policy)
+        self.assertEqual(arbiter.snapshot().active_model, "paddleocr_vl")
+        stage._shutdown_runtime_with_retry(
+            "OCR", stage.main_page.local_ocr_runtime_manager, context="OCR to Gemma",
+            raise_on_failure=True, release_for_handoff=True, service="paddleocr_vl",
+        )
+        self.assertEqual(coordinator.snapshot().state, RouterState.CONTAINER_READY)
+        self.assertTrue(coordinator.snapshot().release_evidence.verified)
+        self.assertIsNone(arbiter.snapshot().active_model)
+        self.assertEqual(post.call_count, 2)
+        post.reset_mock()
+        return coordinator, stage, arbiter, post
+
+    def _request_inpainter(self, stage):
+        # This is a separate request after the failed prewarm, not an automatic fallback.
+        try:
+            stage._ensure_inpainter()
+        except RuntimeLeaseConflictError:
+            return False
+        stage._release_inpainter_runtime_lease(release_succeeded=True)
+        return True
+
+    def _assert_gemma_retained(self, coordinator, stage, arbiter, first):
+        manager = stage.main_page.local_translation_runtime_manager
+        lease = arbiter.snapshot()
+        inferred = False
+        try:
+            with manager.router_inference_lease(stage.main_page.settings_page):
+                inferred = True
+        except (RouterStateError, LocalServiceSetupError):
+            pass
+        admitted = self._request_inpainter(stage)
+        self.assertEqual(
+            (lease.active_model, lease.states["gemma"], inferred, admitted, stage.inpainting._ensure_inpainter.call_count),
+            ("gemma", "release_failed", False, False, 0),
+        )
+        self.assertEqual(coordinator.snapshot(), first)
+        self.assertEqual(first.state, RouterState.RELEASE_FAILED)
+        self.assertTrue(first.failure)
+        self.assertFalse(first.accepting_requests)
+        self.assertEqual(self.stops, [])
+        manager._load_runtime_contract.assert_not_called()
+
+    def test_gemma_handoff_loss_blocks_separate_inpainter_request_and_retries(self) -> None:
+        targets = {**self._changed_targets(), "name": replace(self.running, name="other")}
+        errors = (LocalServiceSetupError, RouterReleaseError, RuntimeLeaseConflictError)
+        for strict in ("", "1"):
+            for phase in ("ready", "pid"):
+                for case, target in targets.items():
+                    with self.subTest(strict=strict, phase=phase, case=case):
+                        coordinator, stage, arbiter, post = self._gemma_handoff(strict)
+                        original = self.docker.side_effect
+
+                        def docker(command, **kwargs):
+                            result = original(command, **kwargs)
+                            if command[1] == "exec":
+                                self.current = target
+                            return result
+
+                        if phase == "ready":
+                            self.current = target
+                        else:
+                            self.docker.side_effect = docker
+                        with ThreadPoolExecutor(max_workers=1) as stage._prewarm_executor:
+                            stage._start_gemma_prewarm()
+                            with self.assertRaises(errors):
+                                stage._prewarm_jobs["gemma"].result(timeout=5)
+                            first = coordinator.snapshot()
+                            with self.assertRaises(errors):
+                                stage._await_gemma_runtime()
+                        self.assertIn("changed", first.failure)
+                        self.assertEqual(post.call_count, int(phase == "pid"))
+                        self._assert_gemma_retained(coordinator, stage, arbiter, first)
+                        for _ in range(3):
+                            with self.assertRaises(RuntimeLeaseConflictError):
+                                stage._await_gemma_runtime()
+                        stage._shutdown_prewarm_executor()
+                        with self.assertRaises(RouterReleaseError):
+                            stage._shutdown_managed_runtimes(ocr_service="paddleocr_vl", raise_on_failure=True)
+                        arbiter.reset()
+                        self._assert_gemma_retained(coordinator, stage, arbiter, first)
+                        self.assertEqual(post.call_count, int(phase == "pid"))
+
+    def test_gemma_handoff_verified_stop_allows_next_generation(self) -> None:
+        for strict in ("", "1"):
+            for lost in (False, True):
+                with self.subTest(strict=strict, lost=lost):
+                    coordinator, stage, arbiter, post = self._gemma_handoff(strict)
+                    gemma = stage.main_page.local_translation_runtime_manager
+                    with ThreadPoolExecutor(max_workers=1) as stage._prewarm_executor:
+                        stage._start_gemma_prewarm()
+                        stage._await_gemma_runtime()
+                    post.assert_called_once()
+                    self.assertEqual(arbiter.snapshot().active_model, "gemma")
+                    self.assertFalse(self._request_inpainter(stage))
+                    with gemma.router_inference_lease(stage.main_page.settings_page) as alias:
+                        self.assertEqual(alias, DEFAULT_GEMMA_ROUTER_MODEL)
+                    if lost:
+                        self.current = self._changed_targets()["missing"]
+                        with self.assertRaises(RouterReleaseError):
+                            stage._await_gemma_runtime()
+                        self._assert_gemma_retained(coordinator, stage, arbiter, coordinator.snapshot())
+                        self.current = self.running
+                    stage._shutdown_prewarm_executor()
+                    stage._shutdown_managed_runtimes(ocr_service="paddleocr_vl", raise_on_failure=True)
+                    self.assertEqual(self.stops, [self.running.container_id])
+                    self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+                    self.assertTrue(coordinator.snapshot().release_evidence.verified)
+                    self.assertIsNone(arbiter.snapshot().active_model)
+                    self.assertEqual(post.call_count, 1 if lost else 2)
+                    arbiter.reset()
+                    self.assertTrue(self._request_inpainter(stage))
+                    stage.inpainting._ensure_inpainter.assert_called_once()
+
+    def test_gemma_handoff_cancel_before_or_during_load_and_foreign_owner(self) -> None:
+        for strict in ("", "1"):
+            for phase in ("foreign", "before", "during", "lost"):
+                with self.subTest(strict=strict, phase=phase):
+                    coordinator, stage, arbiter, post = self._gemma_handoff(strict)
+                    gemma = stage.main_page.local_translation_runtime_manager
+                    if phase == "foreign":
+                        with arbiter.model_start(arbiter.token("other")):
+                            pass
+                        with self.assertRaises(RuntimeLeaseConflictError):
+                            stage._await_gemma_runtime()
+                        self.assertEqual(arbiter.snapshot().active_model, "other")
+                        self.assertFalse(gemma.router_is_active())
+                        self.assertEqual(self.stops, [])
+                        post.assert_not_called()
+                        continue
+                    if phase == "before":
+                        stage.main_page.is_current_task_cancelled = lambda: True
+                        with self.assertRaises(OperationCancelledError):
+                            stage._await_gemma_runtime()
+                        self.assertEqual(coordinator.snapshot().state, RouterState.CONTAINER_READY)
+                        self.assertIsNone(arbiter.snapshot().active_model)
+                        self.assertFalse(gemma.router_is_active())
+                        post.assert_not_called()
+                        continue
+                    send = post.side_effect
+
+                    def cancel(*args, **kwargs):
+                        send(*args, **kwargs)
+                        if phase == "lost":
+                            self.current = self._changed_targets()["missing"]
+                        raise OperationCancelledError("Gemma load cancelled")
+
+                    post.side_effect = cancel
+                    if phase == "lost":
+                        with self.assertRaises((LocalServiceSetupError, RouterReleaseError)):
+                            stage._await_gemma_runtime()
+                        first = coordinator.snapshot()
+                        self.assertIn("OperationCancelledError: Gemma load cancelled", first.failure)
+                        self._assert_gemma_retained(coordinator, stage, arbiter, first)
+                    else:
+                        with self.assertRaisesRegex(OperationCancelledError, "Gemma load cancelled"):
+                            stage._await_gemma_runtime()
+                        self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+                        self.assertTrue(coordinator.snapshot().release_evidence.verified)
+                        self.assertIsNone(arbiter.snapshot().active_model)
+                    post.assert_called_once()
+
+    def test_gemma_handoff_transient_loss_does_not_admit_queued_inpainter(self) -> None:
+        for strict in ("", "1"):
+            with self.subTest(strict=strict):
+                requested = threading.Event()
+                entered = threading.Event()
+
+                def restore(service, state, _previous, _outcome):
+                    if service == "gemma" and state.value == "release_failed":
+                        self.current = self.running
+
+                coordinator, stage, arbiter, post = self._gemma_handoff(strict, transition_callback=restore)
+                original = self.docker.side_effect
+
+                def docker(command, **kwargs):
+                    result = original(command, **kwargs)
+                    if command[1] == "exec":
+                        entered.set()
+                        if not requested.wait(5):
+                            raise TimeoutError("no queued request")
+                        self.current = self._changed_targets()["missing"]
+                    return result
+
+                def request():
+                    requested.set()
+                    return self._request_inpainter(stage)
+
+                self.docker.side_effect = docker
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    loading = pool.submit(stage._await_gemma_runtime)
+                    self.assertTrue(entered.wait(5))
+                    queued = pool.submit(request)
+                    with self.assertRaises((LocalServiceSetupError, RouterReleaseError)):
+                        loading.result(timeout=5)
+                    self.assertFalse(queued.result(timeout=5))
+                self.assertEqual(self.current, self.running)
+                first = coordinator.snapshot()
+                self._assert_gemma_retained(coordinator, stage, arbiter, first)
+                post.assert_called_once()
+                stage._shutdown_managed_runtimes(ocr_service="paddleocr_vl", raise_on_failure=True)
+                self.assertTrue(coordinator.snapshot().release_evidence.verified)
+                self.assertIsNone(arbiter.snapshot().active_model)
+                self.assertEqual(self.stops, [self.running.container_id])
 
     def test_acquired_startup_loss_before_readiness_retains_lease_and_cause(self) -> None:
         def start(command, **kwargs):
