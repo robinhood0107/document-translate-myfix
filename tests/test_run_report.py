@@ -163,7 +163,7 @@ class BuildRunReportTests(unittest.TestCase):
         )
         self.assertEqual(review["quality"]["status"], "review_required")
         self.assertEqual(review["quality"]["review_units"]["value"], 1)
-        self.assertEqual(review["terminal_status"], "incomplete")
+        self.assertEqual(review["terminal_status"], "review_required")
         self.assertEqual(review["pages"][0]["quality_status"], "review_required")
 
         unobserved = build_run_report(
@@ -456,7 +456,18 @@ class BuildRunReportTests(unittest.TestCase):
         self.assertEqual(failed["quality"]["status"], "failed")
         self.assertEqual(failed["terminal_status"], "failed")
         self.assertEqual(review["quality"]["status"], "review_required")
-        self.assertEqual(review["terminal_status"], "incomplete")
+        self.assertEqual(review["terminal_status"], "review_required")
+
+        review_with_unmeasured_output = _report(
+            page_outcomes=[{
+                "image_name": "example_source.png",
+                "quality_status": "review_required",
+            }],
+            output_summary={"input_count": 1, "output_count": None, "fallbacks": []},
+            terminal_status="completed",
+            processing_status="completed",
+        )
+        self.assertEqual(review_with_unmeasured_output["terminal_status"], "incomplete")
 
     def test_normal_output_and_stage_failure_have_distinct_quality(self) -> None:
         normal = _report(

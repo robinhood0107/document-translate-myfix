@@ -16,7 +16,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from app.ui.settings.settings_page import SettingsPage
 from modules.ocr.factory import OCRFactory
 from modules.ocr.ocr_paddle_VL import PaddleOCRVLEngine
-from modules.ocr.persistent_cache import OCRPersistentResultCache
+from modules.ocr.paddle_crop.transport import PaddleDirectOcrTruncatedError
+from modules.ocr.persistent_cache import (
+    OCRPersistentResultCache,
+    OCRResultCacheRecord,
+    canonical_json,
+    snapshot_raw_ocr_result,
+)
 from modules.utils.exceptions import OperationCancelledError
 from modules.utils.ocr_debug import (
     OCR_EMPTY_REASON_NON_TEXT_RESPONSE,
@@ -244,6 +250,7 @@ class PaddleOCRVLEngineTests(unittest.TestCase):
                 )
                 self.assertTrue(second_plan.all_hit)
                 self.assertFalse(second_plan.requires_runtime)
+
                 with mock.patch.object(
                     engine,
                     "_request_ocr_text_from_encoded",
@@ -266,6 +273,36 @@ class PaddleOCRVLEngineTests(unittest.TestCase):
                     engine.last_page_profile["performance"]["request_bytes"],
                     0,
                 )
+
+    def test_persistent_cache_retries_truncated_blocks_including_legacy_records(self) -> None:
+        engine = PaddleOCRVLEngine()
+        engine.initialize(_FakeSettings(scheduler_mode="fixed", parallel_workers=1))
+        image = np.full((240, 320, 3), 220, dtype=np.uint8)
+        identity = {"runtime_fingerprint": "runtime-test"}
+        first_block = _make_block(40, 50, 220, 95)
+        with tempfile.TemporaryDirectory() as temp_dir, OCRPersistentResultCache(
+            Path(temp_dir) / "ocr.sqlite3"
+        ) as store:
+            first_plan = engine.prepare_persistent_cache(image, [first_block], store, identity)
+            with mock.patch.object(
+                engine, "_request_ocr_text_from_encoded",
+                side_effect=PaddleDirectOcrTruncatedError("truncated"),
+            ):
+                engine.process_persistent_cache_plan(first_plan)
+            self.assertEqual(engine.build_persistent_cache_records(first_plan), [])
+            job = first_plan.jobs[0]
+            self.assertTrue(store.store_records([OCRResultCacheRecord(
+                cache_key=job["cache_key"],
+                identity_json=job["cache_identity_json"],
+                result_json=canonical_json(snapshot_raw_ocr_result(first_block)),
+            )]))
+
+            second_block = _make_block(40, 50, 220, 95)
+            retry_plan = engine.prepare_persistent_cache(image, [second_block], store, identity)
+            self.assertTrue(retry_plan.requires_runtime)
+            with mock.patch.object(engine, "_request_ocr_text_from_encoded", return_value="テスト"):
+                engine.process_persistent_cache_plan(retry_plan)
+            self.assertEqual(second_block.text, "テスト")
 
     def test_persistent_cache_key_changes_with_exact_crop_pixels(self) -> None:
         engine = PaddleOCRVLEngine()

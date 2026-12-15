@@ -6,7 +6,8 @@ cd "$ROOT_DIR"
 
 REMOTE_NAME="${1:-}"
 BRANCH_NAME="$(git branch --show-current)"
-PUSH_UPDATES_FILE="$(mktemp "$ROOT_DIR/.git/commit-attribution-push.XXXXXX")"
+GIT_DIR_PATH="$(git rev-parse --absolute-git-dir)"
+PUSH_UPDATES_FILE="$(mktemp "$GIT_DIR_PATH/commit-attribution-push.XXXXXX")"
 PUSH_UPDATES_FILE_REL="$(realpath --relative-to="$ROOT_DIR" "$PUSH_UPDATES_FILE")"
 trap 'rm -f "$PUSH_UPDATES_FILE"' EXIT
 cat >"$PUSH_UPDATES_FILE"

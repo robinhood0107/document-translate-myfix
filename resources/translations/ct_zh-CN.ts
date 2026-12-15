@@ -228,6 +228,10 @@
         <source>The run finished, but some results or cleanup remain unverified. Outputs are preserved.</source>
         <translation>运行已结束，但部分结果或清理状态尚未验证。输出已保留。</translation>
     </message>
+    <message>
+        <source>Review required</source>
+        <translation>需要复核</translation>
+    </message>
 </context>
 <context>
     <name>ComicTranslate</name>

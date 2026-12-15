@@ -40,6 +40,7 @@ OCR_EMPTY_REASON_SPOTTING_UNMATCHED = (
     "PaddleOCR VL Spotting did not map a native region to this detector block."
 )
 OCR_EMPTY_REASON_HUNYUAN_TRUNCATED = "ocr_response_truncated"
+OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT = "truncated_without_typography_evidence"
 HUNYUAN_OCR_RESPONSE_CONTRACT_VERSION = "hunyuan_finish_reason_v1"
 PADDLE_SPOTTING_OCR_RESPONSE_CONTRACT_VERSION = "paddle_spotting_full_page_v3"
 UI_PANEL_MODE_PRESERVE_ORIGINAL = "preserve_original"

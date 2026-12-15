@@ -270,6 +270,8 @@ class SeriesControllerBusyTests(unittest.TestCase):
             controller._apply_workspace_state = mock.Mock()
             controller._update_queue_runtime = mock.Mock()
             controller._start_batch_for_active_child = mock.Mock()
+            controller.main.batch_report_ctrl = mock.Mock()
+            controller.main.batch_report_ctrl.get_latest_retry_paths.return_value = ["failed.png"]
 
             with mock.patch("app.controllers.series.QtCore.QTimer.singleShot") as single_shot:
                 controller.on_batch_process_finished(
@@ -298,6 +300,8 @@ class SeriesControllerBusyTests(unittest.TestCase):
 
             self.assertEqual(controller._queue_retry_remaining["item-1"], 1)
             retry_shot.assert_called_once()
+            retry_shot.call_args.args[2]()
+            controller._start_batch_for_active_child.assert_called_once_with(["failed.png"])
 
     def test_series_manifest_commit_failure_restores_controller_state(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

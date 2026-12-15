@@ -228,6 +228,10 @@
         <source>The run finished, but some results or cleanup remain unverified. Outputs are preserved.</source>
         <translation>Запуск завершён, но часть результатов или очистки не проверена. Результаты сохранены.</translation>
     </message>
+    <message>
+        <source>Review required</source>
+        <translation>Требуется проверка</translation>
+    </message>
 </context>
 <context>
     <name>ComicTranslate</name>

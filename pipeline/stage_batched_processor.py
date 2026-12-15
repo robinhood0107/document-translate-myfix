@@ -75,7 +75,9 @@ from modules.ocr.common.result_contract import (
     PROCESSING_ACTION_PRESERVE,
     PROCESSING_ACTION_REVIEW,
     PROCESSING_ACTION_TRANSLATE_INPAINT,
+    assign_ocr_processing_contract,
     canonicalize_exact_duplicate_blocks,
+    finalize_ocr_processing_contract,
     finalize_ocr_processing_contracts,
     select_translate_inpaint_blocks,
 )
@@ -137,9 +139,11 @@ from modules.utils.ocr_debug import (
     OCR_EMPTY_REASON_EMBEDDED_UI_CLUSTER,
     OCR_EMPTY_REASON_NON_TEXT_RESPONSE,
     OCR_EMPTY_REASON_TEXT_FREE_NO_VISUAL_EVIDENCE,
+    OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT,
     all_empty_blocks_are_rejected,
     drop_embedded_ui_ocr_blocks,
     drop_rejected_empty_ocr_blocks,
+    expand_bbox,
     split_inpaint_protected_ocr_blocks,
 )
 from modules.utils.ocr_quality import summarize_ocr_quality
@@ -156,7 +160,10 @@ from pipeline.inpaint_cleanup_job import (
     run_inpaint_cleanup,
 )
 from modules.utils.run_report import build_run_report, write_run_report
-from modules.utils.text_normalization import RENDER_NORMALIZABLE_GLYPHS
+from modules.utils.text_normalization import (
+    RENDER_NORMALIZABLE_GLYPHS,
+    remove_invisible_format_chars,
+)
 from modules.utils.textblock import (
     ensure_text_block_id,
     sort_blk_list,
@@ -2993,7 +3000,7 @@ class StageBatchedProcessor(BatchProcessor):
                     )
                 )
 
-        def process_engine_image(engine) -> None:
+        def process_engine_image(engine, blocks) -> None:
             nonlocal cache_identity, cache_key, cache_status
             runtime_manager = getattr(
                 self.main_page,
@@ -3021,7 +3028,7 @@ class StageBatchedProcessor(BatchProcessor):
                         else None
                     ),
                 ):
-                    engine.process_image(ctx.image, ctx.blk_list)
+                    engine.process_image(ctx.image, blocks)
                 return
             if isinstance(runtime_manager, LocalOCRRuntimeManager) and engine_key in {
                 "PaddleOCR VL", "PaddleOCR VL Spotting", "HunyuanOCR", "MangaLMM"
@@ -3073,7 +3080,7 @@ class StageBatchedProcessor(BatchProcessor):
                         )
                         cache_status = "miss"
                     self._record_actual_ocr_dispatch_identity(identity)
-            engine.process_image(ctx.image, ctx.blk_list)
+            engine.process_image(ctx.image, blocks)
 
         paddle_plan = ctx.paddleocr_cache_plan
         paddle_engine = ctx.paddleocr_cache_engine
@@ -3146,7 +3153,7 @@ class StageBatchedProcessor(BatchProcessor):
                 engine,
                 expected_cache_identity=cache_identity,
             )
-            process_engine_image(engine)
+            process_engine_image(engine, ctx.blk_list)
             page_profile = dict(getattr(engine, "last_page_profile", {}) or {})
             snapshot_raw_results()
             apply_ocr_result_dictionary(ctx.blk_list, settings_page.get_ocr_result_dictionary_rules())
@@ -3160,15 +3167,20 @@ class StageBatchedProcessor(BatchProcessor):
             engine_name = engine.__class__.__name__
             records = []
 
-        quality = summarize_ocr_quality(ctx.blk_list)
+        retry_blocks = [
+            block for block in ctx.blk_list
+            if getattr(block, "ocr_reject_reason", "") != OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+        ]
+        quality = summarize_ocr_quality(retry_blocks)
         if (
             project_checkpoint_hit is None
             and engine_key != "PaddleOCR VL Spotting"
+            and retry_blocks
             and quality.get("low_quality", False)
-            and not all_empty_blocks_are_rejected(ctx.blk_list)
+            and not all_empty_blocks_are_rejected(retry_blocks)
         ):
             attempt_count += 1
-            for blk in ctx.blk_list:
+            for blk in retry_blocks:
                 blk.text = ""
                 blk.texts = []
                 blk.ocr_regions = []
@@ -3208,7 +3220,7 @@ class StageBatchedProcessor(BatchProcessor):
                         self._paddleocr_cache_identity = actual_cache_identity
                 retry_plan = paddle_engine.prepare_persistent_cache(
                     ctx.image,
-                    ctx.blk_list,
+                    retry_blocks,
                     self._paddleocr_cache_store,
                     self._paddleocr_cache_identity,
                     lookup=False,
@@ -3227,7 +3239,7 @@ class StageBatchedProcessor(BatchProcessor):
                     **self._factory_cache_options(),
                 )
                 attach_cancel_checker(engine)
-                process_engine_image(engine)
+                process_engine_image(engine, retry_blocks)
                 page_profile = dict(getattr(engine, "last_page_profile", {}) or {})
             snapshot_raw_results()
             apply_ocr_result_dictionary(ctx.blk_list, settings_page.get_ocr_result_dictionary_rules())
@@ -3237,20 +3249,30 @@ class StageBatchedProcessor(BatchProcessor):
             }:
                 self.cache_manager._cache_ocr_results(cache_key, ctx.blk_list)
             cache_status = "refreshed" if cache_key is not None else "disabled"
-            quality = summarize_ocr_quality(ctx.blk_list)
             engine_name = engine.__class__.__name__
 
         if records and self._paddleocr_cache_store is not None:
             self._paddleocr_cache_store.store_records(records)
 
+        checkpoint_blocks = ctx.blk_list
         ctx.blk_list, rejected_empty_blocks = drop_rejected_empty_ocr_blocks(ctx.blk_list)
+        # 검토 영역을 마스크 보호 목록에 남겨 주변 글자의 인페인트에서도 보존한다.
+        review_blocks = [
+            block for block in rejected_empty_blocks
+            if getattr(block, "ocr_reject_reason", "") == OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+        ]
+        if review_blocks:
+            ctx.blk_list.extend(review_blocks)
+            rejected_empty_blocks = [
+                block for block in rejected_empty_blocks
+                if getattr(block, "ocr_reject_reason", "") != OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+            ]
         if rejected_empty_blocks:
             logger.info(
                 "Dropped %d rejected empty OCR block(s) before stage-batched inpaint for %s.",
                 len(rejected_empty_blocks),
                 ctx.image_name,
             )
-            quality = summarize_ocr_quality(ctx.blk_list)
             page_profile = dict(page_profile or {})
             page_profile["rejected_empty_dropped_block_count"] = len(rejected_empty_blocks)
 
@@ -3261,9 +3283,26 @@ class StageBatchedProcessor(BatchProcessor):
                 len(embedded_ui_blocks),
                 ctx.image_name,
             )
-            quality = summarize_ocr_quality(ctx.blk_list)
             page_profile = dict(page_profile or {})
             page_profile["embedded_ui_dropped_block_count"] = len(embedded_ui_blocks)
+
+        quality = summarize_ocr_quality(
+            block for block in ctx.blk_list
+            if getattr(block, "ocr_reject_reason", "") != OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+        )
+
+        for block in ctx.blk_list:
+            if remove_invisible_format_chars(str(getattr(block, "text", "") or "")).strip():
+                continue
+            finalize_ocr_processing_contract(block)
+            if block.processing_action == PROCESSING_ACTION_TRANSLATE_INPAINT:
+                assign_ocr_processing_contract(
+                    block,
+                    semantic_role=block.semantic_role,
+                    processing_action=PROCESSING_ACTION_PRESERVE,
+                    decision_source="ocr_no_translatable_text",
+                    reasons=block.processing_decision_reasons,
+                )
 
         routed_blocks = [
             *ctx.blk_list,
@@ -3385,15 +3424,6 @@ class StageBatchedProcessor(BatchProcessor):
             }
 
         metrics = self._ocr_quality_metrics(quality)
-        retained_ids = {
-            str(getattr(block, "block_id", "") or "")
-            for block in ctx.blk_list
-        }
-        raw_results = {
-            block_id: payload
-            for block_id, payload in raw_results.items()
-            if block_id in retained_ids
-        }
         return {
             "quality": quality,
             "metrics": metrics,
@@ -3401,6 +3431,7 @@ class StageBatchedProcessor(BatchProcessor):
             "attempt_count": attempt_count,
             "page_profile": page_profile,
             "engine_name": engine_name,
+            "checkpoint_blocks": checkpoint_blocks,
             "raw_results": raw_results,
         }
 
@@ -3461,6 +3492,7 @@ class StageBatchedProcessor(BatchProcessor):
                     fingerprint=fingerprint,
                     identity=identity,
                     detection_blocks=ctx.blk_list,
+                    require_all_blocks=True,
                 )
             except Exception:
                 logger.warning(
@@ -3498,7 +3530,7 @@ class StageBatchedProcessor(BatchProcessor):
                 page_key=ctx.project_checkpoint_page_key,
                 fingerprint=ctx.project_ocr_fingerprint,
                 identity=ctx.project_ocr_identity,
-                blocks=ctx.blk_list,
+                blocks=result["checkpoint_blocks"],
                 raw_results=result.get("raw_results") or {},
                 attempt_count=int(result.get("attempt_count", 0) or 0),
                 engine_name=str(result.get("engine_name", "") or ""),
@@ -4240,6 +4272,19 @@ class StageBatchedProcessor(BatchProcessor):
                 release_succeeded=True,
             )
 
+    @staticmethod
+    def _exclude_ocr_review_from_inpaint(ctx: StagePageContext, review_blocks) -> None:
+        protection = ctx.mask_details.get("protected_corner_mask")
+        if protection is None:
+            protection = np.zeros_like(ctx.mask)
+        for block in review_blocks:
+            box = getattr(block, "ocr_effective_crop_xyxy", None)
+            x1, y1, x2, y2 = expand_bbox(block.xyxy if box is None else box, ctx.image.shape)
+            protection[y1:y2, x1:x2] = 255
+            ctx.mask[y1:y2, x1:x2] = 0
+        ctx.mask_details["protected_corner_mask"] = protection
+        ctx.mask_details["final_mask"] = ctx.mask
+
     def _finish_inpaint_page(
         self,
         ctx: StagePageContext,
@@ -4487,6 +4532,10 @@ class StageBatchedProcessor(BatchProcessor):
                 inpaint_blocks, protected_blocks = (
                     split_inpaint_protected_ocr_blocks(ctx.blk_list)
                 )
+                review_blocks = [
+                    block for block in protected_blocks
+                    if getattr(block, "ocr_reject_reason", "") == OCR_REJECT_REASON_TRUNCATED_WEAK_TEXT
+                ]
                 page_state = self._ensure_page_state(ctx.image_path)
                 brush_strokes = list(
                     page_state.get("brush_strokes", []) or []
@@ -4572,7 +4621,8 @@ class StageBatchedProcessor(BatchProcessor):
 
                 project_hit = None
                 if (
-                    checkpoint_store is not None
+                    not review_blocks
+                    and checkpoint_store is not None
                     and ctx.project_checkpoint_page_key
                     and ctx.source_decoded_sha256
                     and ctx.detection_fingerprint
@@ -4730,6 +4780,9 @@ class StageBatchedProcessor(BatchProcessor):
                         ctx.mask_details[
                             "protected_corner_brush_override_pixel_count"
                         ] = int(released_protected_pixels)
+
+                if review_blocks:
+                    self._exclude_ocr_review_from_inpaint(ctx, review_blocks)
 
                 ctx.project_inpaint_checkpoint_status = (
                     "miss" if checkpoint_store is not None else "disabled"

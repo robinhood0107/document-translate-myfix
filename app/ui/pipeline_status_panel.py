@@ -1036,6 +1036,7 @@ class PipelineStatusPanel(QtWidgets.QFrame):
 
         if panel_state == "failed" or status == "failed" or phase == "error":
             self._pipeline_active = False
+            self.retry_button.setEnabled(bool(event.get("retry_available", True)))
             self._apply_state("failed")
         elif panel_state == "cancelled" or status == "cancelled":
             self._pipeline_active = False

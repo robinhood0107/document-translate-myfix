@@ -97,6 +97,10 @@ commit and one PR; local pre-commit and PR CI enforce the synchronization. Also
 update the hook, validator, CI workflow, or ruleset that enforces the policy
 when one exists. Do not record an AI identity in Git attribution.
 
+PR CI exercises OCR and batch outcome classification with synthetic blocks.
+Pages with preserved non-text regions complete when the output is confirmed.
+Missing required text remains a failure.
+
 PR metadata must include issue references, a measurement denominator, command
 results, failed/unjudged/unmeasured counts, evidence state, impact, rollback,
 and unrun checks. The contract is enforced by the required
