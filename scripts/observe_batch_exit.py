@@ -90,32 +90,9 @@ def observe(driver, args, emit):
     return driver._main(args)
 
 
-def join_job():
-    # A Windows venv launcher can spawn the interpreter before Popen returns.
-    # Join from the interpreter itself, before importing any driver code.
-    if os.name != "nt":
-        return sys.stdin.buffer.read(1) == b"1"
-    import ctypes
-    from ctypes import wintypes
-
-    name = sys.stdin.buffer.read(32).decode("ascii")
-    if len(name) != 32:
-        return False
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.OpenJobObjectW.restype = wintypes.HANDLE
-    job = wintypes.HANDLE(kernel.OpenJobObjectW(1, False, name))  # JOB_OBJECT_ASSIGN_PROCESS
-    if not job:
-        raise ctypes.WinError(ctypes.get_last_error())
-    try:
-        if not kernel.AssignProcessToJobObject(job, wintypes.HANDLE(-1)):
-            raise ctypes.WinError(ctypes.get_last_error())
-        return True
-    finally:
-        kernel.CloseHandle(job)
-
-
 def main():
-    if not join_job():
+    # The parent assigns the Windows job before allowing any application code.
+    if sys.stdin.buffer.read(1) != b"1":
         return 2
     driver_path, root, settings, seconds = sys.argv[1:]
     run = Path(root)
@@ -126,7 +103,7 @@ def main():
         with (run / "events.jsonl").open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(row) + "\n")
 
-    emit("app_process", parent_pid=os.getppid())
+    emit("app_process", prefix=sys.prefix, executable=sys.executable)
     atexit.register(emit, "interpreter_exit")
     spec = importlib.util.spec_from_file_location("validation_driver", driver_path)
     driver = importlib.util.module_from_spec(spec)

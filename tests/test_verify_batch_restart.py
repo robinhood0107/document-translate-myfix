@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -68,7 +69,22 @@ class Window:
         if mode == 'hang':
             time.sleep(2)
         if mode == 'orphan':
-            subprocess.Popen([sys.executable, '-B', '-I', '-c', 'import time; time.sleep(1)'])
+            code = '''
+import os, sys, time
+from pathlib import Path
+job = Path(sys.argv[1])
+(job / 'ready').write_text(str(os.getpid()))
+deadline = time.monotonic() + 5
+while not (job / 'release').exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+(job / 'ended').write_text(str(os.getpid()))
+'''
+            subprocess.Popen([sys.executable, '-B', '-I', '-c', code, str(job)],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            deadline = time.monotonic() + 3
+            while not (job / 'ready').exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            assert (job / 'ready').exists()
 
 def _main(args):
     global window, job, mode, source, rid
@@ -184,18 +200,22 @@ class RestartTests(unittest.TestCase):
         self.assertNotIn("exit_code", row)
         self.assertFalse(row["tree_empty"])
         # The synthetic child ends by itself. Wait before removing its fixture.
-        self.wait_fixture()
-
-    def wait_fixture(self):
-        import time
         time.sleep(2)
 
     def test_descendant_outlives_app(self):
         row, = self.chain("orphan")["runs"]
+        # The actual descendant must still respond after the parent exited.
+        # A redirector killing it on exit would invalidate the observation.
+        job = self.root / "jobs" / row["run_id"]
+        self.assertFalse((job / "ended").exists())
+        (job / "release").touch()
+        deadline = time.monotonic() + 3
+        while not (job / "ended").exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual((job / "ready").read_text(), (job / "ended").read_text())
         self.assertEqual(row["exit_code"], 0)
         self.assertFalse(row["tree_empty"])
         self.assertEqual(row["status"], "failed")
-        self.wait_fixture()
 
     def test_failed_second_run_or_replayed_verdict(self):
         for mode in ("second_fails", "replay", "same_report"):

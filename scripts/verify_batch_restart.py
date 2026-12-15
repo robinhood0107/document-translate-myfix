@@ -88,9 +88,7 @@ def process_tree(child):
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateJobObjectW.restype = wintypes.HANDLE
-    name = uuid.uuid4().hex
-    kernel.CreateJobObjectW.argtypes = (ctypes.c_void_p, wintypes.LPCWSTR)
-    job = wintypes.HANDLE(kernel.CreateJobObjectW(None, name))
+    job = wintypes.HANDLE(kernel.CreateJobObjectW(None, None))
     if not job:
         raise ctypes.WinError(ctypes.get_last_error())
 
@@ -101,22 +99,29 @@ def process_tree(child):
         return info.active == 0
 
     try:
-        child.stdin.write(name.encode("ascii"))
+        if not kernel.AssignProcessToJobObject(job, wintypes.HANDLE(int(child._handle))):
+            raise ctypes.WinError(ctypes.get_last_error())
         yield empty
     finally:
         kernel.CloseHandle(job)
 
 
 def launch(argv, run, timeout, record):
+    env = os.environ.copy()
+    if os.name == "nt" and sys.prefix != sys.base_prefix:
+        # CPython 3.12's Windows venv redirector can terminate descendants
+        # when its job closes. Start the interpreter directly with the same
+        # venv identity. Check both executable and prefix in the child journal.
+        env["__PYVENV_LAUNCHER__"] = sys.executable
+        argv = [sys._base_executable, *argv[1:]]
     with (run / "driver.log").open("xb") as log:
-        child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
+        child = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=log, stderr=subprocess.STDOUT,
                                  start_new_session=os.name != "nt")
-        record.update(launcher_pid=child.pid, launched_ns=time.time_ns())
+        record.update(pid=child.pid, launched_ns=time.time_ns())
         try:
             write(run / "launch.json", record)
             with process_tree(child) as empty:
-                if os.name != "nt":
-                    child.stdin.write(b"1")
+                child.stdin.write(b"1")
                 child.stdin.close()
                 try:
                     record["exit_code"] = child.wait(timeout=timeout)
@@ -136,13 +141,12 @@ def check_events(run, record, pages):
         encoding="utf-8").splitlines()]
     if not events or events[0]["event"] != "app_process":
         return False
-    app = events.pop(0)
-    if record["launcher_pid"] not in (app["pid"], app["parent_pid"]) or app["run_id"] != run.name:
-        raise ValueError("unrelated process")
-    record["pid"] = app["pid"]
     for event in events:
         if event["pid"] != record["pid"] or event["run_id"] != run.name:
             raise ValueError("unrelated app event")
+    app = events.pop(0)
+    if Path(app["prefix"]) != Path(sys.prefix) or Path(app["executable"]) != Path(sys.executable):
+        raise ValueError("child used a different Python environment")
     record["started"] = any(e["event"] == "started" for e in events)
     record["saved"] = sum(e["event"] == "saved" for e in events)
     for event in events:
