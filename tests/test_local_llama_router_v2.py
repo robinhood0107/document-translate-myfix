@@ -3486,6 +3486,10 @@ class RouterStopBoundaryTests(unittest.TestCase):
                         self.assertIn("changed", first.failure)
                         self.assertEqual(post.call_count, int(phase == "pid"))
                         self._assert_gemma_retained(coordinator, stage, arbiter, first)
+                        with self.assertRaises(LocalServiceSetupError):
+                            stage.main_page.local_translation_runtime_manager.ensure_server(
+                                stage.main_page.settings_page, resource_arbiter=arbiter, runtime_service="gemma",
+                            )
                         for _ in range(3):
                             with self.assertRaises(RuntimeLeaseConflictError):
                                 stage._await_gemma_runtime()
