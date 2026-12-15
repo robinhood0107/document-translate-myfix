@@ -237,6 +237,7 @@ class DockerRouterCommandAdapter:
         self._session = request_session or requests.Session()
         self._compose_command: tuple[str, ...] | None = None
         self._stop_target: RouterContainerInspection | None = None
+        self._ready_pair: RouterPair | None = None
         self._pre_start_container_id: str | None = None
         self._prepare_fingerprint: str | None = None
         self._reuse_container_id: str | None = None
@@ -353,6 +354,7 @@ class DockerRouterCommandAdapter:
         cancel_checker: Callable[[], bool] | None = None,
     ) -> RouterContainerInspection:
         self._stop_target = None
+        self._ready_pair = None
         self._pre_start_container_id = None
         self._prepare_fingerprint = None
         self._reuse_container_id = None
@@ -417,6 +419,7 @@ class DockerRouterCommandAdapter:
         if self._reuse_container_id is not None:
             inspection = self._inspect_prepared_container(contract)
             self._assert_container_contract(inspection, contract)
+        self._ready_pair = contract.pair
         return inspection
 
     @staticmethod
@@ -583,6 +586,19 @@ class DockerRouterCommandAdapter:
             transitional_models=tuple(sorted(transitional)),
         )
 
+    def _verify_model_target(self, pair: RouterPair) -> None:
+        # A successful GET can come from a replacement serving the same alias.
+        target = self._stop_target
+        if (
+            pair != self._ready_pair
+            or target is None
+            or target.name != pair.container_name
+            or not target.owned_by_router()
+            or target.labels.get(ROUTER_FINGERPRINT_LABEL) != self._prepare_fingerprint
+        ):
+            raise RouterAdapterOwnershipError("Router model target was not prepared.")
+        self._verify_running_inspection(target, action="model change")
+
     def load_model(
         self,
         pair: RouterPair,
@@ -592,6 +608,7 @@ class DockerRouterCommandAdapter:
         cancel_checker: Callable[[], bool] | None = None,
     ) -> None:
         self._raise_if_cancelled(cancel_checker, "before Router model load")
+        self._verify_model_target(pair)
         self._request_json(
             "POST",
             f"{pair.router_base_url}/models/load",
@@ -609,6 +626,7 @@ class DockerRouterCommandAdapter:
         cancel_checker: Callable[[], bool] | None = None,
     ) -> None:
         self._raise_if_cancelled(cancel_checker, "before Router model unload")
+        self._verify_model_target(pair)
         self._request_json(
             "POST",
             f"{pair.router_base_url}/models/unload",
@@ -679,21 +697,18 @@ class DockerRouterCommandAdapter:
             cancel_checker=cancel_checker,
         )
 
-    def _stop_inspection(
-        self,
-        inspection: RouterContainerInspection,
-        *,
-        cancel_checker: Callable[[], bool] | None,
+    def _verify_running_inspection(
+        self, inspection: RouterContainerInspection, *, action: str,
     ) -> None:
-        self._raise_if_cancelled(cancel_checker, "before Router container stop")
         if (
-            _CONTAINER_ID.fullmatch(inspection.container_id) is None
+            not inspection.exists
+            or _CONTAINER_ID.fullmatch(inspection.container_id) is None
             or not inspection.started_at
             or not inspection.running
             or inspection.status != "running"
             or inspection.pid is None
         ):
-            raise RouterAdapterOwnershipError("Router stop lifecycle is incomplete.")
+            raise RouterAdapterOwnershipError(f"Router lifecycle is incomplete before {action}.")
         for stage, reference in (("container-id", inspection.container_id), ("name-alias", inspection.name)):
             current = self._inspect_container(reference)
             changed_fields = tuple(
@@ -703,9 +718,18 @@ class DockerRouterCommandAdapter:
             )
             if changed_fields:
                 raise RouterAdapterOwnershipError(
-                    "Router changed before stop "
+                    f"Router changed before {action} "
                     f"(stage={stage}; fields={','.join(changed_fields)})."
                 )
+
+    def _stop_inspection(
+        self,
+        inspection: RouterContainerInspection,
+        *,
+        cancel_checker: Callable[[], bool] | None,
+    ) -> None:
+        self._raise_if_cancelled(cancel_checker, "before Router container stop")
+        self._verify_running_inspection(inspection, action="stop")
         completed = run_docker_command(
             [
                 "docker",
@@ -1710,7 +1734,12 @@ class DockerRouterCommandAdapter:
                 or inspection.name != target.name
                 or inspection.labels != target.labels
                 or inspection.started_at != target.started_at
-                or (inspection.running and (not target.running or inspection.pid != target.pid))
+                or (inspection.running and (
+                    not target.running
+                    or inspection.pid != target.pid
+                    or inspection.ports != target.ports
+                    or inspection.configured_ports != target.configured_ports
+                ))
             ):
                 raise RouterAdapterOwnershipError("Router stop target lifecycle changed.")
             return inspection

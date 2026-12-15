@@ -2786,6 +2786,7 @@ class RouterStopBoundaryTests(unittest.TestCase):
     def test_missing_prepared_target_after_models_error_keeps_first_failure_and_lease(self) -> None:
         for strict in ("", "1"):
             with self.subTest(strict=strict):
+                self.stops.clear()
                 coordinator = self._prepare()
                 self._load_ocr(coordinator)
                 self.adapter.load_model.reset_mock()
@@ -2808,6 +2809,29 @@ class RouterStopBoundaryTests(unittest.TestCase):
                     self.adapter.unload_model.assert_not_called()
                     self.adapter.load_model.assert_not_called()
                     self.assertEqual(self.stops, [])
+
+                    # A transient lookup failure must not cache absence as a stop attempt.
+                    self.current = self.running
+                    coordinator._gpu_sampler = _SequenceSampler([_gpu_snapshot(200, {7}), _gpu_snapshot(100, {7})])
+                    result = coordinator.finish(service="ocr", stop_container=True)
+                    self.assertTrue(result.verified)
+                    self.assertEqual(self.stops, [self.running.container_id])
+                    self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+                    self.assertIsNone(coordinator._fallback_arbiter.snapshot().active_model)
+
+    def test_failed_compose_without_a_new_target_does_not_inherit_previous_acquisition(self) -> None:
+        coordinator = self._prepare(_gpu_snapshot(100, {7}))
+        self.assertTrue(coordinator.finish(service="ocr", stop_container=True).verified)
+        self.stops.clear()
+        self.current = replace(self.exited, exists=False, container_id="", started_at="", labels={})
+        with mock.patch.object(
+            self.adapter, "_run_compose", side_effect=RouterAdapterError("startup failed before creation"),
+        ), mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: ""}):
+            with self.assertRaisesRegex(RouterSetupError, "startup failed before creation"):
+                coordinator.prepare(self.spec, service="ocr")
+        self.assertEqual(self.stops, [])
+        self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+        self.assertIsNone(coordinator._fallback_arbiter.snapshot().active_model)
 
     def test_prepared_idle_target_loss_is_not_an_absent_startup_target(self) -> None:
         coordinator = self._prepare()

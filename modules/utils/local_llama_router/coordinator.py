@@ -73,6 +73,10 @@ class _UnprovenRouterProcesses(RouterReleaseError):
     """An exact stop could not establish which processes owned the GPU."""
 
 
+class _LostRouterTarget(RouterReleaseError):
+    """The previously acquired container can no longer be verified."""
+
+
 class RouterOwnershipError(RouterSetupError):
     pass
 
@@ -176,6 +180,7 @@ class LocalLlamaRouterCoordinator:
         self._state = RouterState.IDLE
         self._pair: RouterPair | None = None
         self._contract: RouterRuntimeContract | None = None
+        self._container_acquired = False
         self._loaded_model: str | None = None
         self._active_requests = 0
         self._accepting_requests = False
@@ -627,6 +632,10 @@ class LocalLlamaRouterCoordinator:
         )
         if not inspection.owned_by(contract):
             raise RouterAdapterOwnershipError("Router container ownership changed during prepare.")
+        # register_start alone only means that Compose may have been attempted.
+        # Keep acquisition across release failures, including a failed model GET.
+        with self._state_lock:
+            self._container_acquired = True
         snapshot = self._adapter.model_snapshot(spec.pair)
         if snapshot.loaded_count != 0 or not snapshot.slots_idle:
             raise RouterSetupError(
@@ -900,11 +909,14 @@ class LocalLlamaRouterCoordinator:
             if terminal_attempt is not None
             else self._adapter.owned_gpu_process_ids(contract)
         )
-        self._adapter.unload_model(
-            pair,
-            model_alias,
-            cancel_checker=cancel_checker,
-        )
+        try:
+            self._adapter.unload_model(
+                pair,
+                model_alias,
+                cancel_checker=cancel_checker,
+            )
+        except RouterAdapterOwnershipError as exc:
+            raise _LostRouterTarget(str(exc)) from exc
         after_unload = self._wait_for_model_unloaded(pair, model_alias)
         if after_unload.loaded_count != 0 or not after_unload.slots_idle:
             raise RouterReleaseError(
@@ -1172,7 +1184,6 @@ class LocalLlamaRouterCoordinator:
             host_before = None
         try:
             gpu = self._adapter.terminal_gpu_evidence(contract)
-            capture_failed = gpu is None and self._state not in (RouterState.PREPARING, RouterState.RELEASE_FAILED)
         except RouterAdapterOwnershipError:
             raise
         except Exception:
@@ -1182,6 +1193,11 @@ class LocalLlamaRouterCoordinator:
                 raise
             gpu = None
             capture_failed = True
+        else:
+            if gpu is None and self._container_acquired:
+                # Do not cache an absent target as a failed-start no-op on retry.
+                raise _LostRouterTarget("Previously acquired Router container is missing.")
+            capture_failed = False
         host_uuid, host_used = self._router_gpu_memory(host_before or {})
         gpu_correlated = bool(
             gpu is not None
@@ -1366,6 +1382,7 @@ class LocalLlamaRouterCoordinator:
         self._state = RouterState.IDLE
         self._pair = None
         self._contract = None
+        self._container_acquired = False
         self._loaded_model = None
         self._active_requests = 0
         self._accepting_requests = False
@@ -1376,6 +1393,9 @@ class LocalLlamaRouterCoordinator:
 
     def _mark_release_failed(self, exc: BaseException) -> None:
         with self._state_lock:
+            if self._state is RouterState.RELEASE_FAILED and isinstance(exc, _LostRouterTarget):
+                # The caller receives the retry error. Keep the original failure in the snapshot.
+                return
             self._state = RouterState.RELEASE_FAILED
             self._accepting_requests = False
             self._failure = f"{type(exc).__name__}: {exc}"
