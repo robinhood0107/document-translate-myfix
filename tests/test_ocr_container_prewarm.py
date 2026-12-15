@@ -15,13 +15,16 @@ import inspect
 import os
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from modules.ocr.local_runtime import LocalOCRRuntimeManager  # noqa: E402
+from modules.utils.local_llama_router import RouterState  # noqa: E402
 from modules.utils.local_llama_router.contracts import (  # noqa: E402
     _ROUTER_PAIRS,
     expected_router_server_args,
+    router_pair_for_engine_key,
 )
 from pipeline.stage_batched_processor import StageBatchedProcessor  # noqa: E402
 
@@ -96,36 +99,49 @@ class ContainerPrewarmFailsOpenTests(unittest.TestCase):
         processor._start_ocr_container_prewarm({})
         self.assertIsNone(getattr(processor, "_ocr_container_prewarm_job", None))
 
-    def test_a_failed_prepare_returns_false_instead_of_raising(self) -> None:
-        manager = object.__new__(LocalOCRRuntimeManager)
-        manager._lock = __import__("threading").RLock()
-        manager._router_coordinator = SimpleNamespace(prepare=lambda *a, **k: None)
-        manager._router_pair = None
-
-        def explode(*_args, **_kwargs):
-            raise RuntimeError("boom")
-
-        manager.router_pair_for_engine = explode
+    def test_failed_classification_does_not_prepare(self) -> None:
+        coordinator = mock.Mock()
+        manager = LocalOCRRuntimeManager(router_coordinator=coordinator)
+        manager.router_pair_for_engine = mock.Mock(side_effect=RuntimeError("classification failed"))
         self.assertFalse(
             manager.prepare_engine_container("PaddleOCR VL", object())
         )
+        manager.router_pair_for_engine.assert_called_once()
+        coordinator.prepare.assert_not_called()
+        coordinator.load.assert_not_called()
 
     def test_an_owned_pair_is_left_to_the_real_path(self) -> None:
         """이미 쌍을 소유했는데 여기서 전환하면 예열이 아니라 본 작업이 된다."""
 
-        manager = object.__new__(LocalOCRRuntimeManager)
-        manager._lock = __import__("threading").RLock()
-        prepared: list[object] = []
-        manager._router_coordinator = SimpleNamespace(
-            prepare=lambda *a, **k: prepared.append(a)
-        )
-        manager._router_pair = object()
-        manager.router_pair_for_engine = lambda *_a, **_k: object()
+        coordinator = mock.Mock()
+        manager = LocalOCRRuntimeManager(router_coordinator=coordinator)
+        manager._router_pair = router_pair_for_engine_key("PaddleOCR VL")
+        manager.router_pair_for_engine = mock.Mock(return_value=manager._router_pair)
 
         self.assertFalse(
             manager.prepare_engine_container("PaddleOCR VL", object())
         )
-        self.assertEqual(prepared, [])
+        coordinator.prepare.assert_not_called()
+        coordinator.load.assert_not_called()
+
+    def test_unoccupied_pair_calls_prepare_once_even_when_prepare_fails(self) -> None:
+        pair = router_pair_for_engine_key("PaddleOCR VL")
+        self.assertIsNotNone(pair)
+        for error in (None, RuntimeError("prepare failed")):
+            with self.subTest(error=error):
+                coordinator = mock.Mock()
+                coordinator.snapshot.return_value = SimpleNamespace(state=RouterState.IDLE)
+                coordinator.prepare.side_effect = error
+                manager = LocalOCRRuntimeManager(router_coordinator=coordinator)
+                manager.router_pair_for_engine = mock.Mock(return_value=pair)
+                manager._running_managed_container_names = mock.Mock(return_value=[])
+                manager._router_runtime_spec = mock.Mock(return_value=mock.sentinel.spec)
+                prepared = manager.prepare_engine_container("PaddleOCR VL", object())
+                self.assertIs(prepared, error is None)
+                coordinator.prepare.assert_called_once_with(
+                    mock.sentinel.spec, arbiter=None, service="paddleocr_vl", cancel_checker=None,
+                )
+                coordinator.load.assert_not_called()
 
     def test_the_teardown_cancels_a_queued_container_prewarm(self) -> None:
         source = inspect.getsource(

@@ -1406,6 +1406,7 @@ class StageBatchedProcessor(BatchProcessor):
                 # 이미 취소된 적재를 되돌리는 정리다. 취소 검사기를 넘기면 정리
                 # 자체가 즉시 취소되어 컨테이너가 남는다.
                 cancel_checker=self._cleanup_cancel_checker,
+                failed_start_cleanup=True,
             )
         else:
             release_report = runtime_manager.shutdown()
@@ -1789,18 +1790,23 @@ class StageBatchedProcessor(BatchProcessor):
         preserve_sleeping_paddle: bool = False,
         ocr_service: str = "ocr",
     ) -> None:
+        ocr = getattr(self.main_page, "local_ocr_runtime_manager", None)
+        gemma = getattr(self.main_page, "local_translation_runtime_manager", None)
         runtime_managers = (
-            (
-                "OCR",
-                getattr(self.main_page, "local_ocr_runtime_manager", None),
-                LocalOCRRuntimeManager,
-            ),
-            (
-                "Gemma",
-                getattr(self.main_page, "local_translation_runtime_manager", None),
-                LocalGemmaRuntimeManager,
-            ),
+            ("OCR", ocr, LocalOCRRuntimeManager),
+            ("Gemma", gemma, LocalGemmaRuntimeManager),
         )
+        if (
+            isinstance(ocr, LocalOCRRuntimeManager)
+            and isinstance(gemma, LocalGemmaRuntimeManager)
+            and self._router_runtime_is_active(ocr)
+            and self._router_runtime_is_active(gemma)
+            and ocr._router_coordinator is gemma._router_coordinator
+            and self._runtime_resource_arbiter().snapshot().active_model == "gemma"
+        ):
+            # Both managers reference the same container after handoff. Its
+            # current owner alone must prove the stop under the Arbiter lock.
+            runtime_managers = (("Gemma", gemma, LocalGemmaRuntimeManager),)
         failures: list[Exception] = []
         for label, runtime_manager, manager_type in runtime_managers:
             if not isinstance(runtime_manager, manager_type):

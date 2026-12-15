@@ -45,10 +45,13 @@ from modules.utils.local_llama_router import (
     LocalLlamaRouterCoordinator,
     RouterModelMaterial,
     RouterPair,
+    RouterReleaseError,
     RouterRuntimeSpec,
+    RouterState,
 )
 from modules.utils.local_llama_router.contracts import (
     ROUTER_GEMMA_HOST_PORT,
+    exact_endpoint_matches,
     router_pair_for_engine_key,
 )
 from modules.utils.llama_cpp_runtime import (
@@ -291,6 +294,16 @@ class LocalGemmaRuntimeManager:
             return None
         endpoint, model = self.router_credentials(settings_page)
         pair = coordinator.current_pair_for_gemma(endpoint, model)
+        if (
+            pair is None
+            and model == DEFAULT_GEMMA_ROUTER_MODEL
+            and exact_endpoint_matches(endpoint, spec.pair.gemma_endpoint)
+        ):
+            # A failed Router is excluded from usable pairs. Its endpoint must
+            # still reject requests instead of handing out a standalone lease.
+            snapshot = coordinator.snapshot()
+            if snapshot.state is RouterState.RELEASE_FAILED and snapshot.pair == spec.pair.kind.value:
+                raise self._build_setup_error(snapshot.failure)
         return pair if pair == spec.pair else None
 
     def router_is_active(self) -> bool:
@@ -630,6 +643,17 @@ class LocalGemmaRuntimeManager:
                     # error after the coordinator has cleaned up its owned
                     # Router container.
                     raise
+                except RouterReleaseError as exc:
+                    # The OCR handoff left a prepared pair. A failed first load
+                    # can retain its lease even before Gemma publishes an alias.
+                    failed = coordinator.snapshot()
+                    if (
+                        failed.state is RouterState.RELEASE_FAILED
+                        and failed.pair == router_pair.kind.value
+                        and failed.loaded_model in (None, DEFAULT_GEMMA_ROUTER_MODEL)
+                    ):
+                        self._router_pair = router_pair
+                    raise self._build_setup_error(str(exc)) from exc
                 except Exception as exc:
                     raise self._build_setup_error(str(exc)) from exc
                 self._router_pair = router_pair
@@ -883,9 +907,14 @@ class LocalGemmaRuntimeManager:
         runtime_service: str = "",
         cancel_checker: Callable[[], bool] | None = None,
         allow_foreign_owner_teardown: bool = False,
+        failed_start_cleanup: bool = False,
     ) -> dict[str, Any]:
         with self._lock:
             if self.router_is_active() and self._router_coordinator is not None:
+                if failed_start_cleanup:
+                    snapshot = self._router_coordinator.snapshot()
+                    if snapshot.state is RouterState.RELEASE_FAILED:
+                        raise RouterReleaseError(snapshot.failure)
                 evidence = self._router_coordinator.finish(
                     arbiter=resource_arbiter,
                     service=runtime_service or "gemma",
