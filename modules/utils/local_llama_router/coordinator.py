@@ -1268,8 +1268,10 @@ class LocalLlamaRouterCoordinator:
 
         with self._command_lock:
             with self._state_lock:
-                if self._state is RouterState.RELEASE_FAILED:
-                    return
+                # A same-service retry may have waited behind a failed reuse.
+                # Returning normally tells the Arbiter to release the original
+                # lease, even though no terminal cleanup has succeeded.
+                self._raise_if_failed()
                 contract = self._contract
                 if contract is None:
                     return
