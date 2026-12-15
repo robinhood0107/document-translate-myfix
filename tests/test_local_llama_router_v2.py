@@ -2951,6 +2951,154 @@ class RouterStopBoundaryTests(unittest.TestCase):
                         self.fail("replacement received an inference lease")
                 self.assertEqual(self.stops, [])
 
+    def _shared_stage(self):
+        stage = object.__new__(StageBatchedProcessor)
+        stage.main_page = SimpleNamespace(
+            runtime_resource_arbiter=RuntimeResourceArbiter(), is_current_task_cancelled=lambda: False,
+        )
+        self.enterContext(mock.patch(
+            "pipeline.stage_batched_processor.query_cuda_handoff_metrics", return_value=_gpu_snapshot(100, {7}),
+        ))
+        return stage, stage._runtime_resource_arbiter()
+
+    def _shared_ocr(self, strict):
+        def docker(command, **kwargs):
+            if command[1] in {"top", "exec"}:
+                return SimpleNamespace(returncode=0, stdout="PID\n31")
+            return self._docker(command, **kwargs)
+
+        self.stops.clear()
+        stage, arbiter = self._shared_stage()
+        coordinator = self._new_coordinator(_gpu_snapshot(100, {7}))
+        self.enterContext(mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: strict}))
+        coordinator.prepare(self.spec, service="ocr", arbiter=arbiter)
+        alias = self.spec.ocr_model.alias
+        self.docker.side_effect = docker
+        self.pids.return_value = frozenset({31})
+        self.gpu.side_effect = [_gpu_snapshot(100, set()), _gpu_snapshot(200, {31}), _gpu_snapshot(200, {31})]
+        self.adapter.model_snapshot.return_value = RouterModelSnapshot((alias,), 1, True, (), {}, {})
+        post = self.enterContext(mock.patch.object(self.adapter, "_request_json"))
+        coordinator.load(self.spec, alias, service="ocr", arbiter=arbiter)
+        post.assert_called_once()
+        post.reset_mock()
+        self.assertEqual(arbiter.snapshot().active_model, "ocr")
+        return coordinator, stage, arbiter, post
+
+    def _assert_shared_ocr_blocked(self, coordinator, stage, arbiter, post, first):
+        snapshot = arbiter.snapshot()
+        fallback = mock.Mock()
+        blocked = False
+        try:
+            stage._run_runtime_fallback(service="gemma", fallback=fallback)
+        except RuntimeLeaseConflictError:
+            blocked = True
+        self.assertEqual(
+            (snapshot.active_model, fallback.call_count, arbiter.snapshot().active_model, blocked),
+            ("ocr", 0, "ocr", True),
+            snapshot.states,
+        )
+        self.assertIn(snapshot.states["ocr"], {"model_ready", "release_failed"})
+        self.assertEqual(coordinator.snapshot(), first)
+        self.assertEqual(first.state, RouterState.RELEASE_FAILED)
+        self.assertTrue(first.failure)
+        self.assertFalse(first.accepting_requests)
+        with self.assertRaises(RouterStateError):
+            with coordinator.inference_lease(pair=self.spec.pair, model_alias=self.spec.ocr_model.alias):
+                self.fail("unverified OCR admitted inference")
+        post.assert_not_called()
+        self.assertEqual(self.stops, [])
+
+    def test_shared_ocr_retries_never_admit_gemma_after_ownership_loss(self) -> None:
+        for strict in ("", "1"):
+            for case, target in self._changed_targets().items():
+                for retries in (0, 1, 3):
+                    with self.subTest(strict=strict, case=case, retries=retries):
+                        coordinator, stage, arbiter, post = self._shared_ocr(strict)
+                        self.current = target
+                        with self.assertRaises(RouterReleaseError):
+                            coordinator.load(self.spec, self.spec.ocr_model.alias, service="ocr", arbiter=arbiter)
+                        first = coordinator.snapshot()
+                        for _ in range(retries):
+                            with self.assertRaises((RouterReleaseError, RuntimeLeaseConflictError)):
+                                coordinator.load(self.spec, self.spec.ocr_model.alias, service="ocr", arbiter=arbiter)
+                        self._assert_shared_ocr_blocked(coordinator, stage, arbiter, post, first)
+                        with self.assertRaises(RouterReleaseError):
+                            coordinator.stop(service="ocr", arbiter=arbiter)
+                        self.assertEqual(arbiter.snapshot().states["ocr"], "release_failed")
+                        self._assert_shared_ocr_blocked(coordinator, stage, arbiter, post, first)
+
+    def test_shared_ocr_retry_waiting_during_target_loss_retains_lease(self) -> None:
+        for strict in ("", "1"):
+            with self.subTest(strict=strict):
+                coordinator, stage, arbiter, post = self._shared_ocr(strict)
+                alias = self.spec.ocr_model.alias
+                waiting = threading.Event()
+                resume = threading.Event()
+
+                def build(*_args, **_kwargs):
+                    if not waiting.is_set():
+                        waiting.set()
+                        if not resume.wait(5):
+                            raise TimeoutError("OCR retry did not resume")
+                    return self.contract
+
+                self.adapter.build_contract.side_effect = build
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    pending = pool.submit(coordinator.load, self.spec, alias, service="ocr", arbiter=arbiter)
+                    try:
+                        self.assertTrue(waiting.wait(5))
+                        self.current = replace(self.running, started_at="new-start")
+                        with self.assertRaises(RouterReleaseError):
+                            coordinator.load(self.spec, alias, service="ocr", arbiter=arbiter)
+                        first = coordinator.snapshot()
+                    finally:
+                        resume.set()
+                    with self.assertRaises((RouterReleaseError, RuntimeLeaseConflictError)):
+                        pending.result(timeout=5)
+                self._assert_shared_ocr_blocked(coordinator, stage, arbiter, post, first)
+
+    def test_shared_ocr_only_verified_stop_after_loss_allows_fallback(self) -> None:
+        for strict in ("", "1"):
+            with self.subTest(strict=strict):
+                coordinator, stage, arbiter, post = self._shared_ocr(strict)
+                self.current = self._changed_targets()["missing"]
+                with self.assertRaises(RouterReleaseError):
+                    coordinator.load(self.spec, self.spec.ocr_model.alias, service="ocr", arbiter=arbiter)
+                first = coordinator.snapshot()
+                with self.assertRaises(OperationCancelledError):
+                    coordinator.load(
+                        self.spec, self.spec.ocr_model.alias, service="ocr", arbiter=arbiter, cancel_checker=lambda: True,
+                    )
+                with self.assertRaises((RouterReleaseError, RuntimeLeaseConflictError)):
+                    coordinator.load(self.spec, self.spec.ocr_model.alias, service="ocr", arbiter=arbiter)
+                self._assert_shared_ocr_blocked(coordinator, stage, arbiter, post, first)
+                self.current = self.running
+                self.assertTrue(coordinator.finish(service="ocr", arbiter=arbiter, stop_container=True).verified)
+                self.assertEqual(self.stops, [self.running.container_id])
+                self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+                self.assertIsNone(arbiter.snapshot().active_model)
+                post.assert_not_called()
+                fallback = mock.Mock()
+                stage._run_runtime_fallback(service="gemma", fallback=fallback)
+                fallback.assert_called_once_with()
+
+    def test_shared_ocr_failure_before_acquisition_releases_temporary_lease(self) -> None:
+        for strict in ("", "1"):
+            with self.subTest(strict=strict):
+                coordinator = self._new_coordinator()
+                stage, arbiter = self._shared_stage()
+                self.adapter.build_contract.side_effect = RouterAdapterError("preflight failed")
+                with mock.patch.dict(os.environ, {GPU_RELEASE_ENFORCEMENT_ENV: strict}):
+                    with self.assertRaisesRegex(RouterSetupError, "preflight failed"):
+                        coordinator.load(self.spec, self.spec.ocr_model.alias, service="ocr", arbiter=arbiter)
+                    self.assertEqual(coordinator.snapshot().state, RouterState.IDLE)
+                    self.assertIsNone(arbiter.snapshot().active_model)
+                    self.assertEqual(arbiter.snapshot().states["ocr"], "stopped")
+                    self.assertEqual(self.stops, [])
+                    fallback = mock.Mock()
+                    stage._run_runtime_fallback(service="gemma", fallback=fallback)
+                    fallback.assert_called_once_with()
+
     def test_acquired_startup_loss_before_readiness_retains_lease_and_cause(self) -> None:
         def start(command, **kwargs):
             if command[1] == "start":
