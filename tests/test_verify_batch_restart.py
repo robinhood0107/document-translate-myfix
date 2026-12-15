@@ -31,7 +31,11 @@ class App:
     def exec(self):
         window._start_batch_process_for_paths(['a'])
         (job / 'resume').write_text('checkpoint')
-        (job / 'page').write_text('saved')
+        if mode.startswith('audit_'):
+            from PIL import Image
+            Image.new('RGB', (4, 4), 'red').save(job / 'page', format='PNG')
+        else:
+            (job / 'page').write_text('saved')
         if mode == 'stage':
             window.image_ctrl.update_processing_summary(source, {'translated_page_image_path': job / 'page'})
         else:
@@ -60,6 +64,16 @@ class Window:
         if mode != 'missing_report':
             report = dict(run_id='c' * 32 if mode == 'wrong_report' else rid,
                           terminal_status='completed', report_status='completed', cleanup_status='completed')
+            if mode.startswith('audit_'):
+                from modules.utils.run_report import build_run_report
+                row = dict(image_path=source, output_path=str(job / 'page'), source_unit_index=0,
+                           output_status='measured', quality_status='completed',
+                           source_unit_mapping_status='observed', source_units=[
+                               dict(source_unit_id='speech', status='translated', output_unit_ids=['out'])])
+                report = build_run_report(
+                    **report, telemetry=None, total_wall_sec=1, page_outcomes=[row],
+                    processing_status='completed',
+                    output_summary=dict(input_count=1, output_count=1, fallbacks=[], missing=[]))
             (folder / ('run_demo_' + rid + '.json')).write_text(json.dumps(report))
         return dict(terminal_status='cancelled' if mode == 'cancel' else 'completed',
                     report_status='failed' if mode == 'report_failed' else 'completed',
@@ -149,13 +163,29 @@ class RestartTests(unittest.TestCase):
         args.driver.write_text(DRIVER, encoding="utf-8")
         args.settings_manifest.write_text(mode, encoding="utf-8")
         source = root / "a"
-        source.write_text("source")
-        runner.write(args.input_manifest, dict(expected_pages=1, page_paths=[str(source)]))
+        manifest = dict(expected_pages=1, page_paths=[str(source)])
+        if mode.startswith("audit_"):
+            from PIL import Image
+            from scripts.audit_batch_outputs import audit
+
+            Image.new("RGB", (4, 4), "white").save(source, format="PNG")
+            page = dict(image_path=str(source), required_unit_ids=["speech"])
+            if mode == "audit_resume":
+                page["completed_sha256"] = "0" * 64
+            manifest["pages"] = [page]
+        else:
+            source.write_text("source")
+
+            def audit(*a, **kw):
+                return synthetic_audit(mode, *a, **kw)
+
+        original = source.read_bytes()
+        runner.write(args.input_manifest, manifest)
         with (patch.dict(os.environ, CT_VALIDATION_OUTPUT_DIR=str(root)),
               patch.object(runner, "check_candidate"),
               patch.object(runner, "resources", side_effect=snapshots, return_value={"free": True})):
-            result = runner.supervise(args, root, lambda *a, **kw: synthetic_audit(mode, *a, **kw))
-        self.assertEqual(source.read_text(), "source")
+            result = runner.supervise(args, root, audit)
+        self.assertEqual(source.read_bytes(), original)
         self.assertEqual(result, runner.read(root / "batch-restart" / "summary.json"))
         return result
 
@@ -245,6 +275,30 @@ class RestartTests(unittest.TestCase):
 
     def test_stage_batched_image_summary(self):
         self.assertEqual(self.chain("stage")["status"], "passed")
+
+    def test_app_reports_with_output_audit(self):
+        result = self.chain("audit_translation")
+        self.assertEqual(result["operational"], "passed", result)
+        self.assertEqual(result["status"], "unassessed")
+        self.assertEqual(len(result["runs"]), 2)
+        for row in result["runs"]:
+            uid = row["run_id"]
+            verdict = runner.read(self.root / "jobs" / uid / "audits" / uid / "audit.json")
+            self.assertEqual(verdict["run_id"], uid)
+            self.assertNotEqual(row["report_id"], uid)
+            self.assertEqual(verdict["report_ids"], [row["report_id"]])
+            self.assertEqual([i["code"] for i in verdict["issues"]], ["semantic_review"])
+            self.assertEqual(row["storage"], "passed")
+            self.assertTrue(row["natural_exit"])
+
+    def test_output_audit_rejects_changed_completed_page(self):
+        result = self.chain("audit_resume")
+        self.assertEqual(result["operational"], "failed")
+        row, = result["runs"]
+        self.assertEqual(row["storage"], "failed", row)
+        uid = row["run_id"]
+        verdict = runner.read(self.root / "jobs" / uid / "audits" / uid / "audit.json")
+        self.assertIn("completed_sha256_mismatch", [i["code"] for i in verdict["issues"]])
 
     def test_busy_or_changed_external_resources(self):
         row, = self.chain(snapshots=[{"free": False}])["runs"]
