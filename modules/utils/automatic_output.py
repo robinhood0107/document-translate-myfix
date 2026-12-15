@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
@@ -455,6 +456,20 @@ def write_image_with_format(output_path: str, image: np.ndarray, output_format: 
     return output_path
 
 
+def _remove_staged_image(path: str, error: BaseException | None = None) -> None:
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as cleanup_error:
+        if error is not None:
+            error.add_note(f"Could not remove staged image: {cleanup_error}")
+        else:
+            # The final hard link is already visible. Reporting a failed save
+            # here would cause a retry to publish a duplicate.
+            logging.getLogger(__name__).warning("Could not remove staged image", exc_info=True)
+
+
 def write_output_image(
     output_path: str,
     image: np.ndarray,
@@ -467,7 +482,22 @@ def write_output_image(
         (resolved_settings or {}).get("resolved_automatic_output_image_format", DEFAULT_OUTPUT_IMAGE_FORMAT)
     )
     effective = resolve_individual_output_format(source_path, requested)
-    return write_image_with_format(output_path, image, effective)
+    directory = os.path.dirname(output_path)
+    os.makedirs(directory, exist_ok=True)
+    descriptor, staged = tempfile.mkstemp(dir=directory, prefix=".image-", suffix=".tmp")
+    try:
+        os.close(descriptor)
+        write_image_with_format(staged, image, effective)
+        # Name selection is advisory. Only publish if the target is still free.
+        if os.name == "nt":
+            os.rename(staged, output_path)
+            return output_path
+        os.link(staged, output_path)
+    except BaseException as error:
+        _remove_staged_image(staged, error)
+        raise
+    _remove_staged_image(staged)
+    return output_path
 
 
 def write_archive_image(

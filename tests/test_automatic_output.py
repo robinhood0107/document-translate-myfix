@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import builtins
+import errno
+import io
 import os
 import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
+from PIL import Image
 
+from modules.utils import automatic_output
 from modules.utils.automatic_output import (
     OUTPUT_ARCHIVE_FORMAT_CBZ,
     OUTPUT_ARCHIVE_FORMAT_ZIP,
@@ -34,6 +41,130 @@ from modules.utils.automatic_output import (
     write_output_image,
 )
 from modules.utils.archives import make as make_archive
+from modules.utils.exceptions import OperationCancelledError
+
+
+class AtomicImageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.target = Path(directory.name) / "page.png"
+
+    def save(self, size=24, source="page.png", requested=OUTPUT_IMAGE_FORMAT_SAME):
+        return write_output_image(
+            str(self.target),
+            np.zeros((size, 32, 3), dtype=np.uint8),
+            source_path=source,
+            resolved_settings={"resolved_automatic_output_image_format": requested},
+        )
+
+    def test_pillow_io_errors_leave_the_name_free_for_retry(self):
+        real_open = builtins.open
+        for fault, size, expected in (
+            ("write-close", 2048, ["short", "write", "close"]),
+            ("flush-repeat", 24, ["short", "flush", "flush"]),
+            ("close", 24, ["close"]),
+        ):
+            events = []
+
+            class Raw(io.FileIO):
+                def write(raw, data):
+                    if fault == "flush-repeat" or (fault == "write-close" and len(data) > 16384):
+                        if not events:
+                            events.append("short")
+                            return super().write(data[:64])
+                        events.append("flush" if fault == "flush-repeat" else "write")
+                        raise OSError(errno.ENOSPC, "disk full")
+                    return super().write(data)
+
+                def close(raw):
+                    if raw.closed:
+                        return
+                    super().close()
+                    if fault != "flush-repeat":
+                        events.append("close")
+                        raise OSError(errno.ENOSPC, "close failed")
+
+            def open_image(path, mode="r", *args, **kwargs):
+                if mode == "w+b" and Path(path).parent == self.target.parent:
+                    return io.BufferedRandom(Raw(path, mode), buffer_size=8192)
+                return real_open(path, mode, *args, **kwargs)
+
+            with self.subTest(fault=fault):
+                with patch("builtins.open", open_image), self.assertRaises(OSError) as caught:
+                    self.save(size)
+                self.assertEqual(caught.exception.errno, errno.ENOSPC)
+                self.assertEqual(events, expected)
+                self.assertEqual(list(self.target.parent.iterdir()), [])
+                self.assertEqual(self.save(), str(self.target))
+                with Image.open(self.target) as saved:
+                    saved.load()
+                    self.assertEqual(saved.size, (32, 24))
+                self.target.unlink()
+
+    def test_publication_race_preserves_both_existing_files(self):
+        self.target.write_bytes(b"completed")
+        for platform in dict.fromkeys((os.name, "posix")):
+            with self.subTest(platform=platform), patch.object(automatic_output, "os", wraps=os) as ops:
+                ops.name = platform
+                ops.path = os.path
+                publish = os.rename if platform == "nt" else os.link
+                competitor = self.target.with_name("page_001.png")
+
+                def race(staged, destination):
+                    self.assertEqual(Path(staged).parent, self.target.parent)
+                    with Image.open(staged) as image:
+                        image.load()
+                    competitor.write_bytes(b"winner")
+                    publish(staged, destination)
+
+                getattr(ops, publish.__name__).side_effect = race
+                with self.assertRaises(FileExistsError):
+                    self.save()
+                self.assertEqual(self.target.read_bytes(), b"completed")
+                self.assertEqual(competitor.read_bytes(), b"winner")
+                self.assertCountEqual(self.target.parent.iterdir(), [self.target, competitor])
+                competitor.unlink()
+
+    def test_link_publication_and_format_selection(self):
+        with patch.object(automatic_output, "os", wraps=os) as ops:
+            ops.name = "posix"
+            ops.path = os.path
+            for source, requested, fmt in (
+                ("page.bmp", "same_as_source", "BMP"),
+                ("page.tiff", "same_as_source", "PNG"),
+                ("page.png", "jpg", "JPEG"),
+                ("page.png", "webp", "WEBP"),
+            ):
+                with self.subTest(fmt=fmt):
+                    self.assertEqual(self.save(source=source, requested=requested), str(self.target))
+                    with Image.open(self.target) as saved:
+                        saved.load()
+                        self.assertEqual(saved.format, fmt)
+                    self.assertEqual(list(self.target.parent.iterdir()), [self.target])
+                    self.target.unlink()
+
+    def test_cleanup_error_preserves_cancellation(self):
+        cancelled = OperationCancelledError("cancelled")
+        with (
+            patch.object(automatic_output, "write_image_with_format", side_effect=cancelled),
+            patch.object(os, "unlink", side_effect=PermissionError("locked")),
+            self.assertRaises(OperationCancelledError) as caught,
+        ):
+            self.save()
+        self.assertIs(caught.exception, cancelled)
+        self.assertIn("locked", str(cancelled.__notes__))
+        self.assertFalse(self.target.exists())
+
+    def test_cleanup_error_after_link_does_not_fail_completed_save(self):
+        with patch.object(automatic_output, "os", wraps=os) as ops:
+            ops.name = "posix"
+            ops.path = os.path
+            ops.unlink.side_effect = PermissionError("locked")
+            with self.assertLogs(automatic_output.__name__, level="WARNING"):
+                self.assertEqual(self.save(), str(self.target))
+        with Image.open(self.target) as saved:
+            saved.load()
 
 
 class AutomaticOutputTests(unittest.TestCase):
